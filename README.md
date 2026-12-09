@@ -29,7 +29,8 @@ Working MVP slice:
 - Engine on a dedicated thread; UI never blocks on DuckDB.
 - Integration tests for inspect/import/page/filter/sort/stats/SQL/export.
 
-Next: cell/row selection, packaging and the final 2 GB performance pass.
+An ad-hoc signed `.app` can be built with `xtask bundle`; see Packaging below.
+Next: cell/row selection, release signing/notarization and the final 2 GB performance pass.
 
 ## Requirements
 
@@ -95,3 +96,33 @@ on stable Rust 1.99. `vendor/gpui-pre-macros` replaces the string call with
 `strip_prefix`; `vendor/gpui-pre` replaces `DropGuard` with a small stable guard.
 `Cargo.toml` patches both crates to the vendored copies. Remove the patches once
 upstream no longer needs the unstable APIs.
+
+
+## Packaging
+
+Build a local `.app` (ad-hoc signed) from the debug or release binary:
+
+```sh
+cargo build -p csvx-app
+cargo run -p xtask -- bundle --debug
+open "dist/CSV Explorer.app"
+```
+
+For a release app and DMG:
+
+```sh
+cargo build --release -p csvx-app
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+  cargo run -p xtask -- bundle
+```
+
+`hdiutil` needs a normal, non-sandboxed shell; the script still produces a valid
+`.app` if DMG creation is unavailable. For distribution, replace the placeholder
+bundle id `dev.csvx.csv-explorer` in `xtask/src/main.rs`, sign with a Developer ID,
+then notarize and staple:
+
+```sh
+xcrun notarytool submit dist/CSV-Explorer-0.1.0.dmg \
+  --apple-id "you@example.com" --team-id TEAMID --password "$APP_PASSWORD" --wait
+xcrun stapler staple dist/CSV-Explorer-0.1.0.dmg
+```
