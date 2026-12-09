@@ -212,7 +212,9 @@ impl Actor {
         let result = self.conn.execute_batch(&create);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = monitor.join();
-        result?;
+        if let Err(error) = result {
+            return Err(map_query_error(error));
+        }
 
         let rows = self.count(table)?;
         let _ = self.events.send_blocking(ProgressEvent {
@@ -326,7 +328,9 @@ impl Actor {
         let mut stmt = self.conn.prepare(trimmed)?;
         if stmt.column_count() == 0 {
             drop(stmt);
-            self.conn.execute_batch(trimmed)?;
+            if let Err(error) = self.conn.execute_batch(trimmed) {
+                return Err(map_query_error(error));
+            }
             return Ok(QueryResult {
                 message: Some("OK".into()),
                 elapsed_ms: started.elapsed().as_millis(),
@@ -334,7 +338,7 @@ impl Actor {
             });
         }
 
-        let stream = stmt.stream_arrow([])?;
+        let stream = stmt.stream_arrow([]).map_err(map_query_error)?;
         let schema = stream.get_schema();
         let columns = schema
             .fields()
@@ -348,7 +352,7 @@ impl Actor {
         };
 
         'outer: for batch in stream {
-            let batch = batch?;
+            let batch = batch.map_err(map_query_error)?;
             for row_index in 0..batch.num_rows() {
                 if result.rows.len() >= limit {
                     result.truncated = true;
@@ -397,6 +401,7 @@ pub(crate) fn open_memory() -> EngineResult<Connection> {
 pub(crate) fn spawn_actor(conn: Connection) -> super::EngineHandle {
     let (tx, rx) = async_channel::unbounded::<Request>();
     let (event_tx, event_rx) = async_channel::unbounded::<ProgressEvent>();
+    let interrupt = conn.interrupt_handle();
 
     std::thread::Builder::new()
         .name("csvx-engine".into())
@@ -414,5 +419,15 @@ pub(crate) fn spawn_actor(conn: Connection) -> super::EngineHandle {
     super::EngineHandle {
         tx,
         events: event_rx,
+        interrupt,
+    }
+}
+
+fn map_query_error(error: duckdb::Error) -> EngineError {
+    let message = error.to_string();
+    if message.to_ascii_lowercase().contains("interrupt") {
+        EngineError::Cancelled
+    } else {
+        EngineError::DuckDb(message)
     }
 }

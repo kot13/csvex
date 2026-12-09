@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use csvx_engine::{ColumnSpec, EngineHandle, Inspection, ProgressEvent, QueryResult};
+use csvx_engine::{
+    ColumnSpec, EngineError, EngineHandle, GridQuery, Inspection, ProgressEvent, QueryResult,
+    TableInfo,
+};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -10,6 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 
+use crate::session::Session;
 use crate::settings::{Density, LocaleSetting, Settings, ThemeSetting};
 use crate::virtual_table::VirtualTable;
 
@@ -25,6 +29,7 @@ pub struct Workspace {
     settings: Settings,
     screen: Screen,
     tables: Vec<Entity<VirtualTable>>,
+    subscriptions: Vec<Subscription>,
     busy: bool,
     error: Option<String>,
     settings_open: bool,
@@ -72,6 +77,7 @@ impl Workspace {
             settings,
             screen: Screen::Welcome,
             tables: Vec::new(),
+            subscriptions: Vec::new(),
             busy: false,
             error: startup_error,
             settings_open: false,
@@ -84,6 +90,10 @@ impl Workspace {
 
         if let Ok(path) = std::env::var("CSVX_OPEN_FILE") {
             workspace.inspect_path(PathBuf::from(path), window, cx);
+        } else if let Some(session) = Session::load() {
+            if !session.tabs.is_empty() {
+                workspace.restore_session(session, window, cx);
+            }
         }
         workspace
     }
@@ -120,6 +130,93 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    fn restore_session(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            for tab in session.tabs {
+                let rows = match engine.count(tab.table.clone()).await {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        tracing::warn!("skipping missing table {}: {error}", tab.table);
+                        continue;
+                    }
+                };
+                let info = TableInfo {
+                    name: tab.table.clone(),
+                    columns: tab.columns.clone(),
+                    rows,
+                };
+                let table = {
+                    let engine = engine.clone();
+                    let title = tab.title.clone();
+                    let query = tab.query.clone();
+                    let filter_column = tab.filter_column.clone();
+                    let filter_value = tab.filter_value.clone();
+                    this.update_in(cx, move |_, window, cx| {
+                        cx.new(|cx| {
+                            VirtualTable::new(
+                                engine,
+                                title,
+                                info,
+                                query,
+                                filter_column,
+                                filter_value,
+                                window,
+                                cx,
+                            )
+                        })
+                    })
+                };
+                let table = match table {
+                    Ok(table) => table,
+                    Err(_) => break,
+                };
+                let _ = this.update_in(cx, |this, _, cx| {
+                    let subscription = cx.subscribe(&table, |this, _, _, cx| {
+                        this.schedule_session_save(cx);
+                    });
+                    this.subscriptions.push(subscription);
+                    this.tables.push(table);
+                    cx.notify();
+                });
+            }
+            let active = session.active.unwrap_or(0);
+            let _ = this.update_in(cx, |this, _, cx| {
+                if !this.tables.is_empty() {
+                    this.screen = Screen::Table(active.min(this.tables.len() - 1));
+                    this.save_session(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.save_session(cx));
+        })
+        .detach();
+    }
+
+    fn save_session(&self, cx: &App) {
+        let tabs = self
+            .tables
+            .iter()
+            .map(|table| table.read(cx).session_tab())
+            .collect();
+        let active = match &self.screen {
+            Screen::Table(index) => Some(*index),
+            _ => None,
+        };
+        Session {
+            version: 1,
+            tabs,
+            active,
+        }
+        .save();
     }
 
     fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,10 +277,30 @@ impl Workspace {
                         this.busy = false;
                         this.import_progress = None;
                         let index = this.tables.len();
-                        let table =
-                            cx.new(|cx| VirtualTable::new(engine.clone(), title, info, window, cx));
+                        let filter_column = info
+                            .columns
+                            .first()
+                            .map(|column| column.name.clone())
+                            .unwrap_or_default();
+                        let table = cx.new(|cx| {
+                            VirtualTable::new(
+                                engine.clone(),
+                                title,
+                                info,
+                                GridQuery::default(),
+                                filter_column,
+                                String::new(),
+                                window,
+                                cx,
+                            )
+                        });
+                        let subscription = cx.subscribe(&table, |this, _, _, cx| {
+                            this.schedule_session_save(cx);
+                        });
+                        this.subscriptions.push(subscription);
                         this.tables.push(table);
                         this.screen = Screen::Table(index);
+                        this.save_session(cx);
                         if std::env::var_os("CSVX_DEBUG_GRID").is_some() {
                             eprintln!(
                                 "import complete: tables={} screen=Table({index})",
@@ -233,7 +350,9 @@ impl Workspace {
                 Err(error) => {
                     let _ = this.update_in(cx, |this, _, cx| {
                         this.sql_running = false;
-                        this.sql_error = Some(error.to_string());
+                        if !matches!(error, EngineError::Cancelled) {
+                            this.sql_error = Some(error.to_string());
+                        }
                         cx.notify();
                     });
                 }
@@ -358,7 +477,16 @@ impl Workspace {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.export_sql(window, cx)),
                             ),
-                    ),
+                    )
+                    .when(self.sql_running, |this| {
+                        let engine = self.engine.clone();
+                        this.child(
+                            Button::new("sql-stop")
+                                .label(t!("app.cancel").to_string())
+                                .outline()
+                                .on_click(move |_, _, _| engine.cancel()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -440,6 +568,7 @@ impl Workspace {
                 self.screen = Screen::Table(self.tables.len() - 1);
             }
         }
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -462,6 +591,7 @@ impl Workspace {
             bar = bar
                 .child(tab.on_click(cx.listener(move |this, _, _, cx| {
                     this.screen = Screen::Table(index);
+                    this.save_session(cx);
                     cx.notify();
                 })))
                 .child(
@@ -482,6 +612,7 @@ impl Workspace {
         bar.child(div().flex_1())
             .child(sql.on_click(cx.listener(|this, _, _, cx| {
                 this.screen = Screen::Sql;
+                this.save_session(cx);
                 cx.notify();
             })))
     }
@@ -575,6 +706,15 @@ impl Workspace {
                     .flex_row()
                     .justify_end()
                     .gap_2()
+                    .when(self.busy, |this| {
+                        let engine = self.engine.clone();
+                        this.child(
+                            Button::new("preview-stop")
+                                .label(t!("app.cancel").to_string())
+                                .outline()
+                                .on_click(move |_, _, _| engine.cancel()),
+                        )
+                    })
                     .child(
                         Button::new("preview-cancel")
                             .label(t!("app.cancel").to_string())

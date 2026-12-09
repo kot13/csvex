@@ -2,6 +2,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 mod app;
 mod i18n;
+mod session;
 pub mod settings;
 mod virtual_table;
 

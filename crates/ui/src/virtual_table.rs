@@ -14,7 +14,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 
+use crate::session::SessionTab;
+
 const PAGE_SIZE: usize = 500;
+
+#[derive(Clone, Copy)]
+pub enum TableChanged {
+    Query,
+}
 
 #[derive(Default)]
 struct Shared {
@@ -196,6 +203,7 @@ impl TableDelegate for GridDelegate {
         }
         self.restart(cx);
         cx.notify();
+        let _ = self.view.update(cx, |_, cx| cx.emit(TableChanged::Query));
     }
 
     fn render_td(
@@ -270,6 +278,7 @@ impl TableDelegate for GridDelegate {
 
 pub struct VirtualTable {
     pub title: String,
+    table_name: String,
     columns: Vec<ColumnSpec>,
     shared: Arc<Mutex<Shared>>,
     table: Entity<TableState<GridDelegate>>,
@@ -282,20 +291,31 @@ impl VirtualTable {
         engine: EngineHandle,
         title: String,
         info: TableInfo,
+        query: GridQuery,
+        filter_column: String,
+        filter_value: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let filter_column = if info
+            .columns
+            .iter()
+            .any(|column| column.name == filter_column)
+        {
+            filter_column
+        } else {
+            info.columns
+                .first()
+                .map(|column| column.name.clone())
+                .unwrap_or_default()
+        };
         let shared = Arc::new(Mutex::new(Shared {
             total_rows: info.rows,
             filtered_rows: info.rows,
+            query,
             ..Shared::default()
         }));
         let view = cx.entity().downgrade();
-        let filter_column = info
-            .columns
-            .first()
-            .map(|column| column.name.clone())
-            .unwrap_or_default();
 
         let delegate = GridDelegate {
             engine: engine.clone(),
@@ -310,7 +330,14 @@ impl VirtualTable {
                 .row_selectable(false)
                 .col_selectable(false)
         });
-        let filter_input = cx.new(|cx| InputState::new(window, cx));
+        let filter_input = cx.new(|cx| {
+            let input = InputState::new(window, cx);
+            if filter_value.is_empty() {
+                input
+            } else {
+                input.default_value(filter_value)
+            }
+        });
 
         table.update(cx, |state, cx| {
             state.delegate_mut().restart(cx);
@@ -326,11 +353,30 @@ impl VirtualTable {
 
         Self {
             title,
+            table_name: info.name,
             columns: info.columns,
             shared,
             table,
             filter_input,
             filter_column,
+        }
+    }
+
+    pub fn session_tab(&self) -> SessionTab {
+        let shared = self.shared.lock().expect("grid state");
+        let filter_value = shared
+            .query
+            .filters
+            .first()
+            .map(|filter| filter.value.clone())
+            .unwrap_or_default();
+        SessionTab {
+            title: self.title.clone(),
+            table: self.table_name.clone(),
+            columns: self.columns.clone(),
+            query: shared.query.clone(),
+            filter_column: self.filter_column.clone(),
+            filter_value,
         }
     }
 
@@ -351,6 +397,7 @@ impl VirtualTable {
         self.table.update(cx, |state, cx| {
             state.delegate_mut().restart(cx);
         });
+        cx.emit(TableChanged::Query);
         cx.notify();
     }
 
@@ -362,6 +409,7 @@ impl VirtualTable {
         self.table.update(cx, |state, cx| {
             state.delegate_mut().restart(cx);
         });
+        cx.emit(TableChanged::Query);
         cx.notify();
     }
 
@@ -379,6 +427,8 @@ impl VirtualTable {
         self.clear_filter(cx);
     }
 }
+
+impl EventEmitter<TableChanged> for VirtualTable {}
 
 impl Render for VirtualTable {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

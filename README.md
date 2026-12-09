@@ -15,9 +15,11 @@ Working MVP slice:
 - Import preview (first 100 rows) and one-click import into a local DuckDB database.
 - Real import progress from DuckDB (`percentage` / rows processed); the progress bar
   falls back to an indeterminate state when DuckDB cannot estimate a plan.
+- Import and SQL queries can be cancelled from the UI through DuckDB's interrupt handle.
 - Schema detection scans the whole file up to 50 MB; larger files use a sample and the
   preview says so before import.
-- Multiple table tabs, each with its own filter and sort state.
+- Multiple table tabs, each with its own filter and sort state; tabs are restored
+  from `workspace.json` on the next launch, including filters and sort order.
 - Virtualized `DataTable` with a 500-row page cache; pages load as you scroll, so the
   table can address 10M+ rows without holding them in memory.
 - Sortable columns, row counts, filtered counts and `SUM` aggregates.
@@ -26,8 +28,7 @@ Working MVP slice:
 - Engine on a dedicated thread; UI never blocks on DuckDB.
 - Integration tests for inspect/import/page/filter/sort/stats/SQL/export.
 
-Next: session restore, cancelling long imports/queries, table export, cell/row
-selection, packaging and the final 1–2 GB performance pass.
+Next: table export, cell/row selection, packaging and the final 2 GB performance pass.
 
 ## Requirements
 
@@ -60,6 +61,7 @@ Data is stored in:
 ~/Library/Application Support/dev.csvx.CSV Explorer/
   workspace.duckdb
   settings.json
+  workspace.json      # open tabs, filters, sort, active tab
 ```
 
 For sandboxed/CI runs, point the data directory elsewhere:

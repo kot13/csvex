@@ -4,6 +4,9 @@ pub mod schema;
 pub mod sql;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use duckdb::InterruptHandle;
 
 pub use error::{EngineError, EngineResult};
 pub use schema::{
@@ -76,6 +79,7 @@ pub(crate) enum Request {
 pub struct EngineHandle {
     pub(crate) tx: async_channel::Sender<Request>,
     pub(crate) events: async_channel::Receiver<ProgressEvent>,
+    pub(crate) interrupt: Arc<InterruptHandle>,
 }
 
 impl EngineHandle {
@@ -91,6 +95,12 @@ impl EngineHandle {
 
     pub fn shutdown(&self) {
         let _ = self.tx.send_blocking(Request::Shutdown);
+    }
+
+    /// Interrupt the query currently running on the DuckDB connection.
+    /// Safe to call from the UI thread while the engine thread is blocked.
+    pub fn cancel(&self) {
+        self.interrupt.interrupt();
     }
 
     /// Progress events from long-running imports. Multiple receivers are

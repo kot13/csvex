@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use csvx_engine::{EngineHandle, Filter, FilterOp, GridQuery, SortKey};
+use csvx_engine::{EngineError, EngineHandle, Filter, FilterOp, GridQuery, SortKey};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -125,4 +125,24 @@ fn filters_sort_and_stats() {
             .expect("search");
     assert_eq!(page.rows.len(), 1);
     assert_eq!(page.rows[0][1].as_deref(), Some("Beta LLC"));
+}
+
+#[test]
+fn cancelling_a_running_query() {
+    let engine = EngineHandle::open_in_memory().expect("engine");
+    let handle = engine.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        handle.cancel();
+    });
+
+    let result = pollster::block_on(
+        engine.run_sql("CREATE TABLE t AS SELECT i FROM range(500000000) t(i)", 10),
+    );
+    let _ = canceller.join();
+
+    assert!(
+        matches!(result, Err(EngineError::Cancelled)),
+        "expected cancellation, got {result:?}"
+    );
 }
