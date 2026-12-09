@@ -30,7 +30,7 @@ Working MVP slice:
 - Integration tests for inspect/import/page/filter/sort/stats/SQL/export.
 
 An ad-hoc signed `.app` can be built with `xtask bundle`; see Packaging below.
-Next: cell/row selection, release signing/notarization and the final 2 GB performance pass.
+Next: cell/row selection, release signing/notarization and visual QA on a real display.
 
 ## Requirements
 
@@ -46,10 +46,12 @@ The first build compiles DuckDB from source and takes several minutes.
 |---|---|---|---|
 | 306 MB / 2M rows | 1.5 s | 2.3 s (~142 MB/s) | 49 MB |
 | 997 MB / 6.5M rows | 1.5 s | 6.5 s (~160 MB/s) | 155 MB |
+| 2.0 GB / 13M rows | 1.6 s | 13.3 s (~157 MB/s) | 312 MB |
 
 Import progress events arrive throughout (e.g. 0% → 13% → 26% → … → 100%).
-The 1 GB scenario stays well inside the 30 s budget; the app remains responsive
-while the virtualized table addresses all 6.5M rows.
+The 1 GB scenario stays well inside the 30 s budget and the 2 GB scenario inside
+the 60 s budget. The app imports both, keeps the virtualized table alive and
+restores the session on the next launch.
 
 ## Run
 
