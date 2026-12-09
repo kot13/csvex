@@ -1,19 +1,17 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use csvx_engine::{
-    ColumnSpec, EngineHandle, Filter, FilterOp, GridQuery, Inspection, ProgressEvent, QueryResult,
-    SortKey, Stats, TableInfo,
-};
+use csvx_engine::{ColumnSpec, EngineHandle, Inspection, ProgressEvent, QueryResult};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 
 use crate::settings::{Density, LocaleSetting, Settings, ThemeSetting};
+use crate::virtual_table::VirtualTable;
 
 enum Screen {
     Welcome,
@@ -22,27 +20,14 @@ enum Screen {
     Sql,
 }
 
-struct TableView {
-    title: String,
-    info: TableInfo,
-    rows: Vec<Vec<Option<String>>>,
-    offset: u64,
-    loading: bool,
-    query: GridQuery,
-    filtered_rows: u64,
-    stats: Stats,
-    filter_column: String,
-}
-
 pub struct Workspace {
     engine: EngineHandle,
     settings: Settings,
     screen: Screen,
-    tables: Vec<TableView>,
+    tables: Vec<Entity<VirtualTable>>,
     busy: bool,
     error: Option<String>,
     settings_open: bool,
-    filter_input: Entity<InputState>,
     import_progress: Option<ProgressEvent>,
     sql_input: Entity<TextareaState>,
     sql_result: Option<QueryResult>,
@@ -79,11 +64,10 @@ impl Workspace {
         })
         .detach();
 
-        let filter_input = cx.new(|cx| InputState::new(window, cx));
         let sql_input =
             cx.new(|cx| TextareaState::new(window, cx).default_value("SELECT 1 AS answer;"));
 
-        Self {
+        let mut workspace = Self {
             engine,
             settings,
             screen: Screen::Welcome,
@@ -91,16 +75,20 @@ impl Workspace {
             busy: false,
             error: startup_error,
             settings_open: false,
-            filter_input,
             import_progress: None,
             sql_input,
             sql_result: None,
             sql_error: None,
             sql_running: false,
+        };
+
+        if let Ok(path) = std::env::var("CSVX_OPEN_FILE") {
+            workspace.inspect_path(PathBuf::from(path), window, cx);
         }
+        workspace
     }
 
-    fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn inspect_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -109,6 +97,35 @@ impl Workspace {
         self.error = None;
         cx.notify();
 
+        cx.spawn_in(window, async move |this, cx| {
+            let auto_import = std::env::var("CSVX_AUTO_IMPORT").is_ok();
+            match engine.inspect(path).await {
+                Ok(inspection) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.busy = false;
+                        this.screen = Screen::Preview(Box::new(inspection));
+                        cx.notify();
+                        if auto_import {
+                            this.import_current(window, cx);
+                        }
+                    });
+                }
+                Err(error) => {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        this.busy = false;
+                        this.error = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         cx.spawn_in(window, async move |this, cx| {
             let file = rfd::AsyncFileDialog::new()
                 .add_filter("CSV / TSV", &["csv", "tsv"])
@@ -125,23 +142,7 @@ impl Workspace {
             };
 
             let path = file.path().to_path_buf();
-            match engine.inspect(path).await {
-                Ok(inspection) => {
-                    let _ = this.update_in(cx, |this, _, cx| {
-                        this.busy = false;
-                        this.screen = Screen::Preview(Box::new(inspection));
-                        cx.notify();
-                    });
-                }
-                Err(error) => {
-                    let _ = this.update_in(cx, |this, _, cx| {
-                        this.busy = false;
-                        this.import_progress = None;
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    });
-                }
-            }
+            let _ = this.update_in(cx, |this, window, cx| this.inspect_path(path, window, cx));
         })
         .detach();
     }
@@ -161,7 +162,6 @@ impl Workspace {
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| "CSV".to_string());
-        let page_size = self.settings.page_size;
         self.busy = true;
         self.error = None;
         self.import_progress = Some(ProgressEvent {
@@ -176,55 +176,22 @@ impl Workspace {
             let imported = engine.import(spec, table.clone()).await;
             match imported {
                 Ok(info) => {
-                    let query = GridQuery::default();
-                    let page = engine
-                        .page_query(
-                            table.clone(),
-                            info.columns.clone(),
-                            query.clone(),
-                            0,
-                            page_size,
-                        )
-                        .await;
-                    match page {
-                        Ok(page) => {
-                            let stats = engine
-                                .stats(table.clone(), info.columns.clone(), query.clone())
-                                .await
-                                .unwrap_or_default();
-                            let filter_column = info
-                                .columns
-                                .first()
-                                .map(|column| column.name.clone())
-                                .unwrap_or_default();
-                            let _ = this.update_in(cx, |this, _, cx| {
-                                this.busy = false;
-                                this.import_progress = None;
-                                let index = this.tables.len();
-                                this.tables.push(TableView {
-                                    title,
-                                    info,
-                                    rows: page.rows,
-                                    offset: 0,
-                                    loading: false,
-                                    query,
-                                    filtered_rows: stats.rows,
-                                    stats,
-                                    filter_column,
-                                });
-                                this.screen = Screen::Table(index);
-                                cx.notify();
-                            });
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.busy = false;
+                        this.import_progress = None;
+                        let index = this.tables.len();
+                        let table =
+                            cx.new(|cx| VirtualTable::new(engine.clone(), title, info, window, cx));
+                        this.tables.push(table);
+                        this.screen = Screen::Table(index);
+                        if std::env::var_os("CSVX_DEBUG_GRID").is_some() {
+                            eprintln!(
+                                "import complete: tables={} screen=Table({index})",
+                                this.tables.len()
+                            );
                         }
-                        Err(error) => {
-                            let _ = this.update_in(cx, |this, _, cx| {
-                                this.busy = false;
-                                this.import_progress = None;
-                                this.error = Some(error.to_string());
-                                cx.notify();
-                            });
-                        }
-                    }
+                        cx.notify();
+                    });
                 }
                 Err(error) => {
                     let _ = this.update_in(cx, |this, _, cx| {
@@ -237,155 +204,6 @@ impl Workspace {
             }
         })
         .detach();
-    }
-
-    fn active_table(&self) -> Option<&TableView> {
-        match &self.screen {
-            Screen::Table(index) => self.tables.get(*index),
-            _ => None,
-        }
-    }
-
-    fn active_table_mut(&mut self) -> Option<&mut TableView> {
-        match &self.screen {
-            Screen::Table(index) => self.tables.get_mut(*index),
-            _ => None,
-        }
-    }
-
-    fn load_page(&mut self, offset: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let index = match &self.screen {
-            Screen::Table(index) => *index,
-            _ => return,
-        };
-        let Some(table) = self.tables.get(index) else {
-            return;
-        };
-        if table.loading {
-            return;
-        }
-        let info = table.info.clone();
-        let query = table.query.clone();
-        let engine = self.engine.clone();
-        let page_size = self.settings.page_size;
-        if let Some(table) = self.tables.get_mut(index) {
-            table.loading = true;
-        }
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let page = engine
-                .page_query(
-                    info.name.clone(),
-                    info.columns.clone(),
-                    query.clone(),
-                    offset,
-                    page_size,
-                )
-                .await;
-            match page {
-                Ok(page) => {
-                    let stats = engine
-                        .stats(info.name.clone(), info.columns.clone(), query)
-                        .await
-                        .unwrap_or_default();
-                    let _ = this.update_in(cx, |this, _, cx| {
-                        if let Screen::Table(index) = &this.screen {
-                            if let Some(table) = this.tables.get_mut(*index) {
-                                table.rows = page.rows;
-                                table.offset = page.offset;
-                                table.loading = false;
-                                table.filtered_rows = stats.rows;
-                                table.stats = stats;
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
-                Err(error) => {
-                    let _ = this.update_in(cx, |this, _, cx| {
-                        if let Screen::Table(index) = &this.screen {
-                            if let Some(table) = this.tables.get_mut(*index) {
-                                table.loading = false;
-                            }
-                        }
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn apply_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.filter_input.read(cx).value().to_string();
-        let Some(table) = self.active_table_mut() else {
-            return;
-        };
-        table.query.filters = if value.trim().is_empty() {
-            Vec::new()
-        } else {
-            vec![Filter {
-                column: table.filter_column.clone(),
-                op: FilterOp::Contains,
-                value,
-            }]
-        };
-        table.offset = 0;
-        self.load_page(0, window, cx);
-    }
-
-    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(table) = self.active_table_mut() {
-            table.query.filters.clear();
-            table.offset = 0;
-        }
-        self.load_page(0, window, cx);
-    }
-
-    fn cycle_filter_column(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self.active_table_mut() else {
-            return;
-        };
-        if table.info.columns.is_empty() {
-            return;
-        }
-        let current = table
-            .info
-            .columns
-            .iter()
-            .position(|column| column.name == table.filter_column)
-            .unwrap_or(0) as i32;
-        let next = (current + delta).rem_euclid(table.info.columns.len() as i32) as usize;
-        table.filter_column = table.info.columns[next].name.clone();
-        table.query.filters.clear();
-        table.offset = 0;
-        self.load_page(0, window, cx);
-    }
-
-    fn toggle_sort(&mut self, column: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self.active_table_mut() else {
-            return;
-        };
-        table.query.sort = match &table.query.sort {
-            Some(sort) if sort.column == column => {
-                if sort.descending {
-                    None
-                } else {
-                    Some(SortKey {
-                        column,
-                        descending: true,
-                    })
-                }
-            }
-            _ => Some(SortKey {
-                column,
-                descending: false,
-            }),
-        };
-        table.offset = 0;
-        self.load_page(0, window, cx);
     }
 
     fn run_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -502,7 +320,7 @@ impl Workspace {
                                 ""
                             )),
                     )
-                    .child(self.render_grid(&columns, &result.rows, None, false, cx))
+                    .child(self.render_grid(&columns, &result.rows, cx))
                     .into_any_element()
             }
         } else {
@@ -638,7 +456,8 @@ impl Workspace {
 
         for (index, table) in self.tables.iter().enumerate() {
             let active = matches!(self.screen, Screen::Table(current) if current == index);
-            let mut tab = Button::new(format!("tab-{index}")).label(table.title.clone());
+            let title = table.read(cx).title.clone();
+            let mut tab = Button::new(format!("tab-{index}")).label(title);
             tab = if active { tab.primary() } else { tab.ghost() };
             bar = bar
                 .child(tab.on_click(cx.listener(move |this, _, _, cx| {
@@ -749,13 +568,7 @@ impl Workspace {
             .when(self.busy, |this| {
                 this.child(self.render_import_progress(cx))
             })
-            .child(self.render_grid(
-                &inspection.spec.columns,
-                &inspection.preview,
-                None,
-                false,
-                cx,
-            ))
+            .child(self.render_grid(&inspection.spec.columns, &inspection.preview, cx))
             .child(
                 div()
                     .flex()
@@ -834,232 +647,37 @@ impl Workspace {
             )
     }
 
-    fn render_table(&self, table: &TableView, cx: &mut Context<Self>) -> impl IntoElement {
-        let page_size = self.settings.page_size.max(1) as u64;
-        let page_number = table.offset / page_size + 1;
-        let total_pages = (table.filtered_rows + page_size - 1) / page_size;
-
-        let total_label = if table.filtered_rows == table.info.rows {
-            format!("{} {}", format_number(table.info.rows), t!("table.rows"))
-        } else {
-            format!(
-                "{} / {} {}",
-                format_number(table.filtered_rows),
-                format_number(table.info.rows),
-                t!("table.rows")
-            )
-        };
-
-        let sums = table
-            .stats
-            .sums
-            .iter()
-            .filter_map(|sum| {
-                sum.value
-                    .as_ref()
-                    .map(|value| format!("Σ {} = {}", sum.column, value))
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .p_4()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_size(px(20.)).child(table.info.name.clone()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(total_label),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("table-prev")
-                            .label(t!("table.prev").to_string())
-                            .outline()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(table) = this.active_table() {
-                                    let offset =
-                                        table.offset.saturating_sub(this.settings.page_size as u64);
-                                    this.load_page(offset, window, cx);
-                                }
-                            })),
-                    )
-                    .child(div().text_sm().child(format!(
-                        "{} {} / {}",
-                        t!("table.page"),
-                        page_number,
-                        total_pages.max(1)
-                    )))
-                    .child(
-                        Button::new("table-next")
-                            .label(t!("table.next").to_string())
-                            .outline()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(table) = this.active_table() {
-                                    let offset = table.offset + this.settings.page_size as u64;
-                                    if offset < table.filtered_rows {
-                                        this.load_page(offset, window, cx);
-                                    }
-                                }
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("filter-column-prev")
-                            .label("‹")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cycle_filter_column(-1, window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(150.))
-                            .text_sm()
-                            .child(table.filter_column.clone()),
-                    )
-                    .child(
-                        Button::new("filter-column-next")
-                            .label("›")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cycle_filter_column(1, window, cx)
-                            })),
-                    )
-                    .child(div().w(px(260.)).child(Input::new(&self.filter_input)))
-                    .child(
-                        Button::new("filter-apply")
-                            .label(t!("table.apply_filter").to_string())
-                            .primary()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.apply_filter(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("filter-clear")
-                            .label(t!("table.clear").to_string())
-                            .outline()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.clear_filter(window, cx)),
-                            ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t!("table.sort_hint").to_string()),
-                    ),
-            )
-            .child(self.render_grid(
-                &table.info.columns,
-                &table.rows,
-                table.query.sort.as_ref(),
-                true,
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if table.loading {
-                                t!("table.loading").to_string()
-                            } else {
-                                format!(
-                                    "{} {} · {}",
-                                    format_number(table.offset + table.rows.len() as u64),
-                                    t!("table.rows"),
-                                    sums
-                                )
-                            }),
-                    )
-                    .child(
-                        Button::new("table-open-another")
-                            .label(t!("table.open_another").to_string())
-                            .outline()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_file(window, cx)),
-                            ),
-                    ),
-            )
-    }
-
     fn render_grid(
         &self,
         columns: &[ColumnSpec],
         rows: &[Vec<Option<String>>],
-        sort: Option<&SortKey>,
-        sortable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let cell_width = px(160.);
         let compact = self.settings.density == Density::Compact;
         let row_padding = if compact { px(3.) } else { px(6.) };
 
-        let mut header = div()
+        let header = div()
             .flex()
             .flex_row()
             .bg(cx.theme().muted)
             .border_b_1()
-            .border_color(cx.theme().border);
-
-        for column in columns {
-            let marker = match sort {
-                Some(sort) if sort.column == column.name => {
-                    if sort.descending {
-                        " ▼"
-                    } else {
-                        " ▲"
-                    }
-                }
-                _ => "",
-            };
-            let mut cell = div()
-                .id(format!("hdr-{}", column.name))
-                .w(cell_width)
-                .flex_shrink_0()
-                .px_2()
-                .py_2()
-                .text_sm()
-                .child(format!("{}{marker}", column.name))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(column.duck_type.clone()),
-                );
-            if sortable {
-                let key = column.name.clone();
-                cell = cell
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_sort(key.clone(), window, cx)
-                    }));
-            }
-            header = header.child(cell);
-        }
+            .border_color(cx.theme().border)
+            .children(columns.iter().map(|column| {
+                div()
+                    .w(cell_width)
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_2()
+                    .text_sm()
+                    .child(column.name.clone())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(column.duck_type.clone()),
+                    )
+            }));
 
         let body = div()
             .flex()
@@ -1281,7 +899,12 @@ impl Render for Workspace {
             Screen::Welcome => self.render_welcome(cx).into_any_element(),
             Screen::Preview(inspection) => self.render_preview(inspection, cx).into_any_element(),
             Screen::Table(index) => match self.tables.get(*index) {
-                Some(table) => self.render_table(table, cx).into_any_element(),
+                Some(table) => {
+                    if std::env::var_os("CSVX_DEBUG_GRID").is_some() {
+                        eprintln!("workspace render Table({index})");
+                    }
+                    table.clone().into_any_element()
+                }
                 None => self.render_welcome(cx).into_any_element(),
             },
             Screen::Sql => self.render_sql(cx).into_any_element(),

@@ -3,6 +3,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod app;
 mod i18n;
 pub mod settings;
+mod virtual_table;
 
 use gpui_kit::component as gpui_component;
 use gpui_kit::*;

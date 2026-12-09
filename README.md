@@ -17,15 +17,17 @@ Working MVP slice:
   falls back to an indeterminate state when DuckDB cannot estimate a plan.
 - Schema detection scans the whole file up to 50 MB; larger files use a sample and the
   preview says so before import.
-- Multiple table tabs, each with its own paged view, filter and sort state.
-- Paged table view with 500 rows per page, row counts, sums and sortable headers.
+- Multiple table tabs, each with its own filter and sort state.
+- Virtualized `DataTable` with a 500-row page cache; pages load as you scroll, so the
+  table can address 10M+ rows without holding them in memory.
+- Sortable columns, row counts, filtered counts and `SUM` aggregates.
 - One-column contains filter with column picker; filtered counts and `SUM` updates.
 - SQL console (`SQL` tab): multi-line editor, run, result grid, export to CSV.
 - Engine on a dedicated thread; UI never blocks on DuckDB.
 - Integration tests for inspect/import/page/filter/sort/stats/SQL/export.
 
-Next: virtualized page cache for 10M+ rows, session restore, query progress,
-cell/row selection, table export, packaging and the 1–2 GB performance pass.
+Next: session restore, cancelling long imports/queries, table export, cell/row
+selection, packaging and the final 1–2 GB performance pass.
 
 ## Requirements
 
@@ -35,15 +37,16 @@ cell/row selection, table export, packaging and the 1–2 GB performance pass.
 
 The first build compiles DuckDB from source and takes several minutes.
 
-## Measured locally (M1, debug build, 306 MB / 2M rows)
+## Measured locally (M1, debug build)
 
-| Step | Time |
-|---|---|
-| Inspect + preview (sampled, 500k rows) | 1.5 s |
-| Import into DuckDB | 2.3 s (~142 MB/s) |
-| Progress events | 0% → 41% → 100% |
+| Fixture | Inspect | Import | DB size |
+|---|---|---|---|
+| 306 MB / 2M rows | 1.5 s | 2.3 s (~142 MB/s) | 49 MB |
+| 997 MB / 6.5M rows | 1.5 s | 6.5 s (~160 MB/s) | 155 MB |
 
-A 1 GB file should land around 7–10 s on this machine; the 30 s budget has headroom.
+Import progress events arrive throughout (e.g. 0% → 13% → 26% → … → 100%).
+The 1 GB scenario stays well inside the 30 s budget; the app remains responsive
+while the virtualized table addresses all 6.5M rows.
 
 ## Run
 
@@ -64,6 +67,17 @@ For sandboxed/CI runs, point the data directory elsewhere:
 ```sh
 CSVX_DATA_DIR=$PWD/tmp/data cargo run -p csvx-app
 ```
+
+For a headless smoke test of the whole import path, skip the file dialog:
+
+```sh
+CSVX_DATA_DIR=$PWD/tmp/data \
+CSVX_OPEN_FILE=$PWD/tmp/generated.csv \
+CSVX_AUTO_IMPORT=1 \
+cargo run -p csvx-app
+```
+
+Generate a fixture with `cargo run -p xtask -- gen --rows 2000000 --cols 20 --out tmp/generated2m.csv`.
 
 ## Test
 
