@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +23,7 @@ struct Shared {
     filtered_rows: u64,
     stats: Stats,
     pages: HashMap<usize, Arc<Vec<Vec<Option<String>>>>>,
+    page_order: VecDeque<usize>,
     pending: HashSet<(u64, usize)>,
     generation: u64,
     stats_pending: bool,
@@ -69,6 +70,13 @@ impl GridDelegate {
                     match result {
                         Ok(page_data) => {
                             state.pages.insert(page, Arc::new(page_data.rows));
+                            state.page_order.retain(|cached| *cached != page);
+                            state.page_order.push_back(page);
+                            while state.page_order.len() > 32 {
+                                if let Some(old) = state.page_order.pop_front() {
+                                    state.pages.remove(&old);
+                                }
+                            }
                             if std::env::var_os("CSVX_DEBUG_GRID").is_some() {
                                 eprintln!("grid page {page} fetched");
                             }
@@ -128,6 +136,7 @@ impl GridDelegate {
             let mut shared = self.shared.lock().expect("grid state");
             shared.generation = shared.generation.wrapping_add(1);
             shared.pages.clear();
+            shared.page_order.clear();
             shared.pending.clear();
             shared.stats_pending = false;
             shared.error = None;
