@@ -1,0 +1,38 @@
+[workspace]
+members = ["crates/engine", "crates/ui", "crates/app", "xtask"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[workspace.dependencies]
+gpui-kit = "=0.13.0"
+duckdb = { version = "~1.20001.0", features = ["bundled"] }
+rust-i18n = "4.2"
+sys-locale = "0.3"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+directories = "6"
+async-channel = "2"
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# gpui-pre-macros 0.3.16 uses `str::trim_prefix`, which is still unstable on
+# stable Rust 1.99. The only use on the macOS build path is a single-character
+# strip; patch it locally so the app builds on stable.
+[patch.crates-io]
+gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
+gpui-pre = { path = "vendor/gpui-pre" }

@@ -1,0 +1,170 @@
+_version: 2
+
+app:
+  title:
+    en: CSV Explorer
+    ru: CSV Explorer
+  open:
+    en: Open CSV…
+    ru: Открыть CSV…
+  settings:
+    en: Settings
+    ru: Настройки
+  close:
+    en: Close
+    ru: Закрыть
+  cancel:
+    en: Cancel
+    ru: Отмена
+  import:
+    en: Import
+    ru: Импортировать
+  error:
+    en: Something went wrong
+    ru: Что-то пошло не так
+  retry:
+    en: Try again
+    ru: Повторить
+
+welcome:
+  title:
+    en: Open a CSV and start exploring
+    ru: Откройте CSV и начните исследовать
+  subtitle:
+    en: Large files stay in DuckDB. The interface only renders the rows you see.
+    ru: Большие файлы остаются в DuckDB. Интерфейс рисует только те строки, которые вы видите.
+  hint:
+    en: CSV or TSV · UTF-8 · up to 2 GB in this build
+    ru: CSV или TSV · UTF-8 · до 2 ГБ в этой сборке
+
+preview:
+  title:
+    en: Import preview
+    ru: Предпросмотр импорта
+  file:
+    en: File
+    ru: Файл
+  size:
+    en: Size
+    ru: Размер
+  delimiter:
+    en: Delimiter
+    ru: Разделитель
+  header:
+    en: Header row
+    ru: Строка заголовков
+  columns:
+    en: Columns
+    ru: Колонки
+  first_rows:
+    en: First rows
+    ru: Первые строки
+  detected:
+    en: DuckDB detected the schema. Check the types before importing.
+    ru: DuckDB определил схему. Проверьте типы перед импортом.
+
+table:
+  rows:
+    en: rows
+    ru: строк
+  prev:
+    en: Previous
+    ru: Назад
+  next:
+    en: Next
+    ru: Вперёд
+  page:
+    en: Page
+    ru: Страница
+  open_another:
+    en: Open another file
+    ru: Открыть другой файл
+  apply_filter:
+    en: Apply
+    ru: Применить
+  clear:
+    en: Clear
+    ru: Сбросить
+  sort_hint:
+    en: Click a column header to sort
+    ru: Нажмите на заголовок колонки для сортировки
+  loading:
+    en: Loading…
+    ru: Загрузка…
+  empty:
+    en: No rows
+    ru: Нет строк
+
+settings:
+  title:
+    en: Settings
+    ru: Настройки
+  language:
+    en: Language
+    ru: Язык
+  theme:
+    en: Theme
+    ru: Тема
+  density:
+    en: Density
+    ru: Плотность
+  system:
+    en: System
+    ru: Системная
+  english:
+    en: English
+    ru: English
+  russian:
+    en: Русский
+    ru: Русский
+  light:
+    en: Light
+    ru: Светлая
+  dark:
+    en: Dark
+    ru: Тёмная
+  comfortable:
+    en: Comfortable
+    ru: Комфортная
+  compact:
+    en: Compact
+    ru: Компактная
+  hint:
+    en: Changes apply immediately and are saved on this Mac.
+    ru: Изменения применяются сразу и сохраняются на этом Mac.
+
+status:
+  ready:
+    en: Ready
+    ru: Готово
+  inspecting:
+    en: Reading CSV…
+    ru: Читаем CSV…
+  importing:
+    en: Importing into DuckDB…
+    ru: Импортируем в DuckDB…
+  loading:
+    en: Loading rows…
+    ru: Загружаем строки…
+
+error:
+  title:
+    en: Error
+    ru: Ошибка
+  no_file:
+    en: No file selected.
+    ru: Файл не выбран.
+
+sql:
+  title:
+    en: SQL
+    ru: SQL
+  run:
+    en: Run
+    ru: Выполнить
+  export:
+    en: Export CSV…
+    ru: Экспорт CSV…
+  empty:
+    en: Run a query to see results here. The SQL console has full access to the workspace database.
+    ru: Выполните запрос, чтобы увидеть результат. SQL-консоль имеет полный доступ к базе.

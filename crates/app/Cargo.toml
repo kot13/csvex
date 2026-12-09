@@ -1,0 +1,16 @@
+[package]
+name = "csvx-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "csv-explorer"
+path = "src/main.rs"
+
+[dependencies]
+csvx-ui = { path = "../ui" }
+gpui-kit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

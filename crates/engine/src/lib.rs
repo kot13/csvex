@@ -1,0 +1,209 @@
+mod actor;
+pub mod error;
+pub mod schema;
+pub mod sql;
+
+use std::path::{Path, PathBuf};
+
+pub use error::{EngineError, EngineResult};
+pub use schema::{
+    ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery, Inspection, Page, QueryResult,
+    SortKey, Stats, TableInfo,
+};
+
+pub type Reply<T> = async_channel::Sender<EngineResult<T>>;
+
+pub(crate) enum Request {
+    Inspect {
+        path: PathBuf,
+        reply: Reply<Inspection>,
+    },
+    Import {
+        spec: CsvSpec,
+        table: String,
+        reply: Reply<TableInfo>,
+    },
+    Page {
+        table: String,
+        columns: Vec<ColumnSpec>,
+        offset: u64,
+        limit: u32,
+        reply: Reply<Page>,
+    },
+    Count {
+        table: String,
+        reply: Reply<u64>,
+    },
+    PageQuery {
+        table: String,
+        columns: Vec<ColumnSpec>,
+        query: GridQuery,
+        offset: u64,
+        limit: u32,
+        reply: Reply<Page>,
+    },
+    CountQuery {
+        table: String,
+        columns: Vec<ColumnSpec>,
+        query: GridQuery,
+        reply: Reply<u64>,
+    },
+    Stats {
+        table: String,
+        columns: Vec<ColumnSpec>,
+        query: GridQuery,
+        reply: Reply<Stats>,
+    },
+    RunSql {
+        sql: String,
+        limit: usize,
+        reply: Reply<QueryResult>,
+    },
+    ExportCsv {
+        sql: String,
+        path: PathBuf,
+        reply: Reply<u64>,
+    },
+    Shutdown,
+}
+
+/// A cheap, cloneable handle to the dedicated DuckDB thread.
+///
+/// Every method is asynchronous: the caller awaits a reply while the engine
+/// thread performs the blocking DuckDB work. `Connection` is `Send` but not
+/// `Sync`, so serializing calls through one thread keeps the model simple.
+#[derive(Clone)]
+pub struct EngineHandle {
+    pub(crate) tx: async_channel::Sender<Request>,
+}
+
+impl EngineHandle {
+    pub fn open(path: impl AsRef<Path>) -> EngineResult<Self> {
+        let conn = actor::open_database(path.as_ref())?;
+        Ok(actor::spawn_actor(conn))
+    }
+
+    pub fn open_in_memory() -> EngineResult<Self> {
+        let conn = actor::open_memory()?;
+        Ok(actor::spawn_actor(conn))
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send_blocking(Request::Shutdown);
+    }
+
+    async fn call<T>(&self, make: impl FnOnce(Reply<T>) -> Request) -> EngineResult<T> {
+        let (reply, receiver) = async_channel::bounded(1);
+        self.tx
+            .send(make(reply))
+            .await
+            .map_err(|_| EngineError::Stopped)?;
+        receiver.recv().await.map_err(|_| EngineError::Stopped)?
+    }
+
+    pub async fn inspect(&self, path: impl Into<PathBuf>) -> EngineResult<Inspection> {
+        let path = path.into();
+        self.call(|reply| Request::Inspect { path, reply }).await
+    }
+
+    pub async fn import(&self, spec: CsvSpec, table: String) -> EngineResult<TableInfo> {
+        self.call(|reply| Request::Import { spec, table, reply })
+            .await
+    }
+
+    pub async fn page(
+        &self,
+        table: impl Into<String>,
+        columns: Vec<ColumnSpec>,
+        offset: u64,
+        limit: u32,
+    ) -> EngineResult<Page> {
+        self.call(|reply| Request::Page {
+            table: table.into(),
+            columns,
+            offset,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn count(&self, table: impl Into<String>) -> EngineResult<u64> {
+        self.call(|reply| Request::Count {
+            table: table.into(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn page_query(
+        &self,
+        table: impl Into<String>,
+        columns: Vec<ColumnSpec>,
+        query: GridQuery,
+        offset: u64,
+        limit: u32,
+    ) -> EngineResult<Page> {
+        self.call(|reply| Request::PageQuery {
+            table: table.into(),
+            columns,
+            query,
+            offset,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn count_query(
+        &self,
+        table: impl Into<String>,
+        columns: Vec<ColumnSpec>,
+        query: GridQuery,
+    ) -> EngineResult<u64> {
+        self.call(|reply| Request::CountQuery {
+            table: table.into(),
+            columns,
+            query,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn stats(
+        &self,
+        table: impl Into<String>,
+        columns: Vec<ColumnSpec>,
+        query: GridQuery,
+    ) -> EngineResult<Stats> {
+        self.call(|reply| Request::Stats {
+            table: table.into(),
+            columns,
+            query,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn run_sql(&self, sql: impl Into<String>, limit: usize) -> EngineResult<QueryResult> {
+        self.call(|reply| Request::RunSql {
+            sql: sql.into(),
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn export_csv(
+        &self,
+        sql: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) -> EngineResult<u64> {
+        self.call(|reply| Request::ExportCsv {
+            sql: sql.into(),
+            path: path.into(),
+            reply,
+        })
+        .await
+    }
+}

@@ -1,0 +1,5 @@
+id,name,amount,created_at,note
+1,ACME,1250.00,2026-01-02 10:15:00,"hello, world"
+2,Beta LLC,980.50,2026-01-02 10:16:00,
+3,"Gamma, Inc.",0.00,2026-01-03 09:00:00,"line
+break"

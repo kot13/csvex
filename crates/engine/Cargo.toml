@@ -1,0 +1,19 @@
+[package]
+name = "csvx-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+duckdb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-channel.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true
+pollster = "0.4"

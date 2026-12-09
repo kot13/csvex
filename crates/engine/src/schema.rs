@@ -1,0 +1,97 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ColumnSpec {
+    pub name: String,
+    pub duck_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CsvSpec {
+    pub path: String,
+    pub delimiter: char,
+    pub quote: char,
+    pub escape: char,
+    pub has_header: bool,
+    pub skip_rows: u32,
+    pub columns: Vec<ColumnSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Inspection {
+    pub spec: CsvSpec,
+    /// First 100 rows, already rendered as strings; `None` is SQL NULL.
+    pub preview: Vec<Vec<Option<String>>>,
+    pub file_size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableInfo {
+    pub name: String,
+    pub columns: Vec<ColumnSpec>,
+    pub rows: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub offset: u64,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub truncated: bool,
+    pub elapsed_ms: u128,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    Eq,
+    NotEq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Contains,
+    StartsWith,
+    EndsWith,
+    IsNull,
+    IsNotNull,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Filter {
+    pub column: String,
+    pub op: FilterOp,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SortKey {
+    pub column: String,
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GridQuery {
+    pub filters: Vec<Filter>,
+    /// Quick search across every text-castable column.
+    pub search: String,
+    pub sort: Option<SortKey>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnSum {
+    pub column: String,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    pub rows: u64,
+    pub sums: Vec<ColumnSum>,
+}
