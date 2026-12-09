@@ -67,6 +67,13 @@ pub(crate) enum Request {
         path: PathBuf,
         reply: Reply<u64>,
     },
+    ExportTableCsv {
+        table: String,
+        columns: Vec<ColumnSpec>,
+        query: GridQuery,
+        path: PathBuf,
+        reply: Reply<()>,
+    },
     Shutdown,
 }
 
@@ -218,6 +225,23 @@ impl EngineHandle {
     ) -> EngineResult<u64> {
         self.call(|reply| Request::ExportCsv {
             sql: sql.into(),
+            path: path.into(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn export_table_csv(
+        &self,
+        table: impl Into<String>,
+        columns: Vec<ColumnSpec>,
+        query: GridQuery,
+        path: impl Into<PathBuf>,
+    ) -> EngineResult<()> {
+        self.call(|reply| Request::ExportTableCsv {
+            table: table.into(),
+            columns,
+            query,
             path: path.into(),
             reply,
         })

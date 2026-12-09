@@ -146,3 +146,37 @@ fn cancelling_a_running_query() {
         "expected cancellation, got {result:?}"
     );
 }
+
+
+#[test]
+fn export_table_view_with_filter() {
+    let engine = EngineHandle::open_in_memory().expect("engine");
+    let inspection = pollster::block_on(engine.inspect(fixture("basic.csv"))).expect("inspect");
+    let info = pollster::block_on(engine.import(inspection.spec, "ds_view_export".into()))
+        .expect("import");
+    let query = GridQuery {
+        filters: vec![Filter {
+            column: "amount".into(),
+            op: FilterOp::Gte,
+            value: "1000".into(),
+        }],
+        search: String::new(),
+        sort: Some(SortKey {
+            column: "amount".into(),
+            descending: true,
+        }),
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("view.csv");
+    pollster::block_on(engine.export_table_csv(
+        "ds_view_export",
+        info.columns,
+        query,
+        &target,
+    ))
+    .expect("export");
+
+    let text = std::fs::read_to_string(target).expect("read export");
+    assert!(text.contains("ACME"));
+    assert!(!text.contains("Beta LLC"));
+}

@@ -258,17 +258,33 @@ fn where_clause(
     query: &crate::GridQuery,
     columns: &[ColumnSpec],
 ) -> EngineResult<(Option<String>, Vec<String>)> {
+    where_clause_mode(query, columns, false)
+}
+
+fn where_clause_mode(
+    query: &crate::GridQuery,
+    columns: &[ColumnSpec],
+    literal: bool,
+) -> EngineResult<(Option<String>, Vec<String>)> {
     let mut parts = Vec::new();
     let mut params = Vec::new();
+    let bind = |params: &mut Vec<String>, value: String| {
+        if literal {
+            quote_literal(&value)
+        } else {
+            params.push(value);
+            "?".to_string()
+        }
+    };
 
     if !query.search.trim().is_empty() {
         let mut search_parts = Vec::new();
         for column in columns {
+            let pattern = bind(&mut params, format!("%{}%", query.search.trim()));
             search_parts.push(format!(
-                "CAST({} AS VARCHAR) ILIKE ?",
+                "CAST({} AS VARCHAR) ILIKE {pattern}",
                 quote_ident(&column.name)
             ));
-            params.push(format!("%{}%", query.search.trim()));
         }
         if !search_parts.is_empty() {
             parts.push(format!("({})", search_parts.join(" OR ")));
@@ -283,16 +299,16 @@ fn where_clause(
             crate::FilterOp::IsNull => parts.push(format!("{ident} IS NULL")),
             crate::FilterOp::IsNotNull => parts.push(format!("{ident} IS NOT NULL")),
             crate::FilterOp::Contains => {
-                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE ?"));
-                params.push(format!("%{}%", filter.value));
+                let pattern = bind(&mut params, format!("%{}%", filter.value));
+                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE {pattern}"));
             }
             crate::FilterOp::StartsWith => {
-                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE ?"));
-                params.push(format!("{}%", filter.value));
+                let pattern = bind(&mut params, format!("{}%", filter.value));
+                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE {pattern}"));
             }
             crate::FilterOp::EndsWith => {
-                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE ?"));
-                params.push(format!("%{}", filter.value));
+                let pattern = bind(&mut params, format!("%{}", filter.value));
+                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE {pattern}"));
             }
             crate::FilterOp::Eq
             | crate::FilterOp::NotEq
@@ -309,8 +325,8 @@ fn where_clause(
                     crate::FilterOp::Lte => "<=",
                     _ => unreachable!(),
                 };
-                parts.push(format!("{ident} {operator} CAST(? AS {kind})"));
-                params.push(filter.value.clone());
+                let value = bind(&mut params, filter.value.clone());
+                parts.push(format!("{ident} {operator} CAST({value} AS {kind})"));
             }
         }
     }
@@ -416,5 +432,34 @@ pub fn stats_query_sql(
             .into_iter()
             .map(|column| column.name.clone())
             .collect(),
+    ))
+}
+
+/// Build a `COPY` statement for the current table view. Unlike the page query,
+/// this cannot bind parameters, so filter values are inlined as literals.
+pub fn export_table_sql(
+    table: &str,
+    columns: &[ColumnSpec],
+    query: &crate::GridQuery,
+    path: &str,
+) -> EngineResult<String> {
+    validate_identifier(table)?;
+    if columns.is_empty() {
+        return Err(EngineError::InvalidInput("table has no columns".into()));
+    }
+    let (r#where, _) = where_clause_mode(query, columns, true)?;
+    let where_sql = r#where
+        .map(|value| format!(" WHERE {value}"))
+        .unwrap_or_default();
+    let select = columns
+        .iter()
+        .map(|column| quote_ident(&column.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(
+        "COPY (SELECT {select} FROM {}{where_sql} {}) TO {} (FORMAT CSV, HEADER true)",
+        quote_ident(table),
+        order_clause(query, columns)?,
+        quote_literal(path)
     ))
 }

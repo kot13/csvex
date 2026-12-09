@@ -280,6 +280,7 @@ pub struct VirtualTable {
     pub title: String,
     table_name: String,
     columns: Vec<ColumnSpec>,
+    engine: EngineHandle,
     shared: Arc<Mutex<Shared>>,
     table: Entity<TableState<GridDelegate>>,
     filter_input: Entity<InputState>,
@@ -355,11 +356,39 @@ impl VirtualTable {
             title,
             table_name: info.name,
             columns: info.columns,
+            engine,
             shared,
             table,
             filter_input,
             filter_column,
         }
+    }
+
+    fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        let table = self.table_name.clone();
+        let columns = self.columns.clone();
+        let query = self.shared.lock().expect("grid state").query.clone();
+        let shared = self.shared.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let file = rfd::AsyncFileDialog::new()
+                .add_filter("CSV", &["csv"])
+                .save_file()
+                .await;
+            let Some(file) = file else {
+                return;
+            };
+            let result = engine
+                .export_table_csv(table, columns, query, file.path())
+                .await;
+            if let Err(error) = result {
+                let mut state = shared.lock().expect("grid state");
+                state.error = Some(error.to_string());
+            }
+            let _ = this.update_in(cx, |_, _, cx| cx.notify());
+        })
+        .detach();
     }
 
     pub fn session_tab(&self) -> SessionTab {
@@ -533,6 +562,14 @@ impl Render for VirtualTable {
                             .label(t!("table.clear").to_string())
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| this.clear_filter(cx))),
+                    )
+                    .child(
+                        Button::new("table-export")
+                            .label(t!("table.export").to_string())
+                            .outline()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.export_csv(window, cx)),
+                            ),
                     )
                     .child(div().flex_1())
                     .child(

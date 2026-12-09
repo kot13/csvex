@@ -13,7 +13,7 @@ use crate::schema::{
 };
 use crate::sql::{
     copy_to_csv_sql, count_query_sql, count_sql, create_table_sql, describe_sql_with_sample,
-    page_query_sql, page_sql, preview_sql_with_sample, stats_query_sql,
+    export_table_sql, page_query_sql, page_sql, preview_sql_with_sample, stats_query_sql,
 };
 
 pub(crate) struct Actor {
@@ -85,6 +85,15 @@ impl Actor {
             }
             Request::ExportCsv { sql, path, reply } => {
                 let _ = reply.send_blocking(self.export_csv(&sql, &path));
+            }
+            Request::ExportTableCsv {
+                table,
+                columns,
+                query,
+                path,
+                reply,
+            } => {
+                let _ = reply.send_blocking(self.export_table_csv(&table, &columns, &query, &path));
             }
             Request::Shutdown => {}
         }
@@ -383,6 +392,19 @@ impl Actor {
         let copy = copy_to_csv_sql(sql, &path)?;
         self.conn.execute_batch(&copy)?;
         Ok(0)
+    }
+
+    fn export_table_csv(
+        &mut self,
+        table: &str,
+        columns: &[ColumnSpec],
+        query: &GridQuery,
+        path: &Path,
+    ) -> EngineResult<()> {
+        let path = path.to_string_lossy();
+        let copy = export_table_sql(table, columns, query, &path)?;
+        self.conn.execute_batch(&copy)?;
+        Ok(())
     }
 }
 

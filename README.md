@@ -24,11 +24,12 @@ Working MVP slice:
   table can address 10M+ rows without holding them in memory.
 - Sortable columns, row counts, filtered counts and `SUM` aggregates.
 - One-column contains filter with column picker; filtered counts and `SUM` updates.
+- Export the current filtered/sorted table view to CSV.
 - SQL console (`SQL` tab): multi-line editor, run, result grid, export to CSV.
 - Engine on a dedicated thread; UI never blocks on DuckDB.
 - Integration tests for inspect/import/page/filter/sort/stats/SQL/export.
 
-Next: table export, cell/row selection, packaging and the final 2 GB performance pass.
+Next: cell/row selection, packaging and the final 2 GB performance pass.
 
 ## Requirements
 
