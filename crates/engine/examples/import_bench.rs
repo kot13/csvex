@@ -17,10 +17,7 @@ fn main() {
             }
             if let Some(pct) = event.pct {
                 if pct >= last + 10.0 || pct >= 100.0 {
-                    println!(
-                        "progress {pct:5.1}%  {} / {} rows",
-                        event.rows, event.total
-                    );
+                    println!("progress {pct:5.1}%  {} / {} rows", event.rows, event.total);
                     last = pct;
                 }
                 if pct >= 100.0 {
@@ -40,8 +37,8 @@ fn main() {
     );
 
     let import_start = Instant::now();
-    let info = pollster::block_on(engine.import(inspection.spec, "ds_bench".into()))
-        .expect("import");
+    let info =
+        pollster::block_on(engine.import(inspection.spec, "ds_bench".into())).expect("import");
     println!(
         "import: {} rows in {:?} ({:.1} MB/s)",
         info.rows,
