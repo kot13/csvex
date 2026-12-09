@@ -62,6 +62,9 @@ preview:
   detected:
     en: DuckDB detected the schema. Check the types before importing.
     ru: DuckDB определил схему. Проверьте типы перед импортом.
+  sampled:
+    en: Large file — types were detected from a sample. Import will fail clearly if later rows do not match.
+    ru: Большой файл — типы определены по выборке. Если дальше встретятся другие значения, импорт явно сообщит об ошибке.
 
 table:
   rows:

@@ -8,26 +8,29 @@ use duckdb::{Connection, params, params_from_iter};
 use crate::Request;
 use crate::error::{EngineError, EngineResult};
 use crate::schema::{
-    ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page, QueryResult, Stats, TableInfo,
+    ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page, ProgressEvent, QueryResult, Stats,
+    TableInfo,
 };
 use crate::sql::{
-    copy_to_csv_sql, count_query_sql, count_sql, create_table_sql, describe_sql, page_query_sql,
-    page_sql, preview_sql, stats_query_sql,
+    copy_to_csv_sql, count_query_sql, count_sql, create_table_sql, describe_sql_with_sample,
+    page_query_sql, page_sql, preview_sql_with_sample, stats_query_sql,
 };
 
 pub(crate) struct Actor {
     conn: Connection,
+    events: async_channel::Sender<ProgressEvent>,
 }
 
 impl Actor {
-    pub(crate) fn new(conn: Connection) -> Self {
+    pub(crate) fn new(conn: Connection, events: async_channel::Sender<ProgressEvent>) -> Self {
         // These are best-effort: an unsupported pragma should not prevent the app
         // from opening an existing database.
         let _ = conn.execute_batch(
             "SET threads = 8;
              SET preserve_insertion_order = false;",
         );
-        Self { conn }
+        let _ = conn.set_query_progress_tracking(true);
+        Self { conn, events }
     }
 
     pub(crate) fn handle(&mut self, request: Request) {
@@ -108,8 +111,15 @@ impl Actor {
             skip_rows,
             columns: Vec::new(),
         };
+        let sample_size = if file_size > 200 * 1024 * 1024 {
+            500_000
+        } else if file_size > 50 * 1024 * 1024 {
+            1_000_000
+        } else {
+            -1
+        };
 
-        let describe = describe_sql(&spec);
+        let describe = describe_sql_with_sample(&spec, sample_size);
         let mut stmt = self.conn.prepare(&describe)?;
         let mut rows = stmt.query([])?;
         let mut columns = Vec::new();
@@ -125,7 +135,7 @@ impl Actor {
         }
         spec.columns = columns;
 
-        let preview_sql = preview_sql(&spec, 100)?;
+        let preview_sql = preview_sql_with_sample(&spec, 100, sample_size)?;
         let mut stmt = self.conn.prepare(&preview_sql)?;
         let mut rows = stmt.query([])?;
         let mut preview = Vec::new();
@@ -141,6 +151,7 @@ impl Actor {
             spec,
             preview,
             file_size,
+            sampled: sample_size != -1,
         })
     }
 
@@ -175,8 +186,41 @@ impl Actor {
             ));
         }
         let create = create_table_sql(table, spec)?;
-        self.conn.execute_batch(&create)?;
+
+        let progress = self.conn.progress_handle();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_monitor = stop.clone();
+        let events = self.events.clone();
+        let monitor = std::thread::Builder::new()
+            .name("csvx-import-progress".into())
+            .spawn(move || {
+                while !stop_monitor.load(std::sync::atomic::Ordering::Relaxed) {
+                    let snapshot = progress.query_progress();
+                    if snapshot.is_available() {
+                        let _ = events.send_blocking(ProgressEvent {
+                            phase: "import".into(),
+                            pct: snapshot.percentage(),
+                            rows: snapshot.rows_processed(),
+                            total: snapshot.total_rows_to_process(),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            })
+            .map_err(|error| EngineError::Io(error.to_string()))?;
+
+        let result = self.conn.execute_batch(&create);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = monitor.join();
+        result?;
+
         let rows = self.count(table)?;
+        let _ = self.events.send_blocking(ProgressEvent {
+            phase: "import".into(),
+            pct: Some(100.0),
+            rows,
+            total: rows,
+        });
         Ok(TableInfo {
             name: table.to_string(),
             columns: spec.columns.clone(),
@@ -352,11 +396,12 @@ pub(crate) fn open_memory() -> EngineResult<Connection> {
 
 pub(crate) fn spawn_actor(conn: Connection) -> super::EngineHandle {
     let (tx, rx) = async_channel::unbounded::<Request>();
+    let (event_tx, event_rx) = async_channel::unbounded::<ProgressEvent>();
 
     std::thread::Builder::new()
         .name("csvx-engine".into())
         .spawn(move || {
-            let mut actor = Actor::new(conn);
+            let mut actor = Actor::new(conn, event_tx);
             while let Ok(request) = rx.recv_blocking() {
                 if matches!(request, Request::Shutdown) {
                     break;
@@ -366,5 +411,8 @@ pub(crate) fn spawn_actor(conn: Connection) -> super::EngineHandle {
         })
         .expect("failed to spawn csvx engine thread");
 
-    super::EngineHandle { tx }
+    super::EngineHandle {
+        tx,
+        events: event_rx,
+    }
 }

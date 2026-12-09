@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 pub use error::{EngineError, EngineResult};
 pub use schema::{
-    ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery, Inspection, Page, QueryResult,
-    SortKey, Stats, TableInfo,
+    ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery, Inspection, Page, ProgressEvent,
+    QueryResult, SortKey, Stats, TableInfo,
 };
 
 pub type Reply<T> = async_channel::Sender<EngineResult<T>>;
@@ -75,6 +75,7 @@ pub(crate) enum Request {
 #[derive(Clone)]
 pub struct EngineHandle {
     pub(crate) tx: async_channel::Sender<Request>,
+    pub(crate) events: async_channel::Receiver<ProgressEvent>,
 }
 
 impl EngineHandle {
@@ -90,6 +91,12 @@ impl EngineHandle {
 
     pub fn shutdown(&self) {
         let _ = self.tx.send_blocking(Request::Shutdown);
+    }
+
+    /// Progress events from long-running imports. Multiple receivers are
+    /// allowed, but the MVP consumes them from one place (the workspace).
+    pub fn events(&self) -> async_channel::Receiver<ProgressEvent> {
+        self.events.clone()
     }
 
     async fn call<T>(&self, make: impl FnOnce(Reply<T>) -> Request) -> EngineResult<T> {

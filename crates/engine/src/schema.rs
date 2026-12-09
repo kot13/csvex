@@ -23,6 +23,8 @@ pub struct Inspection {
     /// First 100 rows, already rendered as strings; `None` is SQL NULL.
     pub preview: Vec<Vec<Option<String>>>,
     pub file_size: u64,
+    /// True when the schema was detected from a sample rather than the whole file.
+    pub sampled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -94,4 +96,12 @@ pub struct ColumnSum {
 pub struct Stats {
     pub rows: u64,
     pub sums: Vec<ColumnSum>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgressEvent {
+    pub phase: String,
+    pub pct: Option<f64>,
+    pub rows: u64,
+    pub total: u64,
 }

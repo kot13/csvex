@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use csvx_engine::{
-    ColumnSpec, EngineHandle, Filter, FilterOp, GridQuery, Inspection, QueryResult, SortKey, Stats,
-    TableInfo,
+    ColumnSpec, EngineHandle, Filter, FilterOp, GridQuery, Inspection, ProgressEvent, QueryResult,
+    SortKey, Stats, TableInfo,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -43,6 +43,7 @@ pub struct Workspace {
     error: Option<String>,
     settings_open: bool,
     filter_input: Entity<InputState>,
+    import_progress: Option<ProgressEvent>,
     sql_input: Entity<TextareaState>,
     sql_result: Option<QueryResult>,
     sql_error: Option<String>,
@@ -65,6 +66,19 @@ impl Workspace {
 
         settings.apply(cx);
 
+        let events = engine.events();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.busy {
+                        this.import_progress = Some(event);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
         let filter_input = cx.new(|cx| InputState::new(window, cx));
         let sql_input =
             cx.new(|cx| TextareaState::new(window, cx).default_value("SELECT 1 AS answer;"));
@@ -78,6 +92,7 @@ impl Workspace {
             error: startup_error,
             settings_open: false,
             filter_input,
+            import_progress: None,
             sql_input,
             sql_result: None,
             sql_error: None,
@@ -121,6 +136,7 @@ impl Workspace {
                 Err(error) => {
                     let _ = this.update_in(cx, |this, _, cx| {
                         this.busy = false;
+                        this.import_progress = None;
                         this.error = Some(error.to_string());
                         cx.notify();
                     });
@@ -148,6 +164,12 @@ impl Workspace {
         let page_size = self.settings.page_size;
         self.busy = true;
         self.error = None;
+        self.import_progress = Some(ProgressEvent {
+            phase: "import".into(),
+            pct: Some(0.0),
+            rows: 0,
+            total: 0,
+        });
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -177,6 +199,7 @@ impl Workspace {
                                 .unwrap_or_default();
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.busy = false;
+                                this.import_progress = None;
                                 let index = this.tables.len();
                                 this.tables.push(TableView {
                                     title,
@@ -196,6 +219,7 @@ impl Workspace {
                         Err(error) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.busy = false;
+                                this.import_progress = None;
                                 this.error = Some(error.to_string());
                                 cx.notify();
                             });
@@ -205,6 +229,7 @@ impl Workspace {
                 Err(error) => {
                     let _ = this.update_in(cx, |this, _, cx| {
                         this.busy = false;
+                        this.import_progress = None;
                         this.error = Some(error.to_string());
                         cx.notify();
                     });
@@ -721,6 +746,9 @@ impl Workspace {
                     .text_color(cx.theme().muted_foreground)
                     .child(t!("preview.detected").to_string()),
             )
+            .when(self.busy, |this| {
+                this.child(self.render_import_progress(cx))
+            })
             .child(self.render_grid(
                 &inspection.spec.columns,
                 &inspection.preview,
@@ -747,6 +775,61 @@ impl Workspace {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.import_current(window, cx)),
                             ),
+                    ),
+            )
+    }
+
+    fn render_import_progress(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let width: f32 = 360.0;
+        let (label, fill) = match &self.import_progress {
+            Some(progress) => {
+                let pct = progress.pct;
+                let width_f = width as f64;
+                let fill = pct
+                    .map(|pct| (pct / 100.0 * width_f).clamp(0.0, width_f) as f32)
+                    .unwrap_or(0.0);
+                let label = match pct {
+                    Some(pct) => format!(
+                        "{} · {:.0}% · {} {}",
+                        t!("status.importing"),
+                        pct,
+                        format_number(progress.rows),
+                        t!("table.rows")
+                    ),
+                    None => format!(
+                        "{} · {} {}",
+                        t!("status.importing"),
+                        format_number(progress.rows),
+                        t!("table.rows")
+                    ),
+                };
+                (label, fill)
+            }
+            None => (t!("status.importing").to_string(), 0.0),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .w(px(width))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(cx.theme().muted)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(px(fill))
+                            .rounded_full()
+                            .bg(cx.theme().primary),
                     ),
             )
     }

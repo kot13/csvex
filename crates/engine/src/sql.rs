@@ -76,7 +76,14 @@ pub fn read_csv_expr(spec: &CsvSpec, sample_size: i64) -> String {
 }
 
 pub fn describe_sql(spec: &CsvSpec) -> String {
-    format!("DESCRIBE SELECT * FROM {}", read_csv_expr(spec, -1))
+    describe_sql_with_sample(spec, -1)
+}
+
+pub fn describe_sql_with_sample(spec: &CsvSpec, sample_size: i64) -> String {
+    format!(
+        "DESCRIBE SELECT * FROM {}",
+        read_csv_expr(spec, sample_size)
+    )
 }
 
 pub fn select_as_text(columns: &[ColumnSpec]) -> String {
@@ -94,6 +101,14 @@ pub fn select_as_text(columns: &[ColumnSpec]) -> String {
 }
 
 pub fn preview_sql(spec: &CsvSpec, limit: u32) -> EngineResult<String> {
+    preview_sql_with_sample(spec, limit, -1)
+}
+
+pub fn preview_sql_with_sample(
+    spec: &CsvSpec,
+    limit: u32,
+    sample_size: i64,
+) -> EngineResult<String> {
     if spec.columns.is_empty() {
         return Err(EngineError::InvalidInput(
             "no columns detected in CSV".into(),
@@ -102,7 +117,7 @@ pub fn preview_sql(spec: &CsvSpec, limit: u32) -> EngineResult<String> {
     Ok(format!(
         "SELECT {} FROM {} LIMIT {}",
         select_as_text(&spec.columns),
-        read_csv_expr(spec, -1),
+        read_csv_expr(spec, sample_size),
         limit
     ))
 }
