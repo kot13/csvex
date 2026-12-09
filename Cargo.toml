@@ -30,9 +30,10 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
 
-# gpui-pre-macros 0.3.16 uses `str::trim_prefix`, which is still unstable on
-# stable Rust 1.99. The only use on the macOS build path is a single-character
-# strip; patch it locally so the app builds on stable.
+# GPUI 0.3.16 uses std APIs that are still unstable on stable Rust 1.99
+# (`str::trim_prefix` in gpui-pre-macros, `std::mem::DropGuard` in gpui-pre).
+# The vendored copies replace those two uses with stable equivalents so the
+# app builds with the stable toolchain. Remove the patches once upstream does.
 [patch.crates-io]
 gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
 gpui-pre = { path = "vendor/gpui-pre" }

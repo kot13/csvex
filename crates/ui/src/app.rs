@@ -18,11 +18,12 @@ use crate::settings::{Density, LocaleSetting, Settings, ThemeSetting};
 enum Screen {
     Welcome,
     Preview(Box<Inspection>),
-    Table(TableView),
+    Table(usize),
     Sql,
 }
 
 struct TableView {
+    title: String,
     info: TableInfo,
     rows: Vec<Vec<Option<String>>>,
     offset: u64,
@@ -37,6 +38,7 @@ pub struct Workspace {
     engine: EngineHandle,
     settings: Settings,
     screen: Screen,
+    tables: Vec<TableView>,
     busy: bool,
     error: Option<String>,
     settings_open: bool,
@@ -71,6 +73,7 @@ impl Workspace {
             engine,
             settings,
             screen: Screen::Welcome,
+            tables: Vec::new(),
             busy: false,
             error: startup_error,
             settings_open: false,
@@ -138,6 +141,10 @@ impl Workspace {
         let engine = self.engine.clone();
         let spec = inspection.spec.clone();
         let table = table_name(Path::new(&spec.path));
+        let title = Path::new(&spec.path)
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "CSV".to_string());
         let page_size = self.settings.page_size;
         self.busy = true;
         self.error = None;
@@ -170,7 +177,9 @@ impl Workspace {
                                 .unwrap_or_default();
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.busy = false;
-                                this.screen = Screen::Table(TableView {
+                                let index = this.tables.len();
+                                this.tables.push(TableView {
+                                    title,
                                     info,
                                     rows: page.rows,
                                     offset: 0,
@@ -180,6 +189,7 @@ impl Workspace {
                                     stats,
                                     filter_column,
                                 });
+                                this.screen = Screen::Table(index);
                                 cx.notify();
                             });
                         }
@@ -204,8 +214,26 @@ impl Workspace {
         .detach();
     }
 
+    fn active_table(&self) -> Option<&TableView> {
+        match &self.screen {
+            Screen::Table(index) => self.tables.get(*index),
+            _ => None,
+        }
+    }
+
+    fn active_table_mut(&mut self) -> Option<&mut TableView> {
+        match &self.screen {
+            Screen::Table(index) => self.tables.get_mut(*index),
+            _ => None,
+        }
+    }
+
     fn load_page(&mut self, offset: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Screen::Table(table) = &mut self.screen else {
+        let index = match &self.screen {
+            Screen::Table(index) => *index,
+            _ => return,
+        };
+        let Some(table) = self.tables.get(index) else {
             return;
         };
         if table.loading {
@@ -215,7 +243,9 @@ impl Workspace {
         let query = table.query.clone();
         let engine = self.engine.clone();
         let page_size = self.settings.page_size;
-        table.loading = true;
+        if let Some(table) = self.tables.get_mut(index) {
+            table.loading = true;
+        }
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -235,20 +265,24 @@ impl Workspace {
                         .await
                         .unwrap_or_default();
                     let _ = this.update_in(cx, |this, _, cx| {
-                        if let Screen::Table(table) = &mut this.screen {
-                            table.rows = page.rows;
-                            table.offset = page.offset;
-                            table.loading = false;
-                            table.filtered_rows = stats.rows;
-                            table.stats = stats;
+                        if let Screen::Table(index) = &this.screen {
+                            if let Some(table) = this.tables.get_mut(*index) {
+                                table.rows = page.rows;
+                                table.offset = page.offset;
+                                table.loading = false;
+                                table.filtered_rows = stats.rows;
+                                table.stats = stats;
+                            }
                         }
                         cx.notify();
                     });
                 }
                 Err(error) => {
                     let _ = this.update_in(cx, |this, _, cx| {
-                        if let Screen::Table(table) = &mut this.screen {
-                            table.loading = false;
+                        if let Screen::Table(index) = &this.screen {
+                            if let Some(table) = this.tables.get_mut(*index) {
+                                table.loading = false;
+                            }
                         }
                         this.error = Some(error.to_string());
                         cx.notify();
@@ -261,29 +295,24 @@ impl Workspace {
 
     fn apply_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.filter_input.read(cx).value().to_string();
-        let column = {
-            let Screen::Table(table) = &mut self.screen else {
-                return;
-            };
-            table.query.filters = if value.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![Filter {
-                    column: table.filter_column.clone(),
-                    op: FilterOp::Contains,
-                    value,
-                }]
-            };
-            table.offset = 0;
-            table.filter_column.clone()
+        let Some(table) = self.active_table_mut() else {
+            return;
         };
-        if !column.is_empty() {
-            self.load_page(0, window, cx);
-        }
+        table.query.filters = if value.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![Filter {
+                column: table.filter_column.clone(),
+                op: FilterOp::Contains,
+                value,
+            }]
+        };
+        table.offset = 0;
+        self.load_page(0, window, cx);
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Screen::Table(table) = &mut self.screen {
+        if let Some(table) = self.active_table_mut() {
             table.query.filters.clear();
             table.offset = 0;
         }
@@ -291,53 +320,46 @@ impl Workspace {
     }
 
     fn cycle_filter_column(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = {
-            let Screen::Table(table) = &mut self.screen else {
-                return;
-            };
-            if table.info.columns.is_empty() {
-                return;
-            }
-            let current = table
-                .info
-                .columns
-                .iter()
-                .position(|column| column.name == table.filter_column)
-                .unwrap_or(0) as i32;
-            let next = (current + delta).rem_euclid(table.info.columns.len() as i32) as usize;
-            table.filter_column = table.info.columns[next].name.clone();
-            table.query.filters.clear();
-            table.offset = 0;
-            true
+        let Some(table) = self.active_table_mut() else {
+            return;
         };
-        if changed {
-            self.load_page(0, window, cx);
+        if table.info.columns.is_empty() {
+            return;
         }
+        let current = table
+            .info
+            .columns
+            .iter()
+            .position(|column| column.name == table.filter_column)
+            .unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(table.info.columns.len() as i32) as usize;
+        table.filter_column = table.info.columns[next].name.clone();
+        table.query.filters.clear();
+        table.offset = 0;
+        self.load_page(0, window, cx);
     }
 
     fn toggle_sort(&mut self, column: String, window: &mut Window, cx: &mut Context<Self>) {
-        {
-            let Screen::Table(table) = &mut self.screen else {
-                return;
-            };
-            table.query.sort = match &table.query.sort {
-                Some(sort) if sort.column == column => {
-                    if sort.descending {
-                        None
-                    } else {
-                        Some(SortKey {
-                            column,
-                            descending: true,
-                        })
-                    }
+        let Some(table) = self.active_table_mut() else {
+            return;
+        };
+        table.query.sort = match &table.query.sort {
+            Some(sort) if sort.column == column => {
+                if sort.descending {
+                    None
+                } else {
+                    Some(SortKey {
+                        column,
+                        descending: true,
+                    })
                 }
-                _ => Some(SortKey {
-                    column,
-                    descending: false,
-                }),
-            };
-            table.offset = 0;
-        }
+            }
+            _ => Some(SortKey {
+                column,
+                descending: false,
+            }),
+        };
+        table.offset = 0;
         self.load_page(0, window, cx);
     }
 
@@ -557,6 +579,69 @@ impl Workspace {
             )
     }
 
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tables.len() {
+            return;
+        }
+        let active = match &self.screen {
+            Screen::Table(active) => Some(*active),
+            _ => None,
+        };
+        self.tables.remove(index);
+        if let Some(active) = active {
+            if self.tables.is_empty() {
+                self.screen = Screen::Welcome;
+            } else if active > index {
+                self.screen = Screen::Table(active - 1);
+            } else if active >= self.tables.len() {
+                self.screen = Screen::Table(self.tables.len() - 1);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(36.))
+            .px_3()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border);
+
+        for (index, table) in self.tables.iter().enumerate() {
+            let active = matches!(self.screen, Screen::Table(current) if current == index);
+            let mut tab = Button::new(format!("tab-{index}")).label(table.title.clone());
+            tab = if active { tab.primary() } else { tab.ghost() };
+            bar = bar
+                .child(tab.on_click(cx.listener(move |this, _, _, cx| {
+                    this.screen = Screen::Table(index);
+                    cx.notify();
+                })))
+                .child(
+                    Button::new(format!("tab-close-{index}"))
+                        .label("×")
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| this.close_tab(index, cx))),
+                );
+        }
+
+        let sql_active = matches!(self.screen, Screen::Sql);
+        let mut sql = Button::new("tab-sql").label("SQL");
+        sql = if sql_active {
+            sql.primary()
+        } else {
+            sql.ghost()
+        };
+        bar.child(div().flex_1())
+            .child(sql.on_click(cx.listener(|this, _, _, cx| {
+                this.screen = Screen::Sql;
+                cx.notify();
+            })))
+    }
+
     fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -719,7 +804,7 @@ impl Workspace {
                             .label(t!("table.prev").to_string())
                             .outline()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if let Screen::Table(table) = &this.screen {
+                                if let Some(table) = this.active_table() {
                                     let offset =
                                         table.offset.saturating_sub(this.settings.page_size as u64);
                                     this.load_page(offset, window, cx);
@@ -737,7 +822,7 @@ impl Workspace {
                             .label(t!("table.next").to_string())
                             .outline()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if let Screen::Table(table) = &this.screen {
+                                if let Some(table) = this.active_table() {
                                     let offset = table.offset + this.settings.page_size as u64;
                                     if offset < table.filtered_rows {
                                         this.load_page(offset, window, cx);
@@ -1112,7 +1197,10 @@ impl Render for Workspace {
         let content = match &self.screen {
             Screen::Welcome => self.render_welcome(cx).into_any_element(),
             Screen::Preview(inspection) => self.render_preview(inspection, cx).into_any_element(),
-            Screen::Table(table) => self.render_table(table, cx).into_any_element(),
+            Screen::Table(index) => match self.tables.get(*index) {
+                Some(table) => self.render_table(table, cx).into_any_element(),
+                None => self.render_welcome(cx).into_any_element(),
+            },
             Screen::Sql => self.render_sql(cx).into_any_element(),
         };
 
@@ -1129,6 +1217,7 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_top_bar(cx))
+            .child(self.render_tabs(cx))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()

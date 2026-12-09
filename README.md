@@ -8,19 +8,20 @@ This repository is the MVP implementation described in [PLAN.md](PLAN.md).
 
 ## Status
 
-Working skeleton (M0):
+Working MVP slice:
 
 - GPUI Kit window with EN/RU UI, System/Light/Dark themes and a settings panel.
 - Native file picker, CSV/TSV schema detection via `sniff_csv` + `DESCRIBE`.
 - Import preview (first 100 rows) and one-click import into a local DuckDB database.
+- Multiple table tabs, each with its own paged view, filter and sort state.
 - Paged table view with 500 rows per page, row counts, sums and sortable headers.
 - One-column contains filter with column picker; filtered counts and `SUM` updates.
-- SQL console (`SQL` in the header): multi-line editor, run, result grid, export to CSV.
+- SQL console (`SQL` tab): multi-line editor, run, result grid, export to CSV.
 - Engine on a dedicated thread; UI never blocks on DuckDB.
 - Integration tests for inspect/import/page/filter/sort/stats/SQL/export.
 
-Next: multi-tab workspace, virtualized page cache for 10M+ rows, cell/row selection,
-query progress, session restore, packaging.
+Next: virtualized page cache for 10M+ rows, session restore, query progress,
+cell/row selection, table export, packaging and the 1–2 GB performance pass.
 
 ## Requirements
 
@@ -56,9 +57,10 @@ CSVX_DATA_DIR=$PWD/tmp/data cargo run -p csvx-app
 cargo test -p csvx-engine
 ```
 
-## Why a vendored `gpui-pre-macros`?
+## Why vendored GPUI crates?
 
-GPUI 0.3.16 uses `str::trim_prefix`, which is still unstable on stable Rust 1.99.
-`vendor/gpui-pre-macros` contains the same crate with that single call replaced by
-`strip_prefix`, and `Cargo.toml` patches the dependency to use it. Remove the patch
-once upstream no longer needs the unstable API.
+GPUI 0.3.16 uses `str::trim_prefix` and `std::mem::DropGuard`, which are still unstable
+on stable Rust 1.99. `vendor/gpui-pre-macros` replaces the string call with
+`strip_prefix`; `vendor/gpui-pre` replaces `DropGuard` with a small stable guard.
+`Cargo.toml` patches both crates to the vendored copies. Remove the patches once
+upstream no longer needs the unstable APIs.
