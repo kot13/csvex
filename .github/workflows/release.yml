@@ -106,7 +106,7 @@ jobs:
       - name: Warn about the unsigned build
         if: env.APPLE_CERTIFICATE_P12 == ''
         run: |
-          echo "::warning::No signing certificate configured; the DMG is ad-hoc signed. See README for the required secrets."
+          echo "::warning::No signing certificate configured; the DMG is ad-hoc signed. See docs/releasing.md for the required secrets."
 
       - uses: actions/upload-artifact@v4
         with:
@@ -125,6 +125,67 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       HAS_SIGNING: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      # These tags predate CHANGELOG.md. Keep their notes in the workflow revision.
+      - uses: actions/checkout@v4
+        if: ${{ (env.TAG == 'v0.1.0' || env.TAG == 'v0.1.1') && hashFiles('CHANGELOG.md') == '' }}
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+
+      - name: Write release notes
+        run: |
+          version="${TAG#v}"
+          changelog=CHANGELOG.md
+          if [[ ! -f "$changelog" && -f workflow-source/CHANGELOG.md ]]; then
+            changelog=workflow-source/CHANGELOG.md
+          fi
+          if [[ ! -f "$changelog" ]]; then
+            echo "::error::CHANGELOG.md is missing for tag $TAG"
+            exit 1
+          fi
+
+          if ! awk -v heading="## [$version]" '
+            /^##[[:space:]]/ {
+              if (in_release) exit
+              in_release = ($0 == heading || index($0, heading " - ") == 1)
+              next
+            }
+            in_release {
+              print
+              if (NF && $0 !~ /^###([[:space:]]|$)/) has_notes = 1
+            }
+            END { if (!has_notes) exit 1 }
+          ' "$changelog" > "$RUNNER_TEMP/changes.md"; then
+            echo "::error::No release notes for $TAG in $changelog"
+            exit 1
+          fi
+
+          if [[ "$HAS_SIGNING" == "true" ]]; then
+            signing='This build is signed with a Developer ID certificate.'
+          else
+            signing='**This build is ad-hoc signed.** If macOS blocks it on first launch, use **System Settings → Privacy & Security → Open Anyway**.'
+          fi
+
+          {
+            printf '## CSV Explorer %s\n\n' "$version"
+            cat <<'EOF'
+          ### Install
+
+          1. Download the DMG ending in `-arm64.dmg` for Apple Silicon or `-x86_64.dmg` for Intel.
+          2. Open the DMG and drag **CSV Explorer** into **Applications**.
+          3. Launch **CSV Explorer** from Applications.
+
+          macOS 12 or later is required. SHA-256 checksums are attached as `SHA256SUMS`.
+          EOF
+            printf '\n%s\n\n## Changes\n' "$signing"
+            cat "$RUNNER_TEMP/changes.md"
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -142,48 +203,6 @@ jobs:
           cd dist
           shasum -a 256 ./*.dmg > SHA256SUMS
           cat SHA256SUMS
-
-      - name: Write release notes
-        run: |
-          version="${TAG#v}"
-          if [ "$HAS_SIGNING" = "true" ]; then
-            signing="This build is signed with a Developer ID certificate and notarized by Apple."
-          else
-            signing="**This build is ad-hoc signed and not notarized.** On first launch macOS may block it: open **System Settings → Privacy & Security**, click **Open Anyway**, and confirm. Alternatively run \`xattr -dr com.apple.quarantine \"/Applications/CSV Explorer.app\"\` in Terminal."
-          fi
-          cat > "$RUNNER_TEMP/notes.md" <<EOF
-          ## CSV Explorer ${version}
-
-          A fast native CSV/TSV explorer for macOS, built with Rust, GPUI Kit and DuckDB.
-          It imports large files into a local DuckDB workspace and renders only the visible
-          rows, so multi-gigabyte files stay responsive.
-
-          ### Install
-
-          1. Download the DMG for your Mac:
-             - **Apple Silicon** (M1–M4): \`CSV-Explorer-${version}-arm64.dmg\`
-             - **Intel**: \`CSV-Explorer-${version}-x86_64.dmg\`
-          2. Open the DMG and drag **CSV Explorer** into **Applications**.
-          3. Launch the app from Applications.
-
-          ${signing}
-
-          macOS 12 or newer is required. SHA-256 checksums are attached as \`SHA256SUMS\`.
-
-          ### Changes
-
-          - SQL console with `tree-sitter-sql` highlighting and schema-aware autocomplete
-            for tables, columns, keywords and DuckDB functions.
-          - SQL result tables preserve scalar column types (`TIMESTAMP`, `DATE`,
-            `DECIMAL`, integer widths, `BOOLEAN`, `VARCHAR`) instead of showing
-            everything as `VARCHAR`.
-          - Table library: saved tables are listed on launch and can be opened or deleted.
-          - Multiple import previews and table tabs, with per-tab filters and sorting.
-          - Cell and range selection with copy to the clipboard.
-          - Multi-condition filters, cross-column search and full-screen support.
-          - CSV export of the current filtered and sorted view.
-          EOF
-          cat "$RUNNER_TEMP/notes.md"
 
       - name: Create or update the release
         run: |

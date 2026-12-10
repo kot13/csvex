@@ -5,8 +5,8 @@
 - Open the [spec index](docs/specs/README.md) for CSV/TSV import, preview,
   progress and cancellation, or SQL editor completion and the schema catalog.
 - For other product behavior or architecture, read the relevant section of
-  [PLAN.md](PLAN.md). For install, benchmarks, packaging, CI or releases, see
-  [README.md](README.md).
+  [PLAN.md](PLAN.md). Use the [development guide](docs/development.md) for builds,
+  checks, and benchmarks, and the [release guide](docs/releasing.md) for distribution.
 - Read the relevant [engine integration tests](crates/engine/tests/engine.rs)
   before changing import, paging, filters, SQL, export, saved tables or cancellation.
 
@@ -44,6 +44,6 @@ cargo test --workspace
 
 Add a unit or engine integration test for changed behavior. Test pure logic
 without a GPUI window. Verify both locales for changed UI strings. Update the
-relevant spec or plan when behavior changes and the README when setup or usage
-changes. Report changed files, commands run and any unverified behavior,
+relevant spec or plan when behavior changes and the relevant guide when setup,
+usage, or release steps change. Report changed files, commands run and any unverified behavior,
 including UI checks that still need a manual pass.
