@@ -50,8 +50,8 @@ configured in the repository (see [Releases and signing](#releases-and-signing))
   comfortable/compact density; changes apply immediately and persist.
 - Native file picker (`⌘O`), CSV/TSV schema detection via `sniff_csv` + `DESCRIBE`,
   and a preview of the first 100 rows before importing.
-- Full-file schema detection up to 50 MB; larger files use a sample and the preview says
-  so before import.
+- Full-file type detection up to 50 MiB, with sampling for larger files. See the
+  [import spec](docs/specs/import.md) for details.
 - Import progress from DuckDB (`percentage` / rows processed) and cancellation through
   DuckDB's interrupt handle.
 - Table library on launch: saved tables can be reopened or deleted without touching the
