@@ -1,5 +1,9 @@
 use std::io::{BufWriter, Write};
 
+const APP_NAME: &str = "CSV Explorer";
+const BUNDLE_ID: &str = "dev.csvx.csv-explorer";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -18,12 +22,20 @@ fn main() {
             generate(rows, cols, &out);
         }
         Some("bundle") => {
-            let debug = args.any(|arg| arg == "--debug");
-            bundle(debug);
+            let mut debug = false;
+            let mut dmg = true;
+            for arg in args {
+                match arg.as_str() {
+                    "--debug" => debug = true,
+                    "--no-dmg" => dmg = false,
+                    other => panic!("unknown argument: {other}"),
+                }
+            }
+            bundle(debug, dmg);
         }
         None | Some("help") => {
             println!("usage: xtask gen [--rows N] [--cols N] [--out PATH]");
-            println!("       xtask bundle [--debug]");
+            println!("       xtask bundle [--debug] [--no-dmg]");
         }
         Some(other) => panic!("unknown command: {other}"),
     }
@@ -55,8 +67,8 @@ fn generate(rows: usize, cols: usize, out: &str) {
     println!("wrote {rows} rows x {cols} columns to {out}");
 }
 
-
-fn bundle(debug: bool) {
+fn bundle(debug: bool, create_dmg: bool) {
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     let profile = if debug { "debug" } else { "release" };
@@ -65,11 +77,15 @@ fn bundle(debug: bool) {
         panic!(
             "{} does not exist; run `cargo build {}` first",
             binary.display(),
-            if debug { "-p csvx-app" } else { "--release -p csvx-app" }
+            if debug {
+                "-p csvx-app"
+            } else {
+                "--release -p csvx-app"
+            }
         );
     }
 
-    let app = std::path::PathBuf::from("dist/CSV Explorer.app");
+    let app = std::path::PathBuf::from(format!("dist/{APP_NAME}.app"));
     let contents = app.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -79,55 +95,173 @@ fn bundle(debug: bool) {
     std::fs::create_dir_all(&macos).expect("create MacOS dir");
     std::fs::create_dir_all(&resources).expect("create Resources dir");
     std::fs::copy(&binary, macos.join("csv-explorer")).expect("copy binary");
+    std::fs::set_permissions(
+        macos.join("csv-explorer"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("make binary executable");
+    bundle_icon(&resources.join("CSVExplorer.icns"));
 
-    let info = r#"<?xml version="1.0" encoding="UTF-8"?>
+    // `github.run_number` is passed through BUILD_NUMBER in CI so that
+    // CFBundleVersion increases with every published build.
+    let build_number = std::env::var("BUILD_NUMBER")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "1".to_string());
+
+    let info = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>CSV Explorer</string>
-  <key>CFBundleDisplayName</key><string>CSV Explorer</string>
-  <key>CFBundleIdentifier</key><string>dev.csvx.csv-explorer</string>
+  <key>CFBundleName</key><string>{APP_NAME}</string>
+  <key>CFBundleDisplayName</key><string>{APP_NAME}</string>
+  <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
   <key>CFBundleExecutable</key><string>csv-explorer</string>
+  <key>CFBundleIconFile</key><string>CSVExplorer.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>{VERSION}</string>
+  <key>CFBundleVersion</key><string>{build_number}</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>
 </plist>
-"#;
+"#
+    );
     std::fs::write(contents.join("Info.plist"), info).expect("write Info.plist");
 
-    let identity = std::env::var("CODESIGN_IDENTITY").unwrap_or_else(|_| "-".to_string());
+    // Ad-hoc signing keeps the bundle launchable on the build machine;
+    // with CODESIGN_IDENTITY set (CI certificates) the app is signed with a
+    // Developer ID and hardened runtime, which is required for notarization.
+    let identity = std::env::var("CODESIGN_IDENTITY")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let mut codesign = Command::new("codesign");
+    codesign.args(["--force", "--sign"]).arg(&identity);
+    if identity != "-" {
+        codesign.args(["--options", "runtime", "--timestamp"]);
+    }
+    codesign.arg(&app);
+    let status = codesign.status().expect("run codesign");
+    if !status.success() {
+        panic!("codesign failed with identity {identity:?}");
+    }
     let status = Command::new("codesign")
-        .args(["--force", "--deep", "--sign", &identity])
+        .args(["--verify", "--strict", "--verbose=2"])
         .arg(&app)
         .status()
-        .expect("run codesign");
+        .expect("verify codesign");
     if !status.success() {
-        panic!("codesign failed");
+        panic!("codesign verification failed");
     }
 
     std::fs::create_dir_all("dist").expect("create dist");
-    let dmg = format!("dist/CSV-Explorer-0.1.0{}.dmg", if debug { "-debug" } else { "" });
+    println!("built {} ({VERSION}, {})", app.display(), arch_label());
+
+    if !create_dmg {
+        return;
+    }
+
+    let dmg = std::path::PathBuf::from(format!("dist/{}", dmg_name(debug)));
     let _ = std::fs::remove_file(&dmg);
-    let status = Command::new("hdiutil")
-        .args(["create", "-volname", "CSV Explorer", "-srcfolder"])
+
+    // The DMG contains the app plus an Applications shortcut: users can drag
+    // the app into Applications without mounting anything else first.
+    let staging = tempfile::tempdir().expect("create DMG staging directory");
+    let staged_app = staging.path().join(format!("{APP_NAME}.app"));
+    let status = Command::new("ditto")
         .arg(&app)
+        .arg(&staged_app)
+        .status()
+        .expect("run ditto");
+    if !status.success() {
+        panic!("could not stage the app bundle for the DMG");
+    }
+    std::os::unix::fs::symlink("/Applications", staging.path().join("Applications"))
+        .expect("link /Applications in the DMG");
+
+    let volume = format!("{APP_NAME} {VERSION}");
+    let status = Command::new("hdiutil")
+        .args(["create", "-volname", &volume, "-srcfolder"])
+        .arg(staging.path())
         .args(["-ov", "-format", "UDZO"])
         .arg(&dmg)
         .status()
         .expect("run hdiutil");
     if !status.success() {
-        eprintln!(
-            "warning: hdiutil failed (sandboxed shells cannot create disk images); the .app is still usable"
+        panic!(
+            "hdiutil could not create {}; run with --no-dmg in sandboxed shells",
+            dmg.display()
         );
-        println!("built {}", app.display());
-        println!("DMG was not created: {dmg}");
-        return;
+    }
+    let status = Command::new("hdiutil")
+        .arg("verify")
+        .arg(&dmg)
+        .status()
+        .expect("run hdiutil verify");
+    if !status.success() {
+        panic!("DMG verification failed: {}", dmg.display());
     }
 
-    println!("built {}", app.display());
-    println!("built {dmg}");
+    println!("built {}", dmg.display());
+    if identity != "-" {
+        println!("signed with {identity}");
+    } else {
+        println!("signed ad-hoc (set CODESIGN_IDENTITY for distribution)");
+    }
+}
+
+fn arch_label() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        other => other,
+    }
+}
+
+fn dmg_name(debug: bool) -> String {
+    let debug = if debug { "-debug" } else { "" };
+    format!("CSV-Explorer-{VERSION}-{}{debug}.dmg", arch_label())
+}
+
+fn bundle_icon(destination: &std::path::Path) {
+    use std::process::Command;
+
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/csv-explorer.png");
+    let scratch = tempfile::tempdir().expect("create icon build directory");
+    let iconset = scratch.path().join("CSVExplorer.iconset");
+    std::fs::create_dir(&iconset).expect("create iconset directory");
+    for size in [16, 32, 128, 256, 512] {
+        for scale in [1, 2] {
+            let pixels = (size * scale).to_string();
+            let suffix = if scale == 2 { "@2x" } else { "" };
+            let target = iconset.join(format!("icon_{size}x{size}{suffix}.png"));
+            let output = Command::new("sips")
+                .args(["-z", &pixels, &pixels])
+                .arg(&source)
+                .arg("--out")
+                .arg(target)
+                .output()
+                .expect("run sips");
+            assert!(
+                output.status.success(),
+                "resize app icon: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    let status = Command::new("iconutil")
+        .args(["--convert", "icns"])
+        .arg(&iconset)
+        .arg("--output")
+        .arg(destination)
+        .status()
+        .expect("run iconutil");
+    assert!(status.success(), "create macOS app icon");
 }

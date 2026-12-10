@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-14 is Apple Silicon; macos-15-intel is the last x86_64 image.
+          - runner: macos-14
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}
+      CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify the tag matches the workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match workspace version $version" >&2
+            exit 1
+          fi
+          echo "Releasing CSV Explorer $version"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.arch }}
+
+      - name: Test
+        run: cargo test -p csvx-engine
+
+      - name: Build release binary
+        run: cargo build --release -p csvx-app
+
+      - name: Import Developer ID certificate
+        if: env.APPLE_CERTIFICATE_P12 != ''
+        run: |
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          keychain_password="$(uuidgen)"
+          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" \
+            -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+
+      - name: Build DMG
+        run: cargo run -p xtask -- bundle
+
+      - name: Notarize DMG
+        if: env.APPLE_CERTIFICATE_P12 != '' && env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_PASSWORD != ''
+        run: |
+          dmg=$(ls dist/CSV-Explorer-*-"${{ matrix.arch }}".dmg | head -n 1)
+          echo "Notarizing $dmg"
+          xcrun notarytool submit "$dmg" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --wait
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+
+      - name: Warn about the unsigned build
+        if: env.APPLE_CERTIFICATE_P12 == ''
+        run: |
+          echo "::warning::No signing certificate configured; the DMG is ad-hoc signed. See README for the required secrets."
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.arch }}
+          path: dist/CSV-Explorer-*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: ${{ always() && needs.build.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.ref_name }}
+      HAS_SIGNING: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dmg-*
+          merge-multiple: true
+
+      - name: Collect assets and checksums
+        run: |
+          ls -lh dist
+          dmg_count=$(find dist -maxdepth 1 -name '*.dmg' | wc -l | tr -d ' ')
+          if [ "$dmg_count" -eq 0 ]; then
+            echo "No DMG artifacts were produced" >&2
+            exit 1
+          fi
+          cd dist
+          shasum -a 256 ./*.dmg > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Write release notes
+        run: |
+          version="${TAG#v}"
+          if [ "$HAS_SIGNING" = "true" ]; then
+            signing="This build is signed with a Developer ID certificate and notarized by Apple."
+          else
+            signing="**This build is ad-hoc signed and not notarized.** On first launch macOS may block it: open **System Settings → Privacy & Security**, click **Open Anyway**, and confirm. Alternatively run \`xattr -dr com.apple.quarantine \"/Applications/CSV Explorer.app\"\` in Terminal."
+          fi
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          ## CSV Explorer ${version}
+
+          A fast native CSV/TSV explorer for macOS, built with Rust, GPUI Kit and DuckDB.
+          It imports large files into a local DuckDB workspace and renders only the visible
+          rows, so multi-gigabyte files stay responsive.
+
+          ### Install
+
+          1. Download the DMG for your Mac:
+             - **Apple Silicon** (M1–M4): \`CSV-Explorer-${version}-arm64.dmg\`
+             - **Intel**: \`CSV-Explorer-${version}-x86_64.dmg\`
+          2. Open the DMG and drag **CSV Explorer** into **Applications**.
+          3. Launch the app from Applications.
+
+          ${signing}
+
+          macOS 12 or newer is required. SHA-256 checksums are attached as \`SHA256SUMS\`.
+
+          ### Changes
+
+          - Table library: saved tables are listed on launch and can be opened or deleted.
+          - Multiple import previews and table tabs, with per-tab filters and sorting.
+          - Cell and range selection with copy to the clipboard.
+          - Multi-condition filters, cross-column search and full-screen support.
+          - SQL console with result tables that can be sorted, filtered and exported.
+          - CSV export of the current filtered and sorted view.
+          EOF
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Create or update the release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.dmg dist/SHA256SUMS --clobber
+            gh release edit "$TAG" \
+              --title "CSV Explorer ${TAG#v}" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --latest
+          else
+            gh release create "$TAG" dist/*.dmg dist/SHA256SUMS \
+              --title "CSV Explorer ${TAG#v}" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --latest
+          fi
