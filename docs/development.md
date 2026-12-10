@@ -8,7 +8,6 @@ Use stable Rust and the Xcode Command Line Tools on macOS. CI targets macOS
 
 ```sh
 cargo run -p csvx-app
-cargo build -p csvx-app
 ```
 
 By default, the app stores `workspace.duckdb`, `settings.json`, and
@@ -66,14 +65,36 @@ same fixture into a fresh on-disk workspace.
 
 Recorded 0.1.0 results on Apple M1 with a debug build.
 
-| Fixture | Inspect | Import | On-disk DB size |
-|---|---:|---:|---:|
-| 306 MB / 2M rows | 1.5 s | 2.3 s | 49 MB |
-| 997 MB / 6.5M rows | 1.5 s | 6.5 s | 155 MB |
-| 2.0 GB / 13M rows | 1.6 s | 13.3 s | 312 MB |
+| Fixture | Inspect | Import | Throughput | On-disk DB size |
+|---|---:|---:|---:|---:|
+| 306 MB / 2M rows | 1.5 s | 2.3 s | ~142 MB/s | 49 MB |
+| 997 MB / 6.5M rows | 1.5 s | 6.5 s | ~160 MB/s | 155 MB |
+| 2.0 GB / 13M rows | 1.6 s | 13.3 s | ~157 MB/s | 312 MB |
 
-The [performance budgets](../PLAN.md#9-производительность-бюджеты) list the
-target timings and other scenarios.
+## Performance budgets
+
+These are targets from the MVP plan for an M1 Pro with 16 GB of RAM and a
+release build, with roughly 10 million rows and 20 columns per 1 GB of CSV.
+The measurements above apply only to the recorded import fixtures.
+
+| Scenario | Target |
+|---|---:|
+| Launch with a 1 GB workspace | ≤ 2 s |
+| Inspect 1 GB | ≤ 5 s |
+| Import 1 GB / 2 GB | ≤ 30 s / 60 s |
+| Open the first table page | ≤ 300 ms |
+| Filter (count and first page) or sort | ≤ 600 ms |
+| Sum three columns | ≤ 1 s |
+| Scroll | 60 fps, with loading gaps ≤ 150 ms |
+| Fetch the first 20,000 SQL rows | ≤ 800 ms |
+| Export 10 million rows / 1 GB | ≤ 30 s |
+| RSS while browsing 10 million rows / peak RSS while importing | ≤ 1.2 GB / 3 GB |
+| On-disk DB after importing a representative 1 GB CSV | 300–700 MB |
+| DMG size | 60–90 MB |
+
+Use the benchmark example for inspect and import timing. Record UI timings,
+scroll performance, and memory separately with the fixture, machine, and
+build profile. Measure database and DMG sizes from the resulting files.
 
 ## Workspace layout
 

@@ -1,0 +1,49 @@
+name: Задача для агента
+description: Опишите изменение, границы задачи и способ проверить результат.
+body:
+  - type: input
+    id: spec
+    attributes:
+      label: Ссылка на спеку
+      description: Укажите ссылку на нужный документ или раздел из [индекса спек](https://github.com/kot13/csvex/blob/main/docs/specs/README.md).
+      placeholder: https://github.com/kot13/csvex/blob/main/docs/specs/table-view.md#пагинация
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-change
+    attributes:
+      label: Ожидаемое изменение
+      description: Кратко опишите текущее поведение и какой результат нужен.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Границы задачи
+      description: Укажите, какие сценарии и части продукта входят в задачу и где заканчивается работа.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Критерии приёмки
+      description: Запишите проверяемые условия готовности. Для каждого сценария укажите наблюдаемый результат.
+      placeholder: |
+        - [ ] При выполнении сценария получаем ожидаемый результат.
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Способ проверки
+      description: Укажите команды тестов или шаги ручной проверки, нужные данные и ожидаемый результат.
+      placeholder: |
+        1. Подготовьте данные или укажите фикстуру.
+        2. Запустите тест или выполните шаги в приложении.
+        3. Сверьте результат с критерием приёмки.
+    validations:
+      required: true
