@@ -34,15 +34,23 @@ pub struct TableInfo {
     pub rows: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedTable {
+    pub name: String,
+    pub title: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Page {
     pub offset: u64,
     pub rows: Vec<Vec<Option<String>>>,
+    pub row_numbers: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct QueryResult {
     pub columns: Vec<String>,
+    pub column_types: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub truncated: bool,
     pub elapsed_ms: u128,
@@ -65,17 +73,41 @@ pub enum FilterOp {
     IsNotNull,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filter {
     pub column: String,
     pub op: FilterOp,
     pub value: String,
 }
 
+impl Filter {
+    /// An empty target applies a contains filter across all columns.
+    pub fn all_columns(value: String) -> Self {
+        Self {
+            column: String::new(),
+            op: FilterOp::Contains,
+            value,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SortKey {
     pub column: String,
     pub descending: bool,
+}
+
+impl SortKey {
+    pub fn row_number(descending: bool) -> Self {
+        Self {
+            column: String::new(),
+            descending,
+        }
+    }
+
+    pub fn is_row_number(&self) -> bool {
+        self.column.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

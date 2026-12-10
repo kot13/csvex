@@ -7,12 +7,48 @@ app:
   open:
     en: Open CSV…
     ru: Открыть CSV…
+  open_hint:
+    en: "Open CSV (⌘O)"
+    ru: "Открыть CSV (⌘O)"
+  new_tab:
+    en: New tab
+    ru: Новая вкладка
+  add_tab:
+    en: Add tab
+    ru: Добавить вкладку
   settings:
     en: Settings
     ru: Настройки
+  settings_menu:
+    en: Settings…
+    ru: Настройки…
+  show_window:
+    en: Show CSV Explorer
+    ru: Показать CSV Explorer
+  quit:
+    en: Quit CSV Explorer
+    ru: Завершить CSV Explorer
+  file_menu:
+    en: File
+    ru: Файл
+  view_menu:
+    en: View
+    ru: Вид
+  toggle_fullscreen:
+    en: Toggle Full Screen
+    ru: Полноэкранный режим
+  exit_fullscreen:
+    en: Exit Full Screen
+    ru: Выйти из полноэкранного режима
+  exit_fullscreen_hint:
+    en: "Exit Full Screen (⌃⌘F)"
+    ru: "Выйти из полноэкранного режима (⌃⌘F)"
   close:
     en: Close
     ru: Закрыть
+  close_tab:
+    en: "Close %{file}"
+    ru: "Закрыть %{file}"
   cancel:
     en: Cancel
     ru: Отмена
@@ -26,16 +62,37 @@ app:
     en: Try again
     ru: Повторить
 
-welcome:
+library:
   title:
-    en: Open a CSV and start exploring
-    ru: Откройте CSV и начните исследовать
-  subtitle:
-    en: Large files stay in DuckDB. The interface only renders the rows you see.
-    ru: Большие файлы остаются в DuckDB. Интерфейс рисует только те строки, которые вы видите.
-  hint:
-    en: CSV or TSV · UTF-8 · up to 2 GB in this build
-    ru: CSV или TSV · UTF-8 · до 2 ГБ в этой сборке
+    en: Tables
+    ru: Таблицы
+  refresh:
+    en: Refresh table list
+    ru: Обновить список таблиц
+  open:
+    en: Open
+    ru: Открыть
+  open_named:
+    en: "Open %{title}"
+    ru: "Открыть %{title}"
+  delete:
+    en: Delete table
+    ru: Удалить таблицу
+  delete_named:
+    en: "Delete %{title}"
+    ru: "Удалить %{title}"
+  confirm_delete:
+    en: "Permanently delete «%{title}»?"
+    ru: "Удалить таблицу «%{title}» без возможности восстановления?"
+  delete_detail:
+    en: "Table %{name} will be removed from the workspace and its tabs will close. The source CSV is stored separately."
+    ru: "Таблица %{name} будет удалена из рабочего пространства, а её вкладки закроются. Исходный CSV хранится отдельно."
+  loading:
+    en: Loading tables…
+    ru: Загружаем таблицы…
+  empty:
+    en: No saved tables
+    ru: Пока нет сохранённых таблиц
 
 preview:
   title:
@@ -59,6 +116,9 @@ preview:
   first_rows:
     en: First rows
     ru: Первые строки
+  row_count:
+    en: "Preview rows: %{count}"
+    ru: "Строк в предпросмотре: %{count}"
   detected:
     en: DuckDB detected the schema. Check the types before importing.
     ru: DuckDB определил схему. Проверьте типы перед импортом.
@@ -85,6 +145,15 @@ table:
   apply_filter:
     en: Apply
     ru: Применить
+  add_filter:
+    en: Add filter
+    ru: Добавить фильтр
+  remove_filter:
+    en: Remove filter
+    ru: Удалить фильтр
+  filters_all:
+    en: Match all filters
+    ru: Все условия одновременно
   clear:
     en: Clear
     ru: Сбросить
@@ -94,12 +163,114 @@ table:
   export:
     en: Export CSV…
     ru: Экспорт CSV…
+  open_tab:
+    en: Open in new tab
+    ru: Открыть в новой вкладке
   loading:
     en: Loading…
     ru: Загрузка…
   empty:
     en: No rows
     ru: Нет строк
+  row_count:
+    en: "Rows: %{count}"
+    ru: "Строк: %{count}"
+  filtered_count:
+    en: "%{shown} of %{total} rows"
+    ru: "%{shown} из %{total} строк"
+  columns_count:
+    en: "Columns: %{count}"
+    ru: "Колонок: %{count}"
+  filter:
+    en: Filter
+    ru: Фильтр
+  all_columns:
+    en: All columns
+    ru: Все колонки
+  filter_column:
+    en: Column to filter
+    ru: Колонка для фильтра
+  find_column:
+    en: Find a column…
+    ru: Найти колонку…
+  filter_value:
+    en: Text to match
+    ru: Текст для фильтра
+  filter_placeholder:
+    en: Contains text…
+    ru: Содержит текст…
+  filtering:
+    en: Applying filter…
+    ru: Применяем фильтр…
+  filter_active:
+    en: Active filter
+    ru: Активный фильтр
+  applied_filter:
+    en: "%{column} contains «%{value}»"
+    ru: "%{column} содержит «%{value}»"
+  applied_search:
+    en: "Any column contains «%{value}»"
+    ru: "Любая колонка содержит «%{value}»"
+  no_matches:
+    en: No matches. Edit or clear the filter.
+    ru: Нет совпадений. Измените или сбросьте фильтр.
+  load_failed:
+    en: Could not load rows
+    ru: Не удалось загрузить строки
+  ascending:
+    en: "%{column} ↑"
+    ru: "%{column} ↑"
+  descending:
+    en: "%{column} ↓"
+    ru: "%{column} ↓"
+  unsorted:
+    en: Unsorted
+    ru: Без сортировки
+  details:
+    en: Details
+    ru: Сведения
+  cell:
+    en: Cell
+    ru: Ячейка
+  cell_position:
+    en: "%{column} · row %{row}"
+    ru: "%{column} · строка %{row}"
+  select_cell:
+    en: Select a cell to see its full value.
+    ru: Выберите ячейку, чтобы увидеть значение целиком.
+  empty_text:
+    en: Empty text
+    ru: Пустая строка
+  copy:
+    en: Copy
+    ru: Копировать
+  copying:
+    en: Copying…
+    ru: Копируем…
+  copy_hint:
+    en: "Copy the selection (⌘C). Hold Shift and click or use an arrow key to extend it."
+    ru: "Копировать выделение (⌘C). Расширить его можно через Shift и клик или клавишу со стрелкой."
+  copied:
+    en: "Cells copied: %{cells}"
+    ru: "Скопировано ячеек: %{cells}"
+  selected_cells:
+    en: "Cells selected: %{cells}"
+    ru: "Выделено ячеек: %{cells}"
+  copy_too_large:
+    en: Select a smaller range or export the current view to CSV.
+    ru: Выделите меньший диапазон или экспортируйте текущий вид в CSV.
+  copy_unavailable:
+    en: Could not copy the full selection. Reload the table and try again.
+    ru: Не удалось скопировать всё выделение. Обновите таблицу и повторите.
+  exporting:
+    en: Exporting…
+    ru: Экспортируем…
+  export_hint:
+    en: Export all rows in the current filtered and sorted view
+    ru: Экспортировать все строки с учётом фильтра и сортировки
+  export_saved:
+    en: "Saved %{file}"
+    ru: "Сохранён файл %{file}"
 
 settings:
   title:
@@ -152,6 +323,9 @@ status:
   loading:
     en: Loading rows…
     ru: Загружаем строки…
+  temporary_workspace:
+    en: "Temporary workspace. Export any results you want to keep before closing the window."
+    ru: "Временное рабочее пространство. Экспортируйте нужные данные до закрытия окна."
 
 error:
   title:
@@ -163,14 +337,44 @@ error:
 
 sql:
   title:
-    en: SQL
-    ru: SQL
+    en: Query console
+    ru: Консоль запросов
+  jump:
+    en: Jump to Query console
+    ru: Перейти в консоль запросов
+  result_tab:
+    en: SQL result
+    ru: Результат SQL
+  open_table:
+    en: Write SQL for this table
+    ru: Написать SQL по этой таблице
+  workspace:
+    en: Workspace SQL
+    ru: SQL рабочего пространства
   run:
     en: Run
     ru: Выполнить
   export:
-    en: Export CSV…
-    ru: Экспорт CSV…
+    en: Export result…
+    ru: Экспорт результата…
+  export_all:
+    en: Run again and export all…
+    ru: Повторить и экспортировать всё…
+  export_all_hint:
+    en: Run the last successful query again and export every row.
+    ru: Повторно выполнить последний успешный запрос и выгрузить все строки.
+  editor_empty:
+    en: Enter a SQL query.
+    ru: Введите SQL-запрос.
+  changed:
+    en: The query has changed. The table and export still use the last result.
+    ru: Запрос изменён. Таблица и экспорт используют последний результат.
+  result_info:
+    en: "Rows shown: %{rows} · %{time} ms"
+    ru: "Показано строк: %{rows} · %{time} мс"
+  truncated:
+    en: Display limit reached
+    ru: Достигнут предел отображения
   empty:
-    en: Run a query to see results here. The SQL console has full access to the workspace database.
-    ru: Выполните запрос, чтобы увидеть результат. SQL-консоль имеет полный доступ к базе.
+    en: Run a query to see results here.
+    ru: Выполните запрос, чтобы увидеть результат.

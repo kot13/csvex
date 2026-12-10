@@ -11,7 +11,7 @@ use duckdb::InterruptHandle;
 pub use error::{EngineError, EngineResult};
 pub use schema::{
     ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery, Inspection, Page, ProgressEvent,
-    QueryResult, SortKey, Stats, TableInfo,
+    QueryResult, SavedTable, SortKey, Stats, TableInfo,
 };
 
 pub type Reply<T> = async_channel::Sender<EngineResult<T>>;
@@ -36,6 +36,17 @@ pub(crate) enum Request {
     Count {
         table: String,
         reply: Reply<u64>,
+    },
+    SavedTables {
+        reply: Reply<Vec<SavedTable>>,
+    },
+    SavedTableInfo {
+        table: String,
+        reply: Reply<TableInfo>,
+    },
+    DeleteSavedTable {
+        table: String,
+        reply: Reply<()>,
     },
     PageQuery {
         table: String,
@@ -62,6 +73,13 @@ pub(crate) enum Request {
         limit: usize,
         reply: Reply<QueryResult>,
     },
+    StoreResult {
+        result: Arc<QueryResult>,
+        reply: Reply<TableInfo>,
+    },
+    ReleaseResult {
+        table: String,
+    },
     ExportCsv {
         sql: String,
         path: PathBuf,
@@ -87,6 +105,19 @@ pub struct EngineHandle {
     pub(crate) tx: async_channel::Sender<Request>,
     pub(crate) events: async_channel::Receiver<ProgressEvent>,
     pub(crate) interrupt: Arc<InterruptHandle>,
+}
+
+pub struct ResultTable {
+    pub info: TableInfo,
+    engine: EngineHandle,
+}
+
+impl Drop for ResultTable {
+    fn drop(&mut self) {
+        let _ = self.engine.tx.try_send(Request::ReleaseResult {
+            table: self.info.name.clone(),
+        });
+    }
 }
 
 impl EngineHandle {
@@ -132,6 +163,20 @@ impl EngineHandle {
 
     pub async fn import(&self, spec: CsvSpec, table: String) -> EngineResult<TableInfo> {
         self.call(|reply| Request::Import { spec, table, reply })
+            .await
+    }
+
+    pub async fn saved_tables(&self) -> EngineResult<Vec<SavedTable>> {
+        self.call(|reply| Request::SavedTables { reply }).await
+    }
+
+    pub async fn saved_table_info(&self, table: String) -> EngineResult<TableInfo> {
+        self.call(|reply| Request::SavedTableInfo { table, reply })
+            .await
+    }
+
+    pub async fn delete_saved_table(&self, table: String) -> EngineResult<()> {
+        self.call(|reply| Request::DeleteSavedTable { table, reply })
             .await
     }
 
@@ -216,6 +261,16 @@ impl EngineHandle {
             reply,
         })
         .await
+    }
+
+    pub async fn store_result(&self, result: Arc<QueryResult>) -> EngineResult<Arc<ResultTable>> {
+        let info = self
+            .call(|reply| Request::StoreResult { result, reply })
+            .await?;
+        Ok(Arc::new(ResultTable {
+            info,
+            engine: self.clone(),
+        }))
     }
 
     pub async fn export_csv(

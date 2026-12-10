@@ -13,6 +13,8 @@ pub struct SessionTab {
     pub query: GridQuery,
     pub filter_column: String,
     pub filter_value: String,
+    #[serde(default)]
+    pub widths: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

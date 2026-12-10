@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use csvx_engine::{EngineError, EngineHandle, Filter, FilterOp, GridQuery, SortKey};
+use csvx_engine::{ColumnSpec, EngineError, EngineHandle, Filter, FilterOp, GridQuery, SortKey};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -41,6 +41,84 @@ fn inspect_import_page_and_sql() {
     let truncated = pollster::block_on(engine.run_sql("SELECT * FROM ds_basic", 1)).expect("sql");
     assert!(truncated.truncated);
     assert_eq!(truncated.rows.len(), 1);
+}
+
+#[test]
+fn saved_tables_survive_reopening_and_can_be_deleted_without_touching_csv() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("workspace.duckdb");
+    let source = dir.path().join("Отчёт за декабрь.csv");
+    let contents = std::fs::read(fixture("basic.csv")).expect("read fixture");
+    std::fs::write(&source, &contents).expect("write fixture");
+
+    pollster::block_on(async {
+        let engine = EngineHandle::open(&database).expect("engine");
+        let inspection = engine.inspect(&source).await.expect("inspect");
+        engine
+            .import(inspection.spec, "ds_report_123".into())
+            .await
+            .expect("import");
+        for sql in [
+            "CREATE TABLE ds_old_42 AS SELECT 1 AS id",
+            r#"CREATE TABLE "Продажи 2026" AS SELECT 'ok' AS label"#,
+            "CREATE TEMP TABLE temp_result AS SELECT 1 AS id",
+        ] {
+            engine.run_sql(sql, 1).await.expect("create table");
+        }
+        let tables = engine.saved_tables().await.expect("list tables");
+        assert_eq!(tables.len(), 3);
+        assert!(
+            tables
+                .iter()
+                .any(|table| table.title == "Отчёт за декабрь.csv")
+        );
+        assert!(tables.iter().any(|table| table.title == "old"));
+        assert!(
+            engine
+                .delete_saved_table("temp_result".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .delete_saved_table("__csvx_imports".into())
+                .await
+                .is_err()
+        );
+        drop(engine);
+
+        let engine = EngineHandle::open(&database).expect("reopen");
+        assert_eq!(engine.saved_tables().await.expect("reopened list"), tables);
+        let imported = engine
+            .saved_table_info("ds_report_123".into())
+            .await
+            .expect("reopen import");
+        assert_eq!(imported.rows, 3);
+        let created = engine
+            .saved_table_info("Продажи 2026".into())
+            .await
+            .expect("reopen SQL table");
+        let page = engine
+            .page(&created.name, created.columns, 0, 1)
+            .await
+            .expect("page");
+        assert_eq!(page.rows[0][0].as_deref(), Some("ok"));
+
+        engine
+            .delete_saved_table(imported.name.clone())
+            .await
+            .expect("delete");
+        assert!(engine.saved_table_info(imported.name).await.is_err());
+        assert_eq!(
+            engine
+                .saved_tables()
+                .await
+                .expect("list after deletion")
+                .len(),
+            2
+        );
+        assert_eq!(std::fs::read(source).expect("original CSV"), contents);
+    });
 }
 
 #[test]
@@ -128,6 +206,182 @@ fn filters_sort_and_stats() {
 }
 
 #[test]
+fn contains_filter_search_and_export_treat_like_metacharacters_as_text() {
+    let engine = EngineHandle::open_in_memory().expect("engine");
+    pollster::block_on(engine.run_sql(
+        "CREATE TABLE ds_literal AS SELECT * FROM (VALUES ('20% off_$'), ('20X offXY')) t(label)",
+        0,
+    ))
+    .expect("create sample");
+    let columns = vec![csvx_engine::ColumnSpec {
+        name: "label".into(),
+        duck_type: "VARCHAR".into(),
+    }];
+    let query = GridQuery {
+        filters: vec![Filter {
+            column: "label".into(),
+            op: FilterOp::Contains,
+            value: "% off_$".into(),
+        }],
+        ..GridQuery::default()
+    };
+    for query in [
+        query,
+        GridQuery {
+            search: "% off_$".into(),
+            ..GridQuery::default()
+        },
+    ] {
+        let page = pollster::block_on(engine.page_query(
+            "ds_literal",
+            columns.clone(),
+            query.clone(),
+            0,
+            10,
+        ))
+        .expect("page");
+        assert_eq!(page.rows, vec![vec![Some("20% off_$".into())]]);
+
+        let folder = tempfile::tempdir().expect("tempdir");
+        let output = folder.path().join("filtered.csv");
+        pollster::block_on(engine.export_table_csv("ds_literal", columns.clone(), query, &output))
+            .expect("export");
+        assert_eq!(
+            std::fs::read_to_string(output).expect("csv"),
+            "label\n20% off_$\n"
+        );
+    }
+}
+
+#[test]
+fn row_numbers_and_ranges_follow_the_current_order_and_multiple_filters() {
+    pollster::block_on(async {
+        let engine = EngineHandle::open_in_memory().unwrap();
+        let inspection = engine.inspect(fixture("basic.csv")).await.unwrap();
+        let info = engine
+            .import(inspection.spec, "ds_rows".into())
+            .await
+            .unwrap();
+        let page = engine
+            .page_query(
+                "ds_rows",
+                info.columns.clone(),
+                GridQuery {
+                    sort: Some(SortKey::row_number(true)),
+                    ..GridQuery::default()
+                },
+                1,
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.row_numbers, [2, 1]);
+
+        let query = GridQuery {
+            filters: vec![
+                Filter::all_columns("a".into()),
+                Filter {
+                    column: "name".into(),
+                    op: FilterOp::Contains,
+                    value: "beta".into(),
+                },
+            ],
+            sort: Some(SortKey::row_number(true)),
+            ..GridQuery::default()
+        };
+        let page = engine
+            .page_query("ds_rows", info.columns.clone(), query.clone(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.row_numbers, [2]);
+        assert_eq!(
+            engine
+                .count_query("ds_rows", info.columns.clone(), query)
+                .await
+                .unwrap(),
+            1
+        );
+
+        engine
+            .run_sql("DELETE FROM ds_rows WHERE id = 2", 0)
+            .await
+            .unwrap();
+        let page = engine
+            .page_query("ds_rows", info.columns.clone(), GridQuery::default(), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.row_numbers, [3]);
+        assert_eq!(page.rows[0][0].as_deref(), Some("3"));
+
+        engine
+            .run_sql("CREATE TABLE ds_shadow(rowid VARCHAR)", 0)
+            .await
+            .unwrap();
+        engine
+            .run_sql("INSERT INTO ds_shadow VALUES ('c'), ('a'), ('b')", 0)
+            .await
+            .unwrap();
+        let columns = vec![ColumnSpec {
+            name: "rowid".into(),
+            duck_type: "VARCHAR".into(),
+        }];
+        let page = engine
+            .page_query("ds_shadow", columns, GridQuery::default(), 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(page.row_numbers, [2, 3]);
+        assert_eq!(page.rows[0][0].as_deref(), Some("a"));
+    });
+}
+
+#[test]
+fn sql_result_snapshot_retains_values_and_can_be_queried_and_sorted() {
+    pollster::block_on(async {
+        use std::sync::Arc;
+        let engine = EngineHandle::open_in_memory().unwrap();
+        let result = engine.run_sql(
+            "SELECT amount AS total, amount::VARCHAR AS total, amount > 5 AS paid, NULL AS missing FROM (VALUES (10), (2)) t(amount) ORDER BY amount DESC",
+            20_000,
+        ).await.unwrap();
+        assert_eq!(result.rows[0][0].as_deref(), Some("10"));
+        assert_eq!(result.rows[0][3], None);
+        let snapshot = engine.store_result(Arc::new(result)).await.unwrap();
+        let info = &snapshot.info;
+        assert_eq!(info.columns[0].duck_type, "BIGINT");
+        let query = GridQuery {
+            sort: Some(SortKey {
+                column: "total".into(),
+                descending: false,
+            }),
+            ..GridQuery::default()
+        };
+        let page = engine
+            .page_query(&info.name, info.columns.clone(), query, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.row_numbers, [2, 1]);
+        assert_eq!(
+            page.rows[0],
+            [
+                Some("2".into()),
+                Some("2".into()),
+                Some("false".into()),
+                None
+            ]
+        );
+        let sql = format!(
+            "SELECT SUM(total) FROM {}",
+            csvx_engine::sql::quote_ident(&info.name)
+        );
+        let result = engine.run_sql(sql, 1).await.unwrap();
+        assert_eq!(result.rows[0][0].as_deref(), Some("12"));
+        let name = info.name.clone();
+        drop(snapshot);
+        assert!(engine.count(name).await.is_err());
+    });
+}
+
+#[test]
 fn cancelling_a_running_query() {
     let engine = EngineHandle::open_in_memory().expect("engine");
     let handle = engine.clone();
@@ -146,7 +400,6 @@ fn cancelling_a_running_query() {
         "expected cancellation, got {result:?}"
     );
 }
-
 
 #[test]
 fn export_table_view_with_filter() {
@@ -168,13 +421,8 @@ fn export_table_view_with_filter() {
     };
     let dir = tempfile::tempdir().expect("tempdir");
     let target = dir.path().join("view.csv");
-    pollster::block_on(engine.export_table_csv(
-        "ds_view_export",
-        info.columns,
-        query,
-        &target,
-    ))
-    .expect("export");
+    pollster::block_on(engine.export_table_csv("ds_view_export", info.columns, query, &target))
+        .expect("export");
 
     let text = std::fs::read_to_string(target).expect("read export");
     assert!(text.contains("ACME"));

@@ -142,21 +142,10 @@ pub fn page_sql(
     offset: u64,
     limit: u32,
 ) -> EngineResult<String> {
-    validate_identifier(table)?;
-    if columns.is_empty() {
-        return Err(EngineError::InvalidInput("table has no columns".into()));
-    }
-    Ok(format!(
-        "SELECT {} FROM {} ORDER BY rowid ASC LIMIT {} OFFSET {}",
-        select_as_text(columns),
-        quote_ident(table),
-        limit,
-        offset
-    ))
+    page_query_sql(table, columns, &crate::GridQuery::default(), offset, limit).map(|(sql, _)| sql)
 }
 
 pub fn count_sql(table: &str) -> EngineResult<String> {
-    validate_identifier(table)?;
     Ok(format!("SELECT COUNT(*) FROM {}", quote_ident(table)))
 }
 
@@ -198,6 +187,306 @@ pub fn numeric_type(duck_type: &str) -> bool {
         || ty.starts_with("DOUBLE")
         || ty.starts_with("DECIMAL")
         || ty.starts_with("NUMERIC")
+}
+
+fn column_type<'a>(columns: &'a [ColumnSpec], name: &str) -> EngineResult<&'a str> {
+    columns
+        .iter()
+        .find(|column| column.name == name)
+        .map(|column| column.duck_type.as_str())
+        .ok_or_else(|| EngineError::InvalidInput(format!("unknown column: {name}")))
+}
+
+fn where_clause(
+    query: &crate::GridQuery,
+    columns: &[ColumnSpec],
+) -> EngineResult<(Option<String>, Vec<String>)> {
+    where_clause_mode(query, columns, false)
+}
+
+fn escape_like(value: &str) -> String {
+    let mut pattern = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '%' | '_' | '$') {
+            pattern.push('$');
+        }
+        pattern.push(ch);
+    }
+    pattern
+}
+
+fn contains_columns(
+    columns: &[ColumnSpec],
+    mut bind: impl FnMut(String) -> String,
+    value: &str,
+) -> String {
+    let pattern = format!("%{}%", escape_like(value));
+    let parts = columns
+        .iter()
+        .map(|column| {
+            format!(
+                "CAST({} AS VARCHAR) ILIKE {} ESCAPE '$'",
+                quote_ident(&column.name),
+                bind(pattern.clone())
+            )
+        })
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        "FALSE".into()
+    } else {
+        format!("({})", parts.join(" OR "))
+    }
+}
+
+fn where_clause_mode(
+    query: &crate::GridQuery,
+    columns: &[ColumnSpec],
+    literal: bool,
+) -> EngineResult<(Option<String>, Vec<String>)> {
+    let mut parts = Vec::new();
+    let mut params = Vec::new();
+    let bind = |params: &mut Vec<String>, value: String| {
+        if literal {
+            quote_literal(&value)
+        } else {
+            params.push(value);
+            "?".to_string()
+        }
+    };
+
+    if !query.search.trim().is_empty() {
+        parts.push(contains_columns(
+            columns,
+            |value| bind(&mut params, value),
+            query.search.trim(),
+        ));
+    }
+
+    for filter in &query.filters {
+        let column = filter.column.as_str();
+        if column.is_empty() && filter.op == crate::FilterOp::Contains {
+            parts.push(contains_columns(
+                columns,
+                |value| bind(&mut params, value),
+                &filter.value,
+            ));
+            continue;
+        }
+        let kind = column_type(columns, column)?;
+        let ident = quote_ident(column);
+        match filter.op {
+            crate::FilterOp::IsNull => parts.push(format!("{ident} IS NULL")),
+            crate::FilterOp::IsNotNull => parts.push(format!("{ident} IS NOT NULL")),
+            crate::FilterOp::Contains => {
+                let pattern = bind(&mut params, format!("%{}%", escape_like(&filter.value)));
+                parts.push(format!(
+                    "CAST({ident} AS VARCHAR) ILIKE {pattern} ESCAPE '$'"
+                ));
+            }
+            crate::FilterOp::StartsWith => {
+                let pattern = bind(&mut params, format!("{}%", filter.value));
+                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE {pattern}"));
+            }
+            crate::FilterOp::EndsWith => {
+                let pattern = bind(&mut params, format!("%{}", filter.value));
+                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE {pattern}"));
+            }
+            crate::FilterOp::Eq
+            | crate::FilterOp::NotEq
+            | crate::FilterOp::Gt
+            | crate::FilterOp::Gte
+            | crate::FilterOp::Lt
+            | crate::FilterOp::Lte => {
+                let operator = match filter.op {
+                    crate::FilterOp::Eq => "=",
+                    crate::FilterOp::NotEq => "!=",
+                    crate::FilterOp::Gt => ">",
+                    crate::FilterOp::Gte => ">=",
+                    crate::FilterOp::Lt => "<",
+                    crate::FilterOp::Lte => "<=",
+                    _ => unreachable!(),
+                };
+                let value = bind(&mut params, filter.value.clone());
+                parts.push(format!("{ident} {operator} CAST({value} AS {kind})"));
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        Ok((None, params))
+    } else {
+        Ok((Some(parts.join(" AND ")), params))
+    }
+}
+
+pub(crate) fn has_explicit_rowid(columns: &[ColumnSpec]) -> bool {
+    columns
+        .iter()
+        .any(|column| column.name.eq_ignore_ascii_case("rowid"))
+}
+
+fn numbered_source(table: &str, columns: &[ColumnSpec]) -> (String, String) {
+    let table = quote_ident(table);
+    if !has_explicit_rowid(columns) {
+        return (table, "rowid".into());
+    }
+    let name = (0..)
+        .map(|i| format!("_csvx_row_number_{i}"))
+        .find(|name| {
+            !columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(name))
+        })
+        .expect("available row-number alias");
+    let row = quote_ident(&name);
+    (
+        format!("(SELECT *, ROW_NUMBER() OVER () - 1 AS {row} FROM {table})"),
+        row,
+    )
+}
+
+fn order_clause(
+    query: &crate::GridQuery,
+    columns: &[ColumnSpec],
+    row: &str,
+) -> EngineResult<String> {
+    match &query.sort {
+        Some(sort) if sort.is_row_number() => Ok(format!(
+            "ORDER BY {row} {}",
+            if sort.descending { "DESC" } else { "ASC" }
+        )),
+        Some(sort) => {
+            column_type(columns, &sort.column)?;
+            Ok(format!(
+                "ORDER BY csvx_data.{} {} NULLS LAST, {row} ASC",
+                quote_ident(&sort.column),
+                if sort.descending { "DESC" } else { "ASC" }
+            ))
+        }
+        None => Ok(format!("ORDER BY {row} ASC")),
+    }
+}
+
+pub(crate) fn bounded_page_sql(
+    table: &str,
+    columns: &[ColumnSpec],
+    from: u64,
+    to: u64,
+    descending: bool,
+) -> String {
+    format!(
+        "SELECT {}, rowid + 1 FROM {} WHERE rowid >= {from} AND rowid < {to} ORDER BY rowid {}",
+        select_as_text(columns),
+        quote_ident(table),
+        if descending { "DESC" } else { "ASC" }
+    )
+}
+
+pub fn page_query_sql(
+    table: &str,
+    columns: &[ColumnSpec],
+    query: &crate::GridQuery,
+    offset: u64,
+    limit: u32,
+) -> EngineResult<(String, Vec<String>)> {
+    if columns.is_empty() {
+        return Err(EngineError::InvalidInput("table has no columns".into()));
+    }
+    let (r#where, params) = where_clause(query, columns)?;
+    let where_sql = r#where
+        .map(|value| format!(" WHERE {value}"))
+        .unwrap_or_default();
+    let (source, row) = numbered_source(table, columns);
+    let sql = format!(
+        "SELECT {}, {row} + 1 FROM {source} AS csvx_data{where_sql} {} LIMIT {} OFFSET {}",
+        select_as_text(columns),
+        order_clause(query, columns, &row)?,
+        limit,
+        offset
+    );
+    Ok((sql, params))
+}
+
+pub fn count_query_sql(
+    table: &str,
+    columns: &[ColumnSpec],
+    query: &crate::GridQuery,
+) -> EngineResult<(String, Vec<String>)> {
+    let (r#where, params) = where_clause(query, columns)?;
+    let where_sql = r#where
+        .map(|value| format!(" WHERE {value}"))
+        .unwrap_or_default();
+    Ok((
+        format!("SELECT COUNT(*) FROM {}{where_sql}", quote_ident(table)),
+        params,
+    ))
+}
+
+pub fn stats_query_sql(
+    table: &str,
+    columns: &[ColumnSpec],
+    query: &crate::GridQuery,
+) -> EngineResult<(String, Vec<String>, Vec<String>)> {
+    let numeric = columns
+        .iter()
+        .filter(|column| numeric_type(&column.duck_type))
+        .take(8)
+        .collect::<Vec<_>>();
+
+    let mut select = vec!["COUNT(*)".to_string()];
+    for (index, column) in numeric.iter().enumerate() {
+        select.push(format!(
+            "CAST(SUM({}) AS VARCHAR) AS {}",
+            quote_ident(&column.name),
+            quote_ident(&format!("sum_{index}"))
+        ));
+    }
+
+    let (r#where, params) = where_clause(query, columns)?;
+    let where_sql = r#where
+        .map(|value| format!(" WHERE {value}"))
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT {} FROM {}{where_sql}",
+        select.join(", "),
+        quote_ident(table)
+    );
+    Ok((
+        sql,
+        params,
+        numeric
+            .into_iter()
+            .map(|column| column.name.clone())
+            .collect(),
+    ))
+}
+
+/// Build a `COPY` statement for the current table view. Unlike the page query,
+/// this cannot bind parameters, so filter values are inlined as literals.
+pub fn export_table_sql(
+    table: &str,
+    columns: &[ColumnSpec],
+    query: &crate::GridQuery,
+    path: &str,
+) -> EngineResult<String> {
+    if columns.is_empty() {
+        return Err(EngineError::InvalidInput("table has no columns".into()));
+    }
+    let (r#where, _) = where_clause_mode(query, columns, true)?;
+    let where_sql = r#where
+        .map(|value| format!(" WHERE {value}"))
+        .unwrap_or_default();
+    let select = columns
+        .iter()
+        .map(|column| quote_ident(&column.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (source, row) = numbered_source(table, columns);
+    Ok(format!(
+        "COPY (SELECT {select} FROM {source} AS csvx_data{where_sql} {}) TO {} (FORMAT CSV, HEADER true)",
+        order_clause(query, columns, &row)?,
+        quote_literal(path)
+    ))
 }
 
 #[cfg(test)]
@@ -244,222 +533,4 @@ mod tests {
         assert!(copy_to_csv_sql("SELECT 1;", "/tmp/x.csv").is_ok());
         assert!(copy_to_csv_sql("CREATE TABLE x AS SELECT 1", "/tmp/x.csv").is_err());
     }
-}
-
-fn column_type<'a>(columns: &'a [ColumnSpec], name: &str) -> EngineResult<&'a str> {
-    columns
-        .iter()
-        .find(|column| column.name == name)
-        .map(|column| column.duck_type.as_str())
-        .ok_or_else(|| EngineError::InvalidInput(format!("unknown column: {name}")))
-}
-
-fn where_clause(
-    query: &crate::GridQuery,
-    columns: &[ColumnSpec],
-) -> EngineResult<(Option<String>, Vec<String>)> {
-    where_clause_mode(query, columns, false)
-}
-
-fn where_clause_mode(
-    query: &crate::GridQuery,
-    columns: &[ColumnSpec],
-    literal: bool,
-) -> EngineResult<(Option<String>, Vec<String>)> {
-    let mut parts = Vec::new();
-    let mut params = Vec::new();
-    let bind = |params: &mut Vec<String>, value: String| {
-        if literal {
-            quote_literal(&value)
-        } else {
-            params.push(value);
-            "?".to_string()
-        }
-    };
-
-    if !query.search.trim().is_empty() {
-        let mut search_parts = Vec::new();
-        for column in columns {
-            let pattern = bind(&mut params, format!("%{}%", query.search.trim()));
-            search_parts.push(format!(
-                "CAST({} AS VARCHAR) ILIKE {pattern}",
-                quote_ident(&column.name)
-            ));
-        }
-        if !search_parts.is_empty() {
-            parts.push(format!("({})", search_parts.join(" OR ")));
-        }
-    }
-
-    for filter in &query.filters {
-        let column = filter.column.as_str();
-        let kind = column_type(columns, column)?;
-        let ident = quote_ident(column);
-        match filter.op {
-            crate::FilterOp::IsNull => parts.push(format!("{ident} IS NULL")),
-            crate::FilterOp::IsNotNull => parts.push(format!("{ident} IS NOT NULL")),
-            crate::FilterOp::Contains => {
-                let pattern = bind(&mut params, format!("%{}%", filter.value));
-                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE {pattern}"));
-            }
-            crate::FilterOp::StartsWith => {
-                let pattern = bind(&mut params, format!("{}%", filter.value));
-                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE {pattern}"));
-            }
-            crate::FilterOp::EndsWith => {
-                let pattern = bind(&mut params, format!("%{}", filter.value));
-                parts.push(format!("CAST({ident} AS VARCHAR) ILIKE {pattern}"));
-            }
-            crate::FilterOp::Eq
-            | crate::FilterOp::NotEq
-            | crate::FilterOp::Gt
-            | crate::FilterOp::Gte
-            | crate::FilterOp::Lt
-            | crate::FilterOp::Lte => {
-                let operator = match filter.op {
-                    crate::FilterOp::Eq => "=",
-                    crate::FilterOp::NotEq => "!=",
-                    crate::FilterOp::Gt => ">",
-                    crate::FilterOp::Gte => ">=",
-                    crate::FilterOp::Lt => "<",
-                    crate::FilterOp::Lte => "<=",
-                    _ => unreachable!(),
-                };
-                let value = bind(&mut params, filter.value.clone());
-                parts.push(format!("{ident} {operator} CAST({value} AS {kind})"));
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        Ok((None, params))
-    } else {
-        Ok((Some(parts.join(" AND ")), params))
-    }
-}
-
-fn order_clause(query: &crate::GridQuery, columns: &[ColumnSpec]) -> EngineResult<String> {
-    match &query.sort {
-        Some(sort) => {
-            column_type(columns, &sort.column)?;
-            Ok(format!(
-                "ORDER BY {} {} NULLS LAST, rowid ASC",
-                quote_ident(&sort.column),
-                if sort.descending { "DESC" } else { "ASC" }
-            ))
-        }
-        None => Ok("ORDER BY rowid ASC".to_string()),
-    }
-}
-
-pub fn page_query_sql(
-    table: &str,
-    columns: &[ColumnSpec],
-    query: &crate::GridQuery,
-    offset: u64,
-    limit: u32,
-) -> EngineResult<(String, Vec<String>)> {
-    validate_identifier(table)?;
-    if columns.is_empty() {
-        return Err(EngineError::InvalidInput("table has no columns".into()));
-    }
-    let (r#where, params) = where_clause(query, columns)?;
-    let where_sql = r#where
-        .map(|value| format!(" WHERE {value}"))
-        .unwrap_or_default();
-    let sql = format!(
-        "SELECT {} FROM {}{} {} LIMIT {} OFFSET {}",
-        select_as_text(columns),
-        quote_ident(table),
-        where_sql,
-        order_clause(query, columns)?,
-        limit,
-        offset
-    );
-    Ok((sql, params))
-}
-
-pub fn count_query_sql(
-    table: &str,
-    columns: &[ColumnSpec],
-    query: &crate::GridQuery,
-) -> EngineResult<(String, Vec<String>)> {
-    validate_identifier(table)?;
-    let (r#where, params) = where_clause(query, columns)?;
-    let where_sql = r#where
-        .map(|value| format!(" WHERE {value}"))
-        .unwrap_or_default();
-    Ok((
-        format!("SELECT COUNT(*) FROM {}{where_sql}", quote_ident(table)),
-        params,
-    ))
-}
-
-pub fn stats_query_sql(
-    table: &str,
-    columns: &[ColumnSpec],
-    query: &crate::GridQuery,
-) -> EngineResult<(String, Vec<String>, Vec<String>)> {
-    validate_identifier(table)?;
-    let numeric = columns
-        .iter()
-        .filter(|column| numeric_type(&column.duck_type))
-        .take(8)
-        .collect::<Vec<_>>();
-
-    let mut select = vec!["COUNT(*)".to_string()];
-    for (index, column) in numeric.iter().enumerate() {
-        select.push(format!(
-            "CAST(SUM({}) AS VARCHAR) AS {}",
-            quote_ident(&column.name),
-            quote_ident(&format!("sum_{index}"))
-        ));
-    }
-
-    let (r#where, params) = where_clause(query, columns)?;
-    let where_sql = r#where
-        .map(|value| format!(" WHERE {value}"))
-        .unwrap_or_default();
-    let sql = format!(
-        "SELECT {} FROM {}{where_sql}",
-        select.join(", "),
-        quote_ident(table)
-    );
-    Ok((
-        sql,
-        params,
-        numeric
-            .into_iter()
-            .map(|column| column.name.clone())
-            .collect(),
-    ))
-}
-
-/// Build a `COPY` statement for the current table view. Unlike the page query,
-/// this cannot bind parameters, so filter values are inlined as literals.
-pub fn export_table_sql(
-    table: &str,
-    columns: &[ColumnSpec],
-    query: &crate::GridQuery,
-    path: &str,
-) -> EngineResult<String> {
-    validate_identifier(table)?;
-    if columns.is_empty() {
-        return Err(EngineError::InvalidInput("table has no columns".into()));
-    }
-    let (r#where, _) = where_clause_mode(query, columns, true)?;
-    let where_sql = r#where
-        .map(|value| format!(" WHERE {value}"))
-        .unwrap_or_default();
-    let select = columns
-        .iter()
-        .map(|column| quote_ident(&column.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Ok(format!(
-        "COPY (SELECT {select} FROM {}{where_sql} {}) TO {} (FORMAT CSV, HEADER true)",
-        quote_ident(table),
-        order_clause(query, columns)?,
-        quote_literal(path)
-    ))
 }

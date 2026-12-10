@@ -1,26 +1,87 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write as _;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use csvx_engine::sql::numeric_type;
 use csvx_engine::{
-    ColumnSpec, EngineHandle, Filter, FilterOp, GridQuery, SortKey, Stats, TableInfo,
+    ColumnSpec, EngineHandle, Filter, FilterOp, GridQuery, Page, ResultTable, SortKey, Stats,
 };
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::searchable_list::SearchableListItem;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::table::{
+    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Selectable as _, Sizable as _, Size,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 
-use crate::session::SessionTab;
+use crate::{delimited, session::SessionTab, settings::Density};
 
 const PAGE_SIZE: usize = 500;
+const MAX_CLIPBOARD_CELLS: usize = 100_000;
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+static TABULAR_FIGURES: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CellRange {
+    anchor: (usize, usize),
+    end: (usize, usize),
+}
+
+impl CellRange {
+    fn rows(self) -> std::ops::RangeInclusive<usize> {
+        self.anchor.0.min(self.end.0)..=self.anchor.0.max(self.end.0)
+    }
+
+    fn columns(self) -> std::ops::RangeInclusive<usize> {
+        let first = self.anchor.1.min(self.end.1);
+        let last = self.anchor.1.max(self.end.1);
+        // Copy data columns when the range overlaps the row numbers.
+        first.max(usize::from(last > 0))..=last
+    }
+
+    fn is_single(self) -> bool {
+        self.anchor == self.end
+    }
+
+    fn cells(self) -> usize {
+        self.rows().count().saturating_mul(self.columns().count())
+    }
+}
+
+#[derive(Clone)]
+struct FilterColumn(String);
+
+impl SearchableListItem for FilterColumn {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        if self.0.is_empty() {
+            t!("table.all_columns").to_string().into()
+        } else {
+            self.0.clone().into()
+        }
+    }
+
+    fn value(&self) -> &String {
+        &self.0
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum TableChanged {
     Query,
+    OpenSql,
+    OpenTab,
 }
 
 #[derive(Default)]
@@ -29,23 +90,80 @@ struct Shared {
     total_rows: u64,
     filtered_rows: u64,
     stats: Stats,
-    pages: HashMap<usize, Arc<Vec<Vec<Option<String>>>>>,
+    pages: HashMap<usize, Arc<Page>>,
     page_order: VecDeque<usize>,
     pending: HashSet<(u64, usize)>,
+    wanted: Vec<usize>,
     generation: u64,
     stats_pending: bool,
+    summaries_requested: bool,
     error: Option<String>,
+    selection: Option<CellRange>,
+}
+
+impl Shared {
+    fn cell(&self, row: usize, column: usize) -> Option<&Option<String>> {
+        self.pages
+            .get(&(row / PAGE_SIZE))?
+            .rows
+            .get(row % PAGE_SIZE)?
+            .get(column.checked_sub(1)?)
+    }
+
+    fn row_number(&self, row: usize) -> Option<u64> {
+        self.pages
+            .get(&(row / PAGE_SIZE))?
+            .row_numbers
+            .get(row % PAGE_SIZE)
+            .copied()
+    }
 }
 
 pub struct GridDelegate {
     engine: EngineHandle,
     table_name: String,
     columns: Vec<ColumnSpec>,
+    widths: Vec<f32>,
+    preview: bool,
     shared: Arc<Mutex<Shared>>,
     view: WeakEntity<VirtualTable>,
 }
 
 impl GridDelegate {
+    fn fetch_next(&mut self, cx: &mut Context<TableState<Self>>) {
+        let next = {
+            let shared = self.shared.lock().expect("grid state");
+            if !shared.pending.is_empty() || shared.error.is_some() {
+                return;
+            }
+            shared
+                .wanted
+                .iter()
+                .find(|page| !shared.pages.contains_key(page))
+                .copied()
+        };
+        if let Some(page) = next {
+            self.fetch_page(page, cx);
+        }
+    }
+
+    fn column_sort(&self, column: &str) -> ColumnSort {
+        self.shared
+            .lock()
+            .expect("grid state")
+            .query
+            .sort
+            .as_ref()
+            .filter(|sort| sort.column == column)
+            .map_or(ColumnSort::Default, |sort| {
+                if sort.descending {
+                    ColumnSort::Descending
+                } else {
+                    ColumnSort::Ascending
+                }
+            })
+    }
+
     fn fetch_page(&mut self, page: usize, cx: &mut Context<TableState<Self>>) {
         let (generation, query) = {
             let mut shared = self.shared.lock().expect("grid state");
@@ -76,7 +194,7 @@ impl GridDelegate {
                 if state.generation == generation {
                     match result {
                         Ok(page_data) => {
-                            state.pages.insert(page, Arc::new(page_data.rows));
+                            state.pages.insert(page, Arc::new(page_data));
                             state.page_order.retain(|cached| *cached != page);
                             state.page_order.push_back(page);
                             while state.page_order.len() > 32 {
@@ -96,7 +214,10 @@ impl GridDelegate {
                 }
             }
 
-            let _ = table.update(cx, |_, cx| cx.notify());
+            let _ = table.update(cx, |table, cx| {
+                table.delegate_mut().fetch_next(cx);
+                cx.notify();
+            });
             let _ = view.update(cx, |_, cx| cx.notify());
             if let Some(error) = error {
                 tracing::warn!("grid page fetch failed: {error}");
@@ -105,13 +226,20 @@ impl GridDelegate {
         .detach();
     }
 
-    fn fetch_stats(&mut self, cx: &mut Context<TableState<Self>>) {
+    fn fetch_stats(&mut self, summaries: bool, cx: &mut Context<TableState<Self>>) {
         let (generation, query) = {
             let mut shared = self.shared.lock().expect("grid state");
-            if shared.stats_pending {
+            if summaries && shared.summaries_requested {
                 return;
             }
-            shared.stats_pending = true;
+            if !summaries && (shared.stats_pending || shared.query.filters.is_empty()) {
+                return;
+            }
+            if summaries {
+                shared.summaries_requested = true;
+            } else {
+                shared.stats_pending = true;
+            }
             (shared.generation, shared.query.clone())
         };
 
@@ -121,18 +249,39 @@ impl GridDelegate {
         let shared = self.shared.clone();
         let view = self.view.clone();
 
-        cx.spawn(async move |_, cx| {
-            let result = engine.stats(table_name, columns, query).await;
+        cx.spawn(async move |table, cx| {
+            let result = if summaries {
+                engine.stats(table_name, columns, query).await
+            } else {
+                engine
+                    .count_query(table_name, columns, query)
+                    .await
+                    .map(|rows| Stats {
+                        rows,
+                        ..Stats::default()
+                    })
+            };
             {
                 let mut state = shared.lock().expect("grid state");
                 if state.generation == generation {
-                    state.stats_pending = false;
-                    if let Ok(stats) = result {
-                        state.filtered_rows = stats.rows;
-                        state.stats = stats;
+                    if !summaries {
+                        state.stats_pending = false;
+                    }
+                    match result {
+                        Ok(stats) => {
+                            state.filtered_rows = stats.rows;
+                            if summaries {
+                                state.stats = stats;
+                            }
+                        }
+                        Err(error) if summaries => {
+                            tracing::warn!("could not load column summaries: {error}")
+                        }
+                        Err(error) => state.error = Some(error.to_string()),
                     }
                 }
             }
+            let _ = table.update(cx, |_, cx| cx.notify());
             let _ = view.update(cx, |_, cx| cx.notify());
         })
         .detach();
@@ -145,17 +294,27 @@ impl GridDelegate {
             shared.pages.clear();
             shared.page_order.clear();
             shared.pending.clear();
+            shared.wanted = vec![0];
             shared.stats_pending = false;
+            shared.summaries_requested = false;
             shared.error = None;
+            shared.selection = None;
+            shared.stats = Stats::default();
+            shared.filtered_rows =
+                if shared.query.filters.is_empty() && shared.query.search.is_empty() {
+                    shared.total_rows
+                } else {
+                    0
+                };
         }
-        self.fetch_stats(cx);
-        self.fetch_page(0, cx);
+        self.fetch_next(cx);
+        self.fetch_stats(false, cx);
     }
 }
 
 impl TableDelegate for GridDelegate {
     fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
+        self.columns.len() + 1
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -167,12 +326,21 @@ impl TableDelegate for GridDelegate {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        let Some(column) = self.columns.get(col_ix) else {
-            return Column::new("", "");
-        };
+        if col_ix == 0 {
+            return Column::new("", "#")
+                .width(64.)
+                .sort(self.column_sort(""))
+                .fixed_left()
+                .text_right()
+                .resizable(false)
+                .movable(false);
+        }
+        let column = &self.columns[col_ix - 1];
+        let sort = self.column_sort(&column.name);
+        let width = self.widths.get(col_ix - 1).copied().unwrap_or(160.);
         let mut result = Column::new(column.name.clone(), column.name.clone())
-            .width(160.)
-            .sortable();
+            .width(width)
+            .sort(sort);
         if numeric_type(&column.duck_type) {
             result = result.text_right();
         }
@@ -183,10 +351,14 @@ impl TableDelegate for GridDelegate {
         &mut self,
         col_ix: usize,
         sort: ColumnSort,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        let column = self.column(col_ix, cx).key.to_string();
+        let column = if col_ix == 0 {
+            String::new()
+        } else {
+            self.columns[col_ix - 1].name.clone()
+        };
         {
             let mut shared = self.shared.lock().expect("grid state");
             shared.query.sort = match sort {
@@ -202,8 +374,37 @@ impl TableDelegate for GridDelegate {
             };
         }
         self.restart(cx);
+        cx.defer_in(window, |state, _, cx| {
+            state.clear_selection(cx);
+            state.scroll_to_row(0, cx);
+        });
         cx.notify();
         let _ = self.view.update(cx, |_, cx| cx.emit(TableChanged::Query));
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let header = div().min_w_0().flex_1().font_weight(FontWeight::MEDIUM);
+        if col_ix == 0 {
+            return header.child("#");
+        }
+        let col = &self.columns[col_ix - 1];
+        header
+            .flex()
+            .flex_col()
+            .child(div().truncate().child(col.name.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .font_weight(FontWeight::NORMAL)
+                    .truncate()
+                    .child(col.duck_type.clone()),
+            )
     }
 
     fn render_td(
@@ -213,36 +414,77 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let cell = {
+        let (cell, number, selected) = {
             let shared = self.shared.lock().expect("grid state");
-            let page = row_ix / PAGE_SIZE;
-            let row = row_ix % PAGE_SIZE;
-            shared
-                .pages
-                .get(&page)
-                .and_then(|rows| rows.get(row))
-                .and_then(|cells| cells.get(col_ix))
-                .cloned()
+            (
+                shared.cell(row_ix, col_ix).cloned(),
+                shared.row_number(row_ix),
+                shared.selection.is_some_and(|range| {
+                    !range.is_single()
+                        && range.rows().contains(&row_ix)
+                        && range.columns().contains(&col_ix)
+                        && range.end != (row_ix, col_ix)
+                }),
+            )
         };
 
-        match cell {
-            Some(Some(value)) => div().child(value),
-            Some(None) => div().text_color(cx.theme().muted_foreground).child("NULL"),
-            None => div().text_color(cx.theme().muted_foreground).child("…"),
-        }
+        let (label, muted) = match (col_ix, cell) {
+            (0, _) => (number.map_or_else(|| "…".into(), format_number), true),
+            (_, Some(Some(value))) if value.contains(['\n', '\r']) => {
+                (value.replace(['\n', '\r'], " "), false)
+            }
+            (_, Some(Some(value))) => (value, false),
+            (_, Some(None)) => ("NULL".into(), true),
+            (_, None) => ("…".into(), true),
+        };
+        div()
+            .w_full()
+            .truncate()
+            .font_features(TABULAR_FIGURES.clone())
+            .when(muted, |this| this.text_color(cx.theme().muted_foreground))
+            .when(selected, |this| this.bg(cx.theme().table_active))
+            .child(label)
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        if col_ix == 0 {
+            return self
+                .shared
+                .lock()
+                .expect("grid state")
+                .row_number(row_ix)
+                .map(|number| format_number(number).into());
+        }
+        self.shared
+            .lock()
+            .expect("grid state")
+            .cell(row_ix, col_ix)
+            .map(|cell| cell.as_deref().unwrap_or("NULL").to_string().into())
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
         let shared = self.shared.lock().expect("grid state");
-        let page = row_ix / PAGE_SIZE;
-        let row = row_ix % PAGE_SIZE;
-        shared
-            .pages
-            .get(&page)
-            .and_then(|rows| rows.get(row))
-            .and_then(|cells| cells.get(col_ix))
-            .and_then(|cell| cell.clone())
-            .map(SharedString::from)
+        let label = if shared.stats_pending {
+            t!("table.loading")
+        } else if shared.error.is_some() {
+            t!("table.load_failed")
+        } else if shared.query.filters.is_empty() && shared.query.search.is_empty() {
+            t!("table.empty")
+        } else {
+            t!("table.no_matches")
+        };
+        div()
+            .flex_1()
+            .flex()
+            .justify_center()
+            .items_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(label.to_string())
     }
 
     fn visible_rows_changed(
@@ -251,28 +493,20 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        if visible_range.is_empty() {
+        if self.preview || visible_range.is_empty() {
             return;
         }
         let first = visible_range.start / PAGE_SIZE;
         let last = visible_range.end.saturating_sub(1) / PAGE_SIZE;
-        let from = first.saturating_sub(1);
-        let to = last.saturating_add(1);
-
-        let mut pages = Vec::new();
         {
-            let shared = self.shared.lock().expect("grid state");
-            for page in from..=to {
-                if !shared.pages.contains_key(&page)
-                    && !shared.pending.contains(&(shared.generation, page))
-                {
-                    pages.push(page);
-                }
-            }
+            let mut shared = self.shared.lock().expect("grid state");
+            let last_page = (shared.filtered_rows.saturating_sub(1) / PAGE_SIZE as u64) as usize;
+            shared.wanted = (first..=last.min(last_page))
+                .chain(last.saturating_add(1)..=last.saturating_add(2).min(last_page))
+                .chain(first.checked_sub(1))
+                .collect();
         }
-        for page in pages {
-            self.fetch_page(page, cx);
-        }
+        self.fetch_next(cx);
     }
 }
 
@@ -281,329 +515,1061 @@ pub struct VirtualTable {
     table_name: String,
     columns: Vec<ColumnSpec>,
     engine: EngineHandle,
+    pub result_table: Option<Arc<ResultTable>>,
+    embedded: bool,
+    preview: bool,
     shared: Arc<Mutex<Shared>>,
     table: Entity<TableState<GridDelegate>>,
     filter_input: Entity<InputState>,
-    filter_column: String,
+    filter_column: Entity<SelectState<Vec<FilterColumn>>>,
+    details_open: bool,
+    copying: bool,
+    exporting: bool,
+    notice: Option<(String, bool)>,
+}
+
+pub enum GridData {
+    Table {
+        rows: u64,
+        snapshot: Option<Arc<ResultTable>>,
+    },
+    QueryResult(Arc<ResultTable>),
+    Preview(Vec<Vec<Option<String>>>),
 }
 
 impl VirtualTable {
     pub fn new(
         engine: EngineHandle,
-        title: String,
-        info: TableInfo,
-        query: GridQuery,
-        filter_column: String,
-        filter_value: String,
+        tab: SessionTab,
+        data: GridData,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter_column = if info
-            .columns
-            .iter()
-            .any(|column| column.name == filter_column)
-        {
-            filter_column
-        } else {
-            info.columns
-                .first()
-                .map(|column| column.name.clone())
-                .unwrap_or_default()
+        let SessionTab {
+            title,
+            table: table_name,
+            columns,
+            mut query,
+            filter_column,
+            widths,
+            ..
+        } = tab;
+        let preview = matches!(data, GridData::Preview(_));
+        let embedded = !matches!(data, GridData::Table { .. });
+        let (rows, result_table, pages) = match data {
+            GridData::Table { rows, snapshot } => (rows, snapshot, HashMap::new()),
+            GridData::QueryResult(result) => (result.info.rows, Some(result), HashMap::new()),
+            GridData::Preview(sample) => {
+                let count = sample.len() as u64;
+                let mut pages = HashMap::new();
+                let mut values = sample.into_iter();
+                for page in 0..(count as usize).div_ceil(PAGE_SIZE) {
+                    let offset = (page * PAGE_SIZE) as u64;
+                    let rows: Vec<_> = values.by_ref().take(PAGE_SIZE).collect();
+                    let row_numbers = (offset + 1..=offset + rows.len() as u64).collect();
+                    pages.insert(
+                        page,
+                        Arc::new(Page {
+                            offset,
+                            rows,
+                            row_numbers,
+                        }),
+                    );
+                }
+                (count, None, pages)
+            }
         };
+        if !query.search.is_empty() {
+            query
+                .filters
+                .insert(0, Filter::all_columns(std::mem::take(&mut query.search)));
+        }
+        let choices = std::iter::once(FilterColumn(String::new()))
+            .chain(
+                columns
+                    .iter()
+                    .map(|column| FilterColumn(column.name.clone())),
+            )
+            .collect::<Vec<_>>();
+        let selected = choices
+            .iter()
+            .position(|choice| choice.0 == filter_column)
+            .unwrap_or(0);
+        let filter_column = cx.new(|cx| {
+            SelectState::new(choices, Some(IndexPath::new(selected)), window, cx).searchable(true)
+        });
         let shared = Arc::new(Mutex::new(Shared {
-            total_rows: info.rows,
-            filtered_rows: info.rows,
+            total_rows: rows,
+            filtered_rows: rows,
             query,
+            pages,
             ..Shared::default()
         }));
         let view = cx.entity().downgrade();
 
         let delegate = GridDelegate {
             engine: engine.clone(),
-            table_name: info.name.clone(),
-            columns: info.columns.clone(),
+            table_name: table_name.clone(),
+            columns: columns.clone(),
+            widths,
+            preview,
             shared: shared.clone(),
             view,
         };
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
-                .sortable(true)
+                .sortable(!preview)
                 .row_selectable(false)
                 .col_selectable(false)
+                .col_movable(false)
+                .cell_selectable(true)
+                .row_header(false)
+                .loop_selection(false)
         });
         let filter_input = cx.new(|cx| {
-            let input = InputState::new(window, cx);
-            if filter_value.is_empty() {
-                input
-            } else {
-                input.default_value(filter_value)
-            }
+            InputState::new(window, cx).placeholder(t!("table.filter_placeholder").to_string())
         });
+        cx.subscribe_in(
+            &filter_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.apply_filter(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &filter_column,
+            window,
+            |this, _, event: &SelectEvent<Vec<FilterColumn>>, window, cx| {
+                if matches!(event, SelectEvent::Confirm(Some(_))) {
+                    this.filter_focus_handle(cx).focus(window, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe_in(&table, window, Self::table_event).detach();
 
-        table.update(cx, |state, cx| {
-            state.delegate_mut().restart(cx);
-        });
-        if let Ok(row) = std::env::var("CSVX_SCROLL_TO") {
-            if let Ok(row) = row.parse::<usize>() {
-                let table = table.clone();
-                window.on_next_frame(move |_window, cx| {
-                    table.update(cx, |state, cx| state.scroll_to_row(row, cx));
-                });
-            }
+        if !preview {
+            table.update(cx, |state, cx| {
+                state.delegate_mut().restart(cx);
+            });
+        }
+        if !preview
+            && let Ok(row) = std::env::var("CSVX_SCROLL_TO")
+            && let Ok(row) = row.parse::<usize>()
+        {
+            let table = table.clone();
+            window.on_next_frame(move |_window, cx| {
+                table.update(cx, |state, cx| state.scroll_to_row(row, cx));
+            });
         }
 
         Self {
             title,
-            table_name: info.name,
-            columns: info.columns,
+            table_name,
+            columns,
             engine,
+            result_table,
+            embedded,
+            preview,
             shared,
             table,
             filter_input,
             filter_column,
+            details_open: false,
+            copying: false,
+            exporting: false,
+            notice: None,
         }
     }
 
+    pub fn total_rows(&self) -> u64 {
+        self.shared.lock().expect("grid state").total_rows
+    }
+
+    pub fn database_name(&self) -> &str {
+        &self.table_name
+    }
+
+    pub fn column_widths(&self, cx: &App) -> Vec<f32> {
+        self.table.read(cx).delegate().widths.clone()
+    }
+
     fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
         let engine = self.engine.clone();
         let table = self.table_name.clone();
         let columns = self.columns.clone();
         let query = self.shared.lock().expect("grid state").query.clone();
-        let shared = self.shared.clone();
+        let name = std::path::Path::new(&self.title)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let name = format!("{name}-export.csv");
+        self.exporting = true;
+        self.notice = None;
+        cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let file = rfd::AsyncFileDialog::new()
                 .add_filter("CSV", &["csv"])
+                .set_file_name(name)
                 .save_file()
                 .await;
-            let Some(file) = file else {
-                return;
+            let result = if let Some(file) = file {
+                let path = file.path();
+                Some(
+                    engine
+                        .export_table_csv(table, columns, query, path)
+                        .await
+                        .map(|()| {
+                            path.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        }),
+                )
+            } else {
+                None
             };
-            let result = engine
-                .export_table_csv(table, columns, query, file.path())
-                .await;
-            if let Err(error) = result {
-                let mut state = shared.lock().expect("grid state");
-                state.error = Some(error.to_string());
-            }
-            let _ = this.update_in(cx, |_, _, cx| cx.notify());
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.exporting = false;
+                this.notice = result.map(|result| match result {
+                    Ok(file) => (t!("table.export_saved", file = file).to_string(), false),
+                    Err(error) => (error.to_string(), true),
+                });
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    pub fn session_tab(&self) -> SessionTab {
+    pub fn session_tab(&self, cx: &App) -> SessionTab {
         let shared = self.shared.lock().expect("grid state");
-        let filter_value = shared
-            .query
-            .filters
-            .first()
-            .map(|filter| filter.value.clone())
-            .unwrap_or_default();
         SessionTab {
             title: self.title.clone(),
             table: self.table_name.clone(),
             columns: self.columns.clone(),
             query: shared.query.clone(),
-            filter_column: self.filter_column.clone(),
-            filter_value,
+            filter_column: self
+                .filter_column
+                .read(cx)
+                .selected_value()
+                .cloned()
+                .unwrap_or_default(),
+            filter_value: String::new(),
+            widths: self.table.read(cx).delegate().widths.clone(),
         }
     }
 
-    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+    fn apply_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.filter_input.read(cx).value().to_string();
+        let filter_column = self
+            .filter_column
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_default();
+        if value.trim().is_empty() {
+            return;
+        }
+        let filter = if filter_column.is_empty() {
+            Filter::all_columns(value.trim().to_string())
+        } else {
+            Filter {
+                column: filter_column,
+                op: FilterOp::Contains,
+                value,
+            }
+        };
+        let added = {
+            let mut shared = self.shared.lock().expect("grid state");
+            if shared.query.filters.contains(&filter) {
+                false
+            } else {
+                shared.query.filters.push(filter);
+                true
+            }
+        };
+        self.filter_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.filter_focus_handle(cx).focus(window, cx);
+        if added {
+            self.reload(cx);
+            cx.emit(TableChanged::Query);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn remove_filter(&mut self, index: usize, cx: &mut Context<Self>) {
         {
             let mut shared = self.shared.lock().expect("grid state");
-            shared.query.filters = if value.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![Filter {
-                    column: self.filter_column.clone(),
-                    op: FilterOp::Contains,
-                    value,
-                }]
-            };
+            if index >= shared.query.filters.len() {
+                return;
+            }
+            shared.query.filters.remove(index);
         }
-        self.table.update(cx, |state, cx| {
-            state.delegate_mut().restart(cx);
-        });
+        self.reload(cx);
         cx.emit(TableChanged::Query);
-        cx.notify();
     }
 
-    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         {
             let mut shared = self.shared.lock().expect("grid state");
             shared.query.filters.clear();
         }
-        self.table.update(cx, |state, cx| {
-            state.delegate_mut().restart(cx);
-        });
+        self.reload(cx);
         cx.emit(TableChanged::Query);
+        self.filter_focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
-    fn cycle_filter_column(&mut self, delta: i32, cx: &mut Context<Self>) {
-        if self.columns.is_empty() {
+    pub fn filter_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.filter_input.focus_handle(cx)
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.table.update(cx, |state, cx| {
+            state.delegate_mut().restart(cx);
+            if self.details_open {
+                state.delegate_mut().fetch_stats(true, cx);
+            }
+            state.clear_selection(cx);
+            state.scroll_to_row(0, cx);
+        });
+        cx.notify();
+    }
+
+    fn table_event(
+        &mut self,
+        table: &Entity<TableState<GridDelegate>>,
+        event: &TableEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match *event {
+            TableEvent::ColumnWidthsChanged(ref widths) => {
+                table.update(cx, |state, _| {
+                    state.delegate_mut().widths =
+                        widths.iter().skip(1).map(|width| width.as_f32()).collect();
+                });
+                cx.emit(TableChanged::Query);
+                return;
+            }
+            TableEvent::SelectCell(row, column) => {
+                let mut shared = self.shared.lock().expect("grid state");
+                let end = (row, column);
+                let anchor = if window.modifiers().shift {
+                    shared.selection.map_or(end, |range| range.anchor)
+                } else {
+                    end
+                };
+                shared.selection = Some(CellRange { anchor, end });
+                self.notice = None;
+            }
+            TableEvent::DoubleClickedCell(..) if !self.preview => self.set_details(true, cx),
+            TableEvent::ClearSelection => {
+                self.shared.lock().expect("grid state").selection = None;
+                if self.details_open {
+                    self.set_details(true, cx);
+                }
+            }
+            _ => return,
+        }
+        table.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn grid_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.table.focus_handle(cx).is_focused(window) {
             return;
         }
-        let current = self
-            .columns
-            .iter()
-            .position(|column| column.name == self.filter_column)
-            .unwrap_or(0) as i32;
-        let next = (current + delta).rem_euclid(self.columns.len() as i32) as usize;
-        self.filter_column = self.columns[next].name.clone();
-        self.clear_filter(cx);
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if key == "c" && modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt {
+            cx.stop_propagation();
+            self.copy_selection(window, cx);
+            return;
+        }
+        if !modifiers.shift || modifiers.secondary(cx) || modifiers.alt {
+            return;
+        }
+        let (row_delta, col_delta) = match key {
+            "up" => (-1, 0),
+            "down" => (1, 0),
+            "left" => (0, -1),
+            "right" => (0, 1),
+            _ => return,
+        };
+        cx.stop_propagation();
+        let (selection, rows) = {
+            let shared = self.shared.lock().expect("grid state");
+            (shared.selection, shared.filtered_rows as usize)
+        };
+        let Some(range) = selection else { return };
+        let row = range
+            .end
+            .0
+            .saturating_add_signed(row_delta)
+            .min(rows.saturating_sub(1));
+        let column = range
+            .end
+            .1
+            .saturating_add_signed(col_delta)
+            .min(self.columns.len());
+        self.table.update(cx, |table, cx| {
+            table.set_selected_cell(row, column, cx);
+            if !table.visible_range().rows().contains(&row) {
+                table.scroll_to_row(row, cx);
+            }
+            if !table.visible_range().cols().contains(&column) {
+                table.scroll_to_col(column, cx);
+            }
+        });
     }
+
+    fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copying {
+            return;
+        }
+        let (generation, range, query, cached) = {
+            let shared = self.shared.lock().expect("grid state");
+            let Some(range) = shared.selection else {
+                return;
+            };
+            (
+                shared.generation,
+                range,
+                shared.query.clone(),
+                shared.pages.clone(),
+            )
+        };
+        let cells = range.cells();
+        if cells > MAX_CLIPBOARD_CELLS {
+            self.notice = Some((t!("table.copy_too_large").to_string(), true));
+            cx.notify();
+            return;
+        }
+        self.copying = true;
+        self.notice = Some((t!("table.copying").to_string(), false));
+        cx.notify();
+        let engine = self.engine.clone();
+        let table = self.table_name.clone();
+        let columns = self.columns.clone();
+        let copy = cx
+            .background_executor()
+            .spawn(copy_range(engine, table, columns, query, range, cached));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = copy.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.copying = false;
+                let shared = this.shared.lock().expect("grid state");
+                if shared.generation == generation && shared.selection == Some(range) {
+                    this.notice = Some(match result {
+                        Ok(text) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            let cells = format_number(cells as u64);
+                            (t!("table.copied", cells = cells).to_string(), false)
+                        }
+                        Err(error) => (error, true),
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_details(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.details_open = open;
+        if open && self.shared.lock().expect("grid state").selection.is_none() {
+            self.table
+                .update(cx, |table, cx| table.delegate_mut().fetch_stats(true, cx));
+        }
+        cx.notify();
+    }
+}
+
+async fn copy_range(
+    engine: EngineHandle,
+    table: String,
+    columns: Vec<ColumnSpec>,
+    query: GridQuery,
+    range: CellRange,
+    cached: HashMap<usize, Arc<Page>>,
+) -> Result<String, String> {
+    let rows = range.rows();
+    let cols = range.columns();
+    let mut output = Vec::new();
+    for page in (*rows.start() / PAGE_SIZE)..=(*rows.end() / PAGE_SIZE) {
+        let offset = page * PAGE_SIZE;
+        let fetched;
+        let data = if let Some(cached) = cached.get(&page) {
+            cached.as_ref()
+        } else {
+            fetched = engine
+                .page_query(
+                    table.clone(),
+                    columns.clone(),
+                    query.clone(),
+                    offset as u64,
+                    PAGE_SIZE as u32,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            &fetched
+        };
+        for index in (*rows.start()).max(offset)..=(*rows.end()).min(offset + PAGE_SIZE - 1) {
+            let row = data
+                .rows
+                .get(index - offset)
+                .ok_or_else(|| t!("table.copy_unavailable").to_string())?;
+            if *cols.end() == 0 {
+                if index != *rows.start() {
+                    output.push(b'\n');
+                }
+                output.extend_from_slice(data.row_numbers[index - offset].to_string().as_bytes());
+                continue;
+            }
+            if range.is_single() {
+                let value = row[range.end.1 - 1].as_deref().unwrap_or_default();
+                if value.len() > MAX_CLIPBOARD_BYTES {
+                    return Err(t!("table.copy_too_large").to_string());
+                }
+                return Ok(value.to_string());
+            }
+            if index != *rows.start() {
+                output.write_all(b"\n").expect("writing to memory");
+            }
+            delimited::write_record(
+                &mut output,
+                b'\t',
+                row[*cols.start() - 1..*cols.end()]
+                    .iter()
+                    .map(Option::as_deref),
+            )
+            .expect("writing to memory");
+            if output.len() > MAX_CLIPBOARD_BYTES {
+                return Err(t!("table.copy_too_large").to_string());
+            }
+        }
+    }
+    Ok(String::from_utf8(output).expect("all cell values are UTF-8"))
 }
 
 impl EventEmitter<TableChanged> for VirtualTable {}
 
-impl Render for VirtualTable {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::env::var_os("CSVX_DEBUG_GRID").is_some() {
-            eprintln!("render virtual table: {}", self.title);
-        }
-        let (total, filtered, stats, error) = {
+impl VirtualTable {
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("table.columns_count", count = self.columns.len()).to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("table-details")
+                            .small()
+                            .ghost()
+                            .icon(IconName::PanelRight)
+                            .label(t!("table.details").to_string())
+                            .selected(self.details_open)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_details(!this.details_open, cx)
+                            })),
+                    )
+                    .when(!self.embedded, |this| {
+                        this.child(
+                            Button::new("table-sql")
+                                .small()
+                                .ghost()
+                                .icon(IconName::SquareTerminal)
+                                .label(t!("sql.jump").to_string())
+                                .tooltip(t!("sql.open_table").to_string())
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(TableChanged::OpenSql)),
+                                ),
+                        )
+                    })
+                    .child(
+                        Button::new("table-open-tab")
+                            .small()
+                            .ghost()
+                            .icon(IconName::ExternalLink)
+                            .label(t!("table.open_tab").to_string())
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(TableChanged::OpenTab))),
+                    )
+                    .when(!self.embedded, |this| {
+                        this.child(
+                            Button::new("table-export")
+                                .small()
+                                .outline()
+                                .icon(IconName::Download)
+                                .label(
+                                    if self.exporting {
+                                        t!("table.exporting")
+                                    } else {
+                                        t!("table.export")
+                                    }
+                                    .to_string(),
+                                )
+                                .tooltip(t!("table.export_hint").to_string())
+                                .disabled(self.exporting)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.export_csv(window, cx)),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_filter(&self, applied: Vec<Filter>, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_clear = !applied.is_empty() || !self.filter_input.read(cx).value().is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .bg(cx.theme().muted.opacity(0.35))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::ListFilter)
+                            .small()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().text_sm().child(t!("table.filter").to_string()))
+                    .child(
+                        div().w(px(180.)).max_w_full().child(
+                            Select::new(&self.filter_column)
+                                .id("filter-column")
+                                .small()
+                                .menu_width(px(240.))
+                                .accessibility_label(t!("table.filter_column").to_string())
+                                .search_placeholder(t!("table.find_column").to_string()),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(144.)).max_w(px(340.)).child(
+                            Input::new(&self.filter_input)
+                                .small()
+                                .aria_label(t!("table.filter_value").to_string()),
+                        ),
+                    )
+                    .child(
+                        Button::new("filter-apply")
+                            .small()
+                            .primary()
+                            .label(t!("table.add_filter").to_string())
+                            .disabled(self.filter_input.read(cx).value().trim().is_empty())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.apply_filter(window, cx)),
+                            ),
+                    )
+                    .when(can_clear, |this| {
+                        this.child(
+                            Button::new("filter-clear")
+                                .small()
+                                .ghost()
+                                .label(t!("table.clear").to_string())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.clear_filter(window, cx)
+                                    }),
+                                ),
+                        )
+                    }),
+            )
+            .when(!applied.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t!("table.filters_all").to_string()),
+                        )
+                        .children(applied.into_iter().enumerate().map(|(index, filter)| {
+                            let label = if filter.column.is_empty() {
+                                t!("table.applied_search", value = filter.value).to_string()
+                            } else {
+                                t!(
+                                    "table.applied_filter",
+                                    column = filter.column,
+                                    value = filter.value
+                                )
+                                .to_string()
+                            };
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .max_w_full()
+                                .items_center()
+                                .gap_1()
+                                .pl_2()
+                                .rounded_md()
+                                .bg(cx.theme().table_active)
+                                .child(div().min_w_0().truncate().child(label))
+                                .child(
+                                    Button::new(("remove-filter", index))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::X)
+                                        .accessibility_label(t!("table.remove_filter").to_string())
+                                        .tooltip(t!("table.remove_filter").to_string())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_filter(index, cx)
+                                        })),
+                                )
+                        })),
+                )
+            })
+    }
+
+    fn render_details(
+        &self,
+        selection: Option<CellRange>,
+        stats: Stats,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = selection.and_then(|range| {
+            let (row, column) = range.end;
+            let spec = self.columns.get(column.checked_sub(1)?)?;
             let shared = self.shared.lock().expect("grid state");
+            Some((
+                shared.row_number(row),
+                spec,
+                shared.cell(row, column).cloned(),
+            ))
+        });
+        let section = div()
+            .id("table-details-pane")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .flex_shrink_0()
+            .bg(cx.theme().muted.opacity(0.40))
+            .border_color(cx.theme().border)
+            .when(narrow, |this| this.w_full().max_h(px(150.)).border_t_1())
+            .when(!narrow, |this| this.w(px(236.)).h_full().border_l_1())
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                            if selected.is_some() {
+                                t!("table.cell")
+                            } else {
+                                t!("table.details")
+                            }
+                            .to_string(),
+                        ),
+                    )
+                    .child(
+                        Button::new("table-details-close")
+                            .small()
+                            .ghost()
+                            .icon(IconName::X)
+                            .accessibility_label(t!("app.close").to_string())
+                            .tooltip(t!("app.close").to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.details_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if let Some((row, column, cell)) = selected {
+            let value = match cell {
+                Some(Some(value)) if value.is_empty() => t!("table.empty_text").to_string(),
+                Some(Some(value)) => value,
+                Some(None) => "NULL".to_string(),
+                None => t!("table.loading").to_string(),
+            };
+            section
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            t!(
+                                "table.cell_position",
+                                column = column.name,
+                                row = row.map_or_else(|| "…".into(), format_number)
+                            )
+                            .to_string(),
+                        ),
+                )
+                .child(div().text_sm().whitespace_normal().child(value))
+        } else {
+            section
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t!("table.select_cell").to_string()),
+                )
+                .children(stats.sums.into_iter().filter_map(|sum| {
+                    let value = sum.value?;
+                    Some(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Σ {}", sum.column)),
+                            )
+                            .child(div().font_features(TABULAR_FIGURES.clone()).child(value)),
+                    )
+                }))
+        }
+    }
+}
+
+impl Render for VirtualTable {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (count, sort, filter, selection, stats, error) = {
+            let shared = self.shared.lock().expect("grid state");
+            let filters = shared.query.filters.clone();
+            let filtered = !filters.is_empty();
+            let count = if shared.stats_pending && filtered {
+                t!("table.filtering").to_string()
+            } else if shared.error.is_some() && shared.filtered_rows == 0 && filtered {
+                t!("table.load_failed").to_string()
+            } else if filtered {
+                t!(
+                    "table.filtered_count",
+                    shown = format_number(shared.filtered_rows),
+                    total = format_number(shared.total_rows),
+                )
+                .to_string()
+            } else {
+                let label = if self.preview {
+                    "preview.row_count"
+                } else {
+                    "table.row_count"
+                };
+                t!(label, count = format_number(shared.total_rows)).to_string()
+            };
+            let sort = match &shared.query.sort {
+                Some(sort) => {
+                    let column = if sort.is_row_number() {
+                        "#"
+                    } else {
+                        &sort.column
+                    };
+                    if sort.descending {
+                        t!("table.descending", column = column).to_string()
+                    } else {
+                        t!("table.ascending", column = column).to_string()
+                    }
+                }
+                None => t!("table.unsorted").to_string(),
+            };
             (
-                shared.total_rows,
-                shared.filtered_rows,
-                shared.stats.clone(),
+                count,
+                sort,
+                filters,
+                shared.selection,
+                self.details_open.then(|| shared.stats.clone()),
                 shared.error.clone(),
             )
         };
-
-        let count_label = if filtered == total {
-            format!("{} {}", format_number(total), t!("table.rows"))
-        } else {
-            format!(
-                "{} / {} {}",
-                format_number(filtered),
-                format_number(total),
-                t!("table.rows")
-            )
+        let narrow = window.viewport_size().width < px(760.);
+        let density = match cx.global::<Density>() {
+            Density::Compact => Size::XSmall,
+            Density::Comfortable => Size::Medium,
         };
-        let sums = stats
-            .sums
-            .iter()
-            .filter_map(|sum| {
-                sum.value
-                    .as_ref()
-                    .map(|value| format!("Σ {} = {}", sum.column, value))
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-
         div()
             .flex()
             .flex_col()
             .size_full()
-            .p_4()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_size(px(20.)).child(self.title.clone()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(count_label),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{}: {}", t!("preview.columns"), self.columns.len())),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("filter-column-prev")
-                            .label("‹")
-                            .ghost()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.cycle_filter_column(-1, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(150.))
-                            .text_sm()
-                            .child(self.filter_column.clone()),
-                    )
-                    .child(
-                        Button::new("filter-column-next")
-                            .label("›")
-                            .ghost()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.cycle_filter_column(1, cx)),
-                            ),
-                    )
-                    .child(div().w(px(260.)).child(Input::new(&self.filter_input)))
-                    .child(
-                        Button::new("filter-apply")
-                            .label(t!("table.apply_filter").to_string())
-                            .primary()
-                            .on_click(cx.listener(|this, _, _, cx| this.apply_filter(cx))),
-                    )
-                    .child(
-                        Button::new("filter-clear")
-                            .label(t!("table.clear").to_string())
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_filter(cx))),
-                    )
-                    .child(
-                        Button::new("table-export")
-                            .label(t!("table.export").to_string())
-                            .outline()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.export_csv(window, cx)),
-                            ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t!("table.sort_hint").to_string()),
-                    ),
-            )
+            .when(!self.preview, |this| this.child(self.render_toolbar(cx)))
+            .when(!self.embedded, |this| {
+                this.child(self.render_filter(filter, cx))
+            })
             .when_some(error, |this, error| {
-                this.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .bg(cx.theme().danger.opacity(0.10))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(error),
+                        )
+                        .child(
+                            Button::new("retry-table")
+                                .small()
+                                .outline()
+                                .label(t!("app.retry").to_string())
+                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                        ),
+                )
             })
             .child(
                 div()
                     .flex()
-                    .flex_col()
                     .flex_1()
-                    .min_h(px(0.))
-                    .child(DataTable::new(&self.table).stripe(true).bordered(true)),
+                    .min_h_0()
+                    .min_w_0()
+                    .when(narrow, |this| this.flex_col())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex_1()
+                            .capture_key_down(cx.listener(Self::grid_key_down))
+                            .child(
+                                DataTable::new(&self.table)
+                                    .accessibility_label(self.title.clone())
+                                    .header_row_height(px(43.))
+                                    .with_size(density)
+                                    .stripe(true)
+                                    .bordered(false),
+                            ),
+                    )
+                    .when_some(stats, |this, stats| {
+                        this.child(self.render_details(selection, stats, narrow, cx))
+                    }),
             )
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .text_sm()
+                    .justify_between()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(if sums.is_empty() {
-                        format!("{} {}", format_number(filtered), t!("table.rows"))
-                    } else {
-                        sums
+                    .font_features(TABULAR_FIGURES.clone())
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.35))
+                    .child(div().child(count))
+                    .when_some(
+                        self.notice.clone().or_else(|| {
+                            selection.filter(|range| !range.is_single()).map(|range| {
+                                let cells = format_number(range.cells() as u64);
+                                (t!("table.selected_cells", cells = cells).to_string(), false)
+                            })
+                        }),
+                        |this, (notice, error)| {
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .when(error, |this| this.text_color(cx.theme().danger))
+                                    .child(notice),
+                            )
+                        },
+                    )
+                    .when(!self.preview, |this| {
+                        this.child(div().min_w_0().truncate().child(sort))
                     }),
             )
     }
+}
+
+pub fn fit_column_widths(
+    window: &Window,
+    columns: &[ColumnSpec],
+    rows: &[Vec<Option<String>>],
+) -> Vec<f32> {
+    let style = window.text_style();
+    let body_size = window.rem_size() * 0.875;
+    let type_size = window.rem_size() * 0.75;
+    let padding = Size::Medium.table_cell_padding();
+    let cell_space = (padding.left + padding.right).as_f32() + 12.;
+    let sort_space = (type_size + px(4.)).as_f32();
+    let width = |value: &str, size: Pixels, body: bool| {
+        let line = value
+            .chars()
+            .take(80)
+            .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+            .collect::<String>();
+        let mut run = style.to_run(line.len());
+        if body {
+            run.font.features = TABULAR_FIGURES.clone();
+        }
+        window
+            .text_system()
+            .shape_line(line.into(), size, &[run], None)
+            .width
+            .as_f32()
+    };
+    columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let heading = width(&column.name, body_size, false).max(width(
+                &column.duck_type,
+                type_size,
+                false,
+            )) + sort_space
+                + cell_space;
+            rows.iter()
+                .take(100)
+                .filter_map(|row| row.get(index)?.as_deref())
+                .map(|value| width(value, body_size, true) + cell_space)
+                .fold(heading, f32::max)
+                .ceil()
+                .clamp(72., 440.)
+        })
+        .collect()
 }
 
 fn format_number(value: u64) -> String {

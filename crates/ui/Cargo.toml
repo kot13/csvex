@@ -16,3 +16,9 @@ serde_json.workspace = true
 directories.workspace = true
 tracing.workspace = true
 async-channel.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSButton", "NSImage", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusBarButton", "NSStatusItem"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSObject", "NSString"] }

@@ -1,23 +1,18 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::{Theme, ThemeMode, set_locale};
-use gpui_kit::{App, WindowAppearance};
+use gpui_kit::{App, Global, WindowAppearance};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::locale_code;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LocaleSetting {
+    #[default]
     System,
     En,
     Ru,
-}
-
-impl Default for LocaleSetting {
-    fn default() -> Self {
-        Self::System
-    }
 }
 
 impl LocaleSetting {
@@ -30,32 +25,23 @@ impl LocaleSetting {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeSetting {
+    #[default]
     System,
     Light,
     Dark,
 }
 
-impl Default for ThemeSetting {
-    fn default() -> Self {
-        Self::System
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Density {
+    #[default]
     Comfortable,
     Compact,
 }
-
-impl Default for Density {
-    fn default() -> Self {
-        Self::Comfortable
-    }
-}
+impl Global for Density {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -160,6 +146,7 @@ impl Settings {
 
     pub fn apply(&self, cx: &mut App) {
         set_locale(self.locale.resolve());
+        cx.set_global(self.density);
         let appearance = cx.window_appearance();
         Theme::change(self.theme_mode(appearance), None, cx);
         cx.refresh_windows();

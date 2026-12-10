@@ -1,25 +1,32 @@
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
 use duckdb::arrow::array::Array;
+use duckdb::arrow::datatypes::DataType;
 use duckdb::arrow::util::display::array_value_to_string;
-use duckdb::{Connection, params, params_from_iter};
+use duckdb::{Connection, appender_params_from_iter, params, params_from_iter};
 
 use crate::Request;
 use crate::error::{EngineError, EngineResult};
 use crate::schema::{
-    ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page, ProgressEvent, QueryResult, Stats,
-    TableInfo,
+    ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page, ProgressEvent, QueryResult,
+    SavedTable, Stats, TableInfo,
 };
 use crate::sql::{
-    copy_to_csv_sql, count_query_sql, count_sql, create_table_sql, describe_sql_with_sample,
-    export_table_sql, page_query_sql, page_sql, preview_sql_with_sample, stats_query_sql,
+    bounded_page_sql, copy_to_csv_sql, count_query_sql, count_sql, create_table_sql,
+    describe_sql_with_sample, export_table_sql, has_explicit_rowid, page_query_sql,
+    preview_sql_with_sample, quote_ident, stats_query_sql,
 };
 
 pub(crate) struct Actor {
     conn: Connection,
     events: async_channel::Sender<ProgressEvent>,
+    row_spans: HashMap<String, Option<Range<u64>>>,
 }
+
+const IMPORT_CATALOG: &str = "__csvx_imports";
 
 impl Actor {
     pub(crate) fn new(conn: Connection, events: async_channel::Sender<ProgressEvent>) -> Self {
@@ -27,10 +34,14 @@ impl Actor {
         // from opening an existing database.
         let _ = conn.execute_batch(
             "SET threads = 8;
-             SET preserve_insertion_order = false;",
+             SET preserve_insertion_order = true;",
         );
         let _ = conn.set_query_progress_tracking(true);
-        Self { conn, events }
+        Self {
+            conn,
+            events,
+            row_spans: HashMap::new(),
+        }
     }
 
     pub(crate) fn handle(&mut self, request: Request) {
@@ -48,10 +59,25 @@ impl Actor {
                 limit,
                 reply,
             } => {
-                let _ = reply.send_blocking(self.page(&table, &columns, offset, limit));
+                let _ = reply.send_blocking(self.page_query(
+                    &table,
+                    &columns,
+                    &GridQuery::default(),
+                    offset,
+                    limit,
+                ));
             }
             Request::Count { table, reply } => {
                 let _ = reply.send_blocking(self.count(&table));
+            }
+            Request::SavedTables { reply } => {
+                let _ = reply.send_blocking(self.saved_tables());
+            }
+            Request::SavedTableInfo { table, reply } => {
+                let _ = reply.send_blocking(self.saved_table_info(&table));
+            }
+            Request::DeleteSavedTable { table, reply } => {
+                let _ = reply.send_blocking(self.delete_saved_table(&table));
             }
             Request::PageQuery {
                 table,
@@ -81,8 +107,21 @@ impl Actor {
                 let _ = reply.send_blocking(self.stats(&table, &columns, &query));
             }
             Request::RunSql { sql, limit, reply } => {
+                self.row_spans.clear();
                 let _ = reply.send_blocking(self.run_sql(&sql, limit));
             }
+            Request::StoreResult { result, reply } => match self.store_result(&result) {
+                Ok(info) => {
+                    let name = info.name.clone();
+                    if reply.send_blocking(Ok(info)).is_err() {
+                        self.release_result(&name);
+                    }
+                }
+                Err(error) => {
+                    let _ = reply.send_blocking(Err(error));
+                }
+            },
+            Request::ReleaseResult { table } => self.release_result(&table),
             Request::ExportCsv { sql, path, reply } => {
                 let _ = reply.send_blocking(self.export_csv(&sql, &path));
             }
@@ -195,8 +234,10 @@ impl Actor {
             ));
         }
         let create = create_table_sql(table, spec)?;
-
+        self.ensure_import_catalog()?;
         let progress = self.conn.progress_handle();
+        let transaction = self.conn.transaction()?;
+
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_monitor = stop.clone();
         let events = self.events.clone();
@@ -218,14 +259,26 @@ impl Actor {
             })
             .map_err(|error| EngineError::Io(error.to_string()))?;
 
-        let result = self.conn.execute_batch(&create);
+        let result = transaction.execute_batch(&create);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = monitor.join();
         if let Err(error) = result {
             return Err(map_query_error(error));
         }
 
-        let rows = self.count(table)?;
+        let title = Path::new(&spec.path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        transaction.execute(
+            "INSERT OR REPLACE INTO main.__csvx_imports VALUES (?, ?)",
+            params![table, title.as_ref()],
+        )?;
+        let rows = transaction.query_row(&count_sql(table)?, [], |row| row.get::<_, u64>(0))?;
+        transaction.commit()?;
+        if !has_explicit_rowid(&spec.columns) {
+            self.row_spans.insert(table.into(), Some(0..rows));
+        }
         let _ = self.events.send_blocking(ProgressEvent {
             phase: "import".into(),
             pct: Some(100.0),
@@ -239,31 +292,95 @@ impl Actor {
         })
     }
 
-    fn page(
-        &mut self,
-        table: &str,
-        columns: &[ColumnSpec],
-        offset: u64,
-        limit: u32,
-    ) -> EngineResult<Page> {
-        let sql = page_sql(table, columns, offset, limit)?;
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut cells = Vec::with_capacity(columns.len());
-            for index in 0..columns.len() {
-                cells.push(row.get::<_, Option<String>>(index)?);
-            }
-            out.push(cells);
-        }
-        Ok(Page { offset, rows: out })
-    }
-
     fn count(&mut self, table: &str) -> EngineResult<u64> {
         let sql = count_sql(table)?;
         let count: i64 = self.conn.query_row(&sql, [], |row| row.get(0))?;
         Ok(count.max(0) as u64)
+    }
+
+    fn ensure_import_catalog(&self) -> EngineResult<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS main.__csvx_imports (table_name VARCHAR PRIMARY KEY, title VARCHAR NOT NULL)",
+        )?;
+        Ok(())
+    }
+
+    fn saved_tables(&self) -> EngineResult<Vec<SavedTable>> {
+        self.ensure_import_catalog()?;
+        let mut statement = self.conn.prepare(
+            "SELECT tables.table_name, imports.title
+             FROM duckdb_tables() AS tables
+             LEFT JOIN main.__csvx_imports AS imports ON imports.table_name = tables.table_name
+             WHERE tables.database_name = current_database() AND tables.schema_name = 'main'
+               AND NOT tables.temporary AND NOT tables.internal AND lower(tables.table_name) <> ?
+             ORDER BY lower(coalesce(imports.title, tables.table_name)), tables.table_name",
+        )?;
+        let rows = statement.query_map([IMPORT_CATALOG], |row| {
+            let name: String = row.get(0)?;
+            let title: Option<String> = row.get(1)?;
+            let title = title.unwrap_or_else(|| {
+                name.strip_prefix("ds_")
+                    .and_then(|name| name.rsplit_once('_'))
+                    .filter(|(_, stamp)| stamp.bytes().all(|byte| byte.is_ascii_digit()))
+                    .map_or_else(|| name.clone(), |(stem, _)| stem.to_string())
+            });
+            Ok(SavedTable { name, title })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn saved_table_name(&self, table: &str) -> EngineResult<String> {
+        let database = self.conn.query_row(
+            "SELECT database_name FROM duckdb_tables()
+             WHERE database_name = current_database() AND schema_name = 'main'
+               AND NOT temporary AND NOT internal AND table_name = ? AND lower(table_name) <> ?",
+            params![table, IMPORT_CATALOG],
+            |row| row.get::<_, String>(0),
+        )?;
+        Ok(format!(
+            "{}.main.{}",
+            quote_ident(&database),
+            quote_ident(table)
+        ))
+    }
+
+    fn saved_table_info(&self, table: &str) -> EngineResult<TableInfo> {
+        let qualified = self.saved_table_name(table)?;
+        let mut statement = self
+            .conn
+            .prepare(&format!("DESCRIBE SELECT * FROM {qualified}"))?;
+        let columns = statement
+            .query_map([], |row| {
+                Ok(ColumnSpec {
+                    name: row.get(0)?,
+                    duck_type: row.get(1)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        let rows =
+            self.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {qualified}"), [], |row| {
+                    row.get(0)
+                })?;
+        Ok(TableInfo {
+            name: table.into(),
+            columns,
+            rows,
+        })
+    }
+
+    fn delete_saved_table(&mut self, table: &str) -> EngineResult<()> {
+        self.ensure_import_catalog()?;
+        let qualified = self.saved_table_name(table)?;
+        let transaction = self.conn.transaction()?;
+        transaction.execute_batch(&format!("DROP TABLE {qualified}"))?;
+        transaction.execute(
+            "DELETE FROM main.__csvx_imports WHERE table_name = ?",
+            [table],
+        )?;
+        transaction.commit()?;
+        self.row_spans.remove(table);
+        Ok(())
     }
 
     fn page_query(
@@ -274,18 +391,66 @@ impl Actor {
         offset: u64,
         limit: u32,
     ) -> EngineResult<Page> {
-        let (sql, params) = page_query_sql(table, columns, query, offset, limit)?;
+        let span = if !columns.is_empty()
+            && !has_explicit_rowid(columns)
+            && query.filters.is_empty()
+            && query.search.trim().is_empty()
+            && query.sort.as_ref().is_none_or(|sort| sort.is_row_number())
+        {
+            self.dense_row_span(table)?
+        } else {
+            None
+        };
+        let (sql, params) = if let Some(span) = span {
+            let descending = query.sort.as_ref().is_some_and(|sort| sort.descending);
+            let (lo, hi) = if descending {
+                let hi = span.end.saturating_sub(offset).max(span.start);
+                (hi.saturating_sub(u64::from(limit)).max(span.start), hi)
+            } else {
+                let lo = span.start.saturating_add(offset).min(span.end);
+                (lo, lo.saturating_add(u64::from(limit)).min(span.end))
+            };
+            (
+                bounded_page_sql(table, columns, lo, hi, descending),
+                Vec::new(),
+            )
+        } else {
+            page_query_sql(table, columns, query, offset, limit)?
+        };
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(params))?;
         let mut out = Vec::new();
+        let mut row_numbers = Vec::new();
         while let Some(row) = rows.next()? {
             let mut cells = Vec::with_capacity(columns.len());
             for index in 0..columns.len() {
                 cells.push(row.get::<_, Option<String>>(index)?);
             }
+            row_numbers.push(row.get(columns.len())?);
             out.push(cells);
         }
-        Ok(Page { offset, rows: out })
+        Ok(Page {
+            offset,
+            rows: out,
+            row_numbers,
+        })
+    }
+
+    fn dense_row_span(&mut self, table: &str) -> EngineResult<Option<Range<u64>>> {
+        if let Some(span) = self.row_spans.get(table) {
+            return Ok(span.clone());
+        }
+        let name = quote_ident(table);
+        let sql = format!("SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM {name}");
+        let (count, lo, hi): (u64, Option<u64>, Option<u64>) =
+            self.conn
+                .query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let span = lo.zip(hi).and_then(|(lo, hi)| {
+            let end = hi.checked_add(1)?;
+            (end.checked_sub(lo)? == count).then_some(lo..end)
+        });
+        self.row_spans.insert(table.into(), span.clone());
+        Ok(span)
     }
 
     fn count_query(
@@ -357,6 +522,11 @@ impl Actor {
 
         let mut result = QueryResult {
             columns,
+            column_types: schema
+                .fields()
+                .iter()
+                .map(|field| snapshot_type(field.data_type()).to_string())
+                .collect(),
             ..QueryResult::default()
         };
 
@@ -370,7 +540,7 @@ impl Actor {
                 let mut cells = Vec::with_capacity(batch.num_columns());
                 for column_index in 0..batch.num_columns() {
                     let array = batch.column(column_index);
-                    if array.is_null(row_index) {
+                    if array.data_type() == &DataType::Null || array.is_null(row_index) {
                         cells.push(None);
                     } else {
                         cells.push(Some(
@@ -385,6 +555,80 @@ impl Actor {
 
         result.elapsed_ms = started.elapsed().as_millis();
         Ok(result)
+    }
+
+    fn store_result(&mut self, result: &QueryResult) -> EngineResult<TableInfo> {
+        let mut names = HashSet::new();
+        let columns = result
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, base)| {
+                let base = if base.is_empty() { "column" } else { base };
+                let name = std::iter::once(base.to_string())
+                    .chain((2..).map(|suffix| format!("{base}_{suffix}")))
+                    .find(|name| names.insert(name.to_ascii_lowercase()))
+                    .expect("available result column name");
+                let duck_type = result
+                    .column_types
+                    .get(index)
+                    .map(String::as_str)
+                    .filter(|ty| matches!(*ty, "BIGINT" | "UBIGINT" | "DOUBLE" | "BOOLEAN"))
+                    .unwrap_or("VARCHAR");
+                ColumnSpec {
+                    name,
+                    duck_type: duck_type.into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "query returned no columns".into(),
+            ));
+        }
+        let table = format!("result_{}", uuid::Uuid::new_v4().simple());
+        let definitions = columns
+            .iter()
+            .map(|column| format!("{} {}", quote_ident(&column.name), column.duck_type))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.conn.execute_batch(&format!(
+            "CREATE TEMP TABLE {} ({definitions})",
+            quote_ident(&table)
+        ))?;
+        let write = (|| {
+            let mut appender = self
+                .conn
+                .appender_to_catalog_and_db(&table, "temp", "main")?;
+            appender.append_rows(
+                result
+                    .rows
+                    .iter()
+                    .map(|row| appender_params_from_iter(row.iter())),
+            )?;
+            appender.flush()
+        })();
+        if let Err(error) = write {
+            self.release_result(&table);
+            return Err(error.into());
+        }
+        let rows = result.rows.len() as u64;
+        if !has_explicit_rowid(&columns) {
+            self.row_spans.insert(table.clone(), Some(0..rows));
+        }
+        Ok(TableInfo {
+            name: table,
+            columns,
+            rows,
+        })
+    }
+
+    fn release_result(&mut self, table: &str) {
+        self.row_spans.remove(table);
+        let _ = self.conn.execute_batch(&format!(
+            "DROP TABLE IF EXISTS temp.main.{}",
+            quote_ident(table)
+        ));
     }
 
     fn export_csv(&mut self, sql: &str, path: &Path) -> EngineResult<u64> {
@@ -405,6 +649,16 @@ impl Actor {
         let copy = export_table_sql(table, columns, query, &path)?;
         self.conn.execute_batch(&copy)?;
         Ok(())
+    }
+}
+
+fn snapshot_type(data_type: &DataType) -> &'static str {
+    match data_type {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => "BIGINT",
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => "UBIGINT",
+        DataType::Float32 | DataType::Float64 => "DOUBLE",
+        DataType::Boolean => "BOOLEAN",
+        _ => "VARCHAR",
     }
 }
 

@@ -1512,11 +1512,15 @@ dependencies = [
  "csvx-engine",
  "directories",
  "gpui-kit",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "rfd",
  "rust-i18n",
  "serde",
  "serde_json",
  "sys-locale",
+ "tempfile",
  "tracing",
 ]
 
@@ -9014,6 +9018,9 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "xxhash-rust"
