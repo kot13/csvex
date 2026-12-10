@@ -183,14 +183,17 @@ jobs:
 
       - name: Create or update the release
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.dmg dist/SHA256SUMS --clobber
+          repo="$GITHUB_REPOSITORY"
+          if gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.dmg dist/SHA256SUMS --repo "$repo" --clobber
             gh release edit "$TAG" \
+              --repo "$repo" \
               --title "CSV Explorer ${TAG#v}" \
               --notes-file "$RUNNER_TEMP/notes.md" \
               --latest
           else
             gh release create "$TAG" dist/*.dmg dist/SHA256SUMS \
+              --repo "$repo" \
               --title "CSV Explorer ${TAG#v}" \
               --notes-file "$RUNNER_TEMP/notes.md" \
               --latest
