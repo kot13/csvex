@@ -11,8 +11,8 @@ use duckdb::{Connection, appender_params_from_iter, params, params_from_iter};
 use crate::Request;
 use crate::error::{EngineError, EngineResult};
 use crate::schema::{
-    ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page, ProgressEvent, QueryResult,
-    SavedTable, Stats, TableInfo,
+    Catalog, CatalogTable, ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page,
+    ProgressEvent, QueryResult, SavedTable, Stats, TableInfo,
 };
 use crate::sql::{
     bounded_page_sql, copy_to_csv_sql, count_query_sql, count_sql, create_table_sql,
@@ -72,6 +72,9 @@ impl Actor {
             }
             Request::SavedTables { reply } => {
                 let _ = reply.send_blocking(self.saved_tables());
+            }
+            Request::Catalog { reply } => {
+                let _ = reply.send_blocking(self.catalog());
             }
             Request::SavedTableInfo { table, reply } => {
                 let _ = reply.send_blocking(self.saved_table_info(&table));
@@ -329,6 +332,87 @@ impl Actor {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// One round trip for the SQL editor's completion catalog.
+    ///
+    /// `duckdb_columns()` covers tables, temp tables and views. Temp tables
+    /// live in the `temp` database while persistent ones use the current
+    /// database; both are queryable without qualification from this session.
+    fn catalog(&self) -> EngineResult<Catalog> {
+        self.ensure_import_catalog()?;
+        let mut statement = self.conn.prepare(
+            "SELECT c.table_name, c.database_name,
+                    coalesce(i.title, c.table_name) AS title,
+                    c.column_name, c.data_type
+             FROM duckdb_columns() AS c
+             LEFT JOIN main.__csvx_imports AS i ON i.table_name = c.table_name
+             WHERE (c.database_name = current_database() OR c.database_name = 'temp')
+               AND c.schema_name = 'main'
+               AND NOT c.internal
+               AND lower(c.table_name) <> ?
+             ORDER BY lower(c.table_name), c.column_index",
+        )?;
+        let rows = statement.query_map([IMPORT_CATALOG], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+
+        let mut tables: Vec<CatalogTable> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut total_columns = 0usize;
+        let mut truncated = false;
+        for row in rows {
+            let (name, database, title, column_name, data_type) = row?;
+            let temporary = database == "temp";
+            if let Some(&ix) = index.get(&name) {
+                // A temp table shadows a persistent table with the same name.
+                if tables[ix].temporary && !temporary {
+                    continue;
+                }
+                if temporary && !tables[ix].temporary {
+                    total_columns = total_columns.saturating_sub(tables[ix].columns.len());
+                    tables[ix] = CatalogTable {
+                        name: name.clone(),
+                        title: title.clone(),
+                        temporary,
+                        columns: Vec::new(),
+                    };
+                }
+            } else {
+                if tables.len() >= 500 {
+                    truncated = true;
+                    continue;
+                }
+                index.insert(name.clone(), tables.len());
+                tables.push(CatalogTable {
+                    name: name.clone(),
+                    title,
+                    temporary,
+                    columns: Vec::new(),
+                });
+            }
+            if total_columns >= 20_000 {
+                truncated = true;
+                continue;
+            }
+            total_columns += 1;
+            if let Some(&ix) = index.get(&name) {
+                tables[ix].columns.push(ColumnSpec {
+                    name: column_name,
+                    duck_type: data_type,
+                });
+            }
+        }
+        if truncated {
+            tracing::warn!("SQL completion catalog truncated at 500 tables / 20 000 columns");
+        }
+        Ok(Catalog { tables })
+    }
+
     fn saved_table_name(&self, table: &str) -> EngineResult<String> {
         let database = self.conn.query_row(
             "SELECT database_name FROM duckdb_tables()
@@ -525,7 +609,7 @@ impl Actor {
             column_types: schema
                 .fields()
                 .iter()
-                .map(|field| snapshot_type(field.data_type()).to_string())
+                .map(|field| snapshot_type(field.data_type()))
                 .collect(),
             ..QueryResult::default()
         };
@@ -572,13 +656,9 @@ impl Actor {
                 let duck_type = result
                     .column_types
                     .get(index)
-                    .map(String::as_str)
-                    .filter(|ty| matches!(*ty, "BIGINT" | "UBIGINT" | "DOUBLE" | "BOOLEAN"))
-                    .unwrap_or("VARCHAR");
-                ColumnSpec {
-                    name,
-                    duck_type: duck_type.into(),
-                }
+                    .cloned()
+                    .unwrap_or_else(|| "VARCHAR".into());
+                ColumnSpec { name, duck_type }
             })
             .collect::<Vec<_>>();
         if columns.is_empty() {
@@ -652,14 +732,38 @@ impl Actor {
     }
 }
 
-fn snapshot_type(data_type: &DataType) -> &'static str {
+fn snapshot_type(data_type: &DataType) -> String {
+    use DataType::*;
+
     match data_type {
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => "BIGINT",
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => "UBIGINT",
-        DataType::Float32 | DataType::Float64 => "DOUBLE",
-        DataType::Boolean => "BOOLEAN",
-        _ => "VARCHAR",
+        Int8 => "TINYINT".into(),
+        Int16 => "SMALLINT".into(),
+        Int32 => "INTEGER".into(),
+        Int64 => "BIGINT".into(),
+        UInt8 => "UTINYINT".into(),
+        UInt16 => "USMALLINT".into(),
+        UInt32 => "UINTEGER".into(),
+        UInt64 => "UBIGINT".into(),
+        Float16 | Float32 => "FLOAT".into(),
+        Float64 => "DOUBLE".into(),
+        Boolean => "BOOLEAN".into(),
+        Utf8 | LargeUtf8 | Utf8View => "VARCHAR".into(),
+        Date32 | Date64 => "DATE".into(),
+        Time32(_) | Time64(_) => "TIME".into(),
+        Timestamp(_, Some(_)) => "TIMESTAMPTZ".into(),
+        Timestamp(_, None) => "TIMESTAMP".into(),
+        Decimal32(precision, scale)
+        | Decimal64(precision, scale)
+        | Decimal128(precision, scale)
+        | Decimal256(precision, scale) => decimal_type(*precision, *scale),
+        _ => "VARCHAR".into(),
     }
+}
+
+fn decimal_type(precision: u8, scale: i8) -> String {
+    let precision = precision.clamp(1, 38);
+    let scale = scale.clamp(0, precision as i8);
+    format!("DECIMAL({precision},{scale})")
 }
 
 pub(crate) fn open_database(path: &Path) -> EngineResult<Connection> {
@@ -679,7 +783,7 @@ pub(crate) fn spawn_actor(conn: Connection) -> super::EngineHandle {
     let (event_tx, event_rx) = async_channel::unbounded::<ProgressEvent>();
     let interrupt = conn.interrupt_handle();
 
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("csvx-engine".into())
         .spawn(move || {
             let mut actor = Actor::new(conn, event_tx);
@@ -691,11 +795,17 @@ pub(crate) fn spawn_actor(conn: Connection) -> super::EngineHandle {
             }
         })
         .expect("failed to spawn csvx engine thread");
+    let shutdown = std::sync::Arc::new(super::EngineShutdown {
+        tx: tx.clone(),
+        interrupt: interrupt.clone(),
+        thread: std::sync::Mutex::new(Some(thread)),
+    });
 
     super::EngineHandle {
         tx,
         events: event_rx,
         interrupt,
+        _shutdown: shutdown,
     }
 }
 

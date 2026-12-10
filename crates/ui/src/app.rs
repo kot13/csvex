@@ -3,13 +3,14 @@ mod library;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use csvx_engine::{EngineError, EngineHandle, GridQuery, ProgressEvent, QueryResult, ResultTable};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{CompletionMenuOptions, Editor, EditorState, InputEvent};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -17,6 +18,7 @@ use rust_i18n::t;
 
 use crate::desktop;
 use crate::settings::{Density, LocaleSetting, Settings, ThemeSetting};
+use crate::sql_completion::SqlCompletionProvider;
 use crate::virtual_table::{GridData, TableChanged, VirtualTable, fit_column_widths};
 use crate::{
     delimited,
@@ -56,7 +58,9 @@ pub struct Workspace {
     picker_open: bool,
     library: library::Library,
     import_progress: Option<ProgressEvent>,
-    sql_input: Entity<TextareaState>,
+    sql_input: Entity<EditorState>,
+    sql_completion: Rc<SqlCompletionProvider>,
+    sql_catalog_generation: u64,
     sql_run: Option<Arc<SqlRun>>,
     sql_grid: Option<Entity<VirtualTable>>,
     sql_subscription: Option<Subscription>,
@@ -96,8 +100,17 @@ impl Workspace {
         })
         .detach();
 
-        let sql_input =
-            cx.new(|cx| TextareaState::new(window, cx).default_value("SELECT 1 AS answer;"));
+        let sql_completion = SqlCompletionProvider::new();
+        let sql_input = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx)
+                .language("sql")
+                .default_value("SELECT 1 AS answer;");
+            editor.lsp_mut().completion_menu = CompletionMenuOptions {
+                max_width: px(480.),
+            };
+            editor.lsp_mut().completion_provider = Some(sql_completion.clone());
+            editor
+        });
         cx.subscribe(&sql_input, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -120,6 +133,8 @@ impl Workspace {
             library: library::Library::default(),
             import_progress: None,
             sql_input,
+            sql_completion,
+            sql_catalog_generation: 0,
             sql_run: None,
             sql_grid: None,
             sql_subscription: None,
@@ -304,6 +319,7 @@ impl Workspace {
         };
         let previous = key(&self.sql_source);
         let next = key(&source);
+        let source_table = source.as_ref().map(|source| source.table.clone());
         if previous != next {
             self.sql_drafts
                 .insert(previous, self.sql_input.read(cx).value().to_string());
@@ -322,9 +338,32 @@ impl Workspace {
             self.sql_source = source;
             self.sql_error = None;
         }
+        self.sql_completion.set_source_table(source_table);
         self.screen = Screen::Sql;
+        self.refresh_sql_catalog(window, cx);
         self.sql_input.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    fn refresh_sql_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sql_catalog_generation = self.sql_catalog_generation.wrapping_add(1);
+        let generation = self.sql_catalog_generation;
+        let engine = self.engine.clone();
+        let completion = self.sql_completion.clone();
+        cx.spawn_in(window, async move |this, cx| match engine.catalog().await {
+            Ok(catalog) => {
+                let _ = this.update(cx, |this, cx| {
+                    if this.sql_catalog_generation == generation {
+                        completion.set_catalog(Arc::new(catalog));
+                        cx.notify();
+                    }
+                });
+            }
+            Err(error) => {
+                tracing::warn!("failed to load SQL completion catalog: {error}");
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn desktop_command(
@@ -373,6 +412,7 @@ impl Workspace {
                     };
                     let can_export_all =
                         result.truncated && csvx_engine::sql::copy_to_csv_sql(&sql, "").is_ok();
+                    let schema_changed = result.columns.is_empty();
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.sql_running = false;
                         this.sql_grid = None;
@@ -412,6 +452,9 @@ impl Workspace {
                             result,
                             can_export_all,
                         }));
+                        if schema_changed {
+                            this.refresh_sql_catalog(window, cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -626,7 +669,7 @@ impl Workspace {
                     .h(px(180.))
                     .flex()
                     .flex_col()
-                    .child(Textarea::new(&self.sql_input).h(px(180.))),
+                    .child(Editor::new(&self.sql_input).h(px(180.))),
             )
             .when(query_changed, |this| {
                 this.child(

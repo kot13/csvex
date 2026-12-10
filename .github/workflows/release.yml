@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to release (e.g. v0.1.0)"
+        description: "Existing tag to release (e.g. v0.1.1)"
         required: true
         type: string
 
@@ -172,11 +172,15 @@ jobs:
 
           ### Changes
 
+          - SQL console with `tree-sitter-sql` highlighting and schema-aware autocomplete
+            for tables, columns, keywords and DuckDB functions.
+          - SQL result tables preserve scalar column types (`TIMESTAMP`, `DATE`,
+            `DECIMAL`, integer widths, `BOOLEAN`, `VARCHAR`) instead of showing
+            everything as `VARCHAR`.
           - Table library: saved tables are listed on launch and can be opened or deleted.
           - Multiple import previews and table tabs, with per-tab filters and sorting.
           - Cell and range selection with copy to the clipboard.
           - Multi-condition filters, cross-column search and full-screen support.
-          - SQL console with result tables that can be sorted, filtered and exported.
           - CSV export of the current filtered and sorted view.
           EOF
           cat "$RUNNER_TEMP/notes.md"

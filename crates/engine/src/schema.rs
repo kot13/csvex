@@ -40,6 +40,21 @@ pub struct SavedTable {
     pub title: String,
 }
 
+/// One table or view visible to SQL completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogTable {
+    pub name: String,
+    pub title: String,
+    pub temporary: bool,
+    pub columns: Vec<ColumnSpec>,
+}
+
+/// The schema available to the SQL editor, fetched in one round trip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Catalog {
+    pub tables: Vec<CatalogTable>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Page {
     pub offset: u64,

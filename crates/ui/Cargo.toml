@@ -6,8 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow = "1"
 csvx-engine = { path = "../engine" }
 gpui-kit.workspace = true
+lsp-types = "0.97"
 rust-i18n.workspace = true
 sys-locale.workspace = true
 rfd.workspace = true

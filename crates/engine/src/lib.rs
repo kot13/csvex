@@ -4,14 +4,14 @@ pub mod schema;
 pub mod sql;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use duckdb::InterruptHandle;
 
 pub use error::{EngineError, EngineResult};
 pub use schema::{
-    ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery, Inspection, Page, ProgressEvent,
-    QueryResult, SavedTable, SortKey, Stats, TableInfo,
+    Catalog, CatalogTable, ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery, Inspection,
+    Page, ProgressEvent, QueryResult, SavedTable, SortKey, Stats, TableInfo,
 };
 
 pub type Reply<T> = async_channel::Sender<EngineResult<T>>;
@@ -39,6 +39,9 @@ pub(crate) enum Request {
     },
     SavedTables {
         reply: Reply<Vec<SavedTable>>,
+    },
+    Catalog {
+        reply: Reply<Catalog>,
     },
     SavedTableInfo {
         table: String,
@@ -105,6 +108,30 @@ pub struct EngineHandle {
     pub(crate) tx: async_channel::Sender<Request>,
     pub(crate) events: async_channel::Receiver<ProgressEvent>,
     pub(crate) interrupt: Arc<InterruptHandle>,
+    _shutdown: Arc<EngineShutdown>,
+}
+
+/// Stops and joins the engine thread when the last `EngineHandle` goes away.
+///
+/// Without this, tests and short-lived processes could exit while DuckDB was
+/// still dropping its connection, which is a SIGSEGV during teardown.
+pub(crate) struct EngineShutdown {
+    tx: async_channel::Sender<Request>,
+    interrupt: Arc<InterruptHandle>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for EngineShutdown {
+    fn drop(&mut self) {
+        // A long-running query must not make application shutdown hang.
+        self.interrupt.interrupt();
+        let _ = self.tx.send_blocking(Request::Shutdown);
+        if let Ok(mut thread) = self.thread.lock()
+            && let Some(thread) = thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
 }
 
 pub struct ResultTable {
@@ -168,6 +195,11 @@ impl EngineHandle {
 
     pub async fn saved_tables(&self) -> EngineResult<Vec<SavedTable>> {
         self.call(|reply| Request::SavedTables { reply }).await
+    }
+
+    /// Tables, views and their columns for SQL completion.
+    pub async fn catalog(&self) -> EngineResult<Catalog> {
+        self.call(|reply| Request::Catalog { reply }).await
     }
 
     pub async fn saved_table_info(&self, table: String) -> EngineResult<TableInfo> {

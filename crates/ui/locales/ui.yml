@@ -378,3 +378,13 @@ sql:
   empty:
     en: Run a query to see results here.
     ru: Выполните запрос, чтобы увидеть результат.
+  completion:
+    cte:
+      en: CTE
+      ru: CTE
+    function:
+      en: function
+      ru: функция
+    keyword:
+      en: keyword
+      ru: ключевое слово

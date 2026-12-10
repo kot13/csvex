@@ -1,3 +1,4 @@
+use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::*;
 use rust_i18n::t;
 
@@ -37,6 +38,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenCsv, None),
         KeyBinding::new("cmd-,", Preferences, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("mode == editor")),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     cx.on_action(|_: &OpenCsv, cx| dispatch(Command::OpenCsv, cx));

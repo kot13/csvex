@@ -14,14 +14,22 @@ million rows are a normal working scenario, not a special mode.
 [Releases](https://github.com/kot13/csvex/actions/workflows/release.yml) ·
 [Plan](PLAN.md)
 
-**Version 0.1.0** — the MVP described in [PLAN.md](PLAN.md).
+**Version 0.1.1** — the 0.1.0 MVP plus SQL autocomplete and typed SQL results.
+
+**What's new in 0.1.1**
+
+- SQL console with `tree-sitter-sql` highlighting and schema-aware autocomplete for
+  tables, columns, keywords and DuckDB functions.
+- SQL result tables preserve scalar column types (`TIMESTAMP`, `DATE`, `DECIMAL`,
+  integer widths, `BOOLEAN`, `VARCHAR`) instead of displaying everything as `VARCHAR`.
+- Deterministic engine shutdown, removing a teardown race on exit.
 
 ## Install (macOS 12+)
 
 1. Open the [latest release](https://github.com/kot13/csvex/releases/latest) and download
    the DMG for your Mac:
-   - **Apple Silicon** (M1–M4): `CSV-Explorer-0.1.0-arm64.dmg`
-   - **Intel**: `CSV-Explorer-0.1.0-x86_64.dmg`
+   - **Apple Silicon** (M1–M4): `CSV-Explorer-0.1.1-arm64.dmg`
+   - **Intel**: `CSV-Explorer-0.1.1-x86_64.dmg`
 2. Open the DMG and drag **CSV Explorer** into **Applications**.
 3. Launch it from Applications.
 
@@ -56,13 +64,14 @@ configured in the repository (see [Releases and signing](#releases-and-signing))
 - Multi-condition filters (all conditions must match), cross-column search, column
   picker, sorting, row counts and `SUM` aggregates.
 - Export the current filtered and sorted view to CSV.
-- SQL console: multi-line editor, run/cancel, result grid with sorting and filtering,
-  and export of the full result (not just the displayed 20,000 rows).
+- SQL console: syntax-highlighted editor with schema-aware autocomplete for tables,
+  columns, keywords and DuckDB functions, run/cancel, a result grid with sorting and
+  filtering, and export of the full result (not just the displayed 20,000 rows).
 - Engine on a dedicated thread; the UI never blocks on DuckDB.
 - Integration tests covering inspect/import/page/filter/sort/stats/SQL/export,
   saved tables and cancellation.
 
-Not in 0.1.0: cell editing, charts/dashboards, JOIN builder, drag & drop, Parquet/
+Not yet: cell editing, charts/dashboards, JOIN builder, drag & drop, Parquet/
 Excel/JSON, Windows/Linux builds, auto-update, Mac App Store.
 
 ## Measured locally
@@ -144,7 +153,7 @@ For a release app and DMG:
 ```sh
 cargo build --release -p csvx-app
 cargo run -p xtask -- bundle
-open "dist/CSV-Explorer-0.1.0-arm64.dmg"
+open "dist/CSV-Explorer-0.1.1-arm64.dmg"
 ```
 
 `xtask bundle` reads the version from `[workspace.package]` in `Cargo.toml` and writes
@@ -158,9 +167,9 @@ For a Developer ID build, sign with the hardened runtime and notarize the DMG:
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
   cargo run -p xtask -- bundle
 
-xcrun notarytool submit dist/CSV-Explorer-0.1.0-arm64.dmg \
+xcrun notarytool submit dist/CSV-Explorer-0.1.1-arm64.dmg \
   --apple-id "you@example.com" --team-id TEAMID --password "$APP_PASSWORD" --wait
-xcrun stapler staple dist/CSV-Explorer-0.1.0-arm64.dmg
+xcrun stapler staple dist/CSV-Explorer-0.1.1-arm64.dmg
 ```
 
 ## CI/CD
@@ -181,13 +190,13 @@ Cut a release by bumping the version, committing, and pushing a matching tag:
 
 ```sh
 # edit [workspace.package] version in Cargo.toml, update the changelog/README
-git tag v0.1.0
+git tag v0.1.1
 git push origin main --tags
 ```
 
 The tag must match the workspace version — the workflow fails fast otherwise.
 If a tag event does not start the workflow, run it manually: **Actions → Release →
-Run workflow** and enter the existing tag (for example `v0.1.0`); the same pipeline
+Run workflow** and enter the existing tag (for example `v0.1.1`); the same pipeline
 checks out that tag, builds and publishes it.
 
 ### Releases and signing

@@ -3,13 +3,13 @@ members = ["crates/engine", "crates/ui", "crates/app", "xtask"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]
-gpui-kit = "=0.13.0"
+gpui-kit = { version = "=0.13.0", features = ["tree-sitter-sql"] }
 duckdb = { version = "~1.20001.0", features = ["bundled"] }
 rust-i18n = "4.2"
 sys-locale = "0.3"

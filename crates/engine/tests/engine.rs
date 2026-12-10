@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use csvx_engine::{ColumnSpec, EngineError, EngineHandle, Filter, FilterOp, GridQuery, SortKey};
 
@@ -41,6 +42,64 @@ fn inspect_import_page_and_sql() {
     let truncated = pollster::block_on(engine.run_sql("SELECT * FROM ds_basic", 1)).expect("sql");
     assert!(truncated.truncated);
     assert_eq!(truncated.rows.len(), 1);
+}
+
+#[test]
+fn catalog_lists_tables_views_and_temp_tables() {
+    let engine = EngineHandle::open_in_memory().expect("engine");
+    let inspection = pollster::block_on(engine.inspect(fixture("basic.csv"))).expect("inspect");
+
+    pollster::block_on(async {
+        engine
+            .import(inspection.spec, "ds_basic".into())
+            .await
+            .expect("import");
+        for sql in [
+            "CREATE TABLE ds_extra AS SELECT 1 AS n",
+            "CREATE VIEW ds_view AS SELECT 'x' AS label",
+            "CREATE TEMP TABLE ds_temp AS SELECT 2 AS t",
+        ] {
+            engine.run_sql(sql, 1).await.expect("create object");
+        }
+
+        let catalog = engine.catalog().await.expect("catalog");
+        assert!(
+            catalog
+                .tables
+                .iter()
+                .all(|table| table.name != "__csvx_imports"),
+            "import bookkeeping must stay hidden"
+        );
+        assert!(
+            catalog.tables.iter().all(|table| !table.columns.is_empty()),
+            "catalog must not expose objects without columns"
+        );
+
+        let basic = catalog
+            .tables
+            .iter()
+            .find(|table| table.name == "ds_basic")
+            .expect("imported table");
+        assert!(!basic.temporary);
+        assert_eq!(basic.columns.len(), 5);
+        assert_eq!(basic.columns[0].name, "id");
+        assert_eq!(basic.columns[1].duck_type, "VARCHAR");
+
+        let view = catalog
+            .tables
+            .iter()
+            .find(|table| table.name == "ds_view")
+            .expect("view");
+        assert_eq!(view.columns[0].name, "label");
+
+        let temporary = catalog
+            .tables
+            .iter()
+            .find(|table| table.name == "ds_temp")
+            .expect("temp table");
+        assert!(temporary.temporary);
+        assert_eq!(temporary.columns[0].name, "t");
+    });
 }
 
 #[test]
@@ -335,9 +394,78 @@ fn row_numbers_and_ranges_follow_the_current_order_and_multiple_filters() {
 }
 
 #[test]
+fn sql_result_keeps_scalar_column_types() {
+    pollster::block_on(async {
+        let engine = EngineHandle::open_in_memory().unwrap();
+        let result = engine
+            .run_sql(
+                "SELECT TIMESTAMP '2026-10-07 17:38:09' AS ts,
+                        DATE '2026-10-07' AS d,
+                        1.25::DECIMAL(10,2) AS amount,
+                        42::INTEGER AS n,
+                        true AS flag,
+                        'x' AS label",
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.column_types,
+            [
+                "TIMESTAMP",
+                "DATE",
+                "DECIMAL(10,2)",
+                "INTEGER",
+                "BOOLEAN",
+                "VARCHAR"
+            ]
+        );
+
+        let snapshot = engine.store_result(Arc::new(result)).await.unwrap();
+        let types: Vec<&str> = snapshot
+            .info
+            .columns
+            .iter()
+            .map(|column| column.duck_type.as_str())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "TIMESTAMP",
+                "DATE",
+                "DECIMAL(10,2)",
+                "INTEGER",
+                "BOOLEAN",
+                "VARCHAR"
+            ]
+        );
+        let page = engine
+            .page(&snapshot.info.name, snapshot.info.columns.clone(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.rows[0][0].as_deref(), Some("2026-10-07 17:38:09"));
+    });
+}
+
+#[test]
+fn sql_result_keeps_imported_timestamp_type() {
+    pollster::block_on(async {
+        let engine = EngineHandle::open_in_memory().unwrap();
+        let inspection = engine.inspect(fixture("basic.csv")).await.unwrap();
+        engine
+            .import(inspection.spec, "ds_basic".into())
+            .await
+            .unwrap();
+        let result = engine.run_sql("SELECT * FROM ds_basic", 10).await.unwrap();
+        assert_eq!(result.column_types[3], "TIMESTAMP");
+        let snapshot = engine.store_result(Arc::new(result)).await.unwrap();
+        assert_eq!(snapshot.info.columns[3].duck_type, "TIMESTAMP");
+    });
+}
+
+#[test]
 fn sql_result_snapshot_retains_values_and_can_be_queried_and_sorted() {
     pollster::block_on(async {
-        use std::sync::Arc;
         let engine = EngineHandle::open_in_memory().unwrap();
         let result = engine.run_sql(
             "SELECT amount AS total, amount::VARCHAR AS total, amount > 5 AS paid, NULL AS missing FROM (VALUES (10), (2)) t(amount) ORDER BY amount DESC",
@@ -347,7 +475,7 @@ fn sql_result_snapshot_retains_values_and_can_be_queried_and_sorted() {
         assert_eq!(result.rows[0][3], None);
         let snapshot = engine.store_result(Arc::new(result)).await.unwrap();
         let info = &snapshot.info;
-        assert_eq!(info.columns[0].duck_type, "BIGINT");
+        assert_eq!(info.columns[0].duck_type, "INTEGER");
         let query = GridQuery {
             sort: Some(SortKey {
                 column: "total".into(),
