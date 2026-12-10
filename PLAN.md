@@ -1035,7 +1035,7 @@ uuid = { version = "1", features = ["v4"] }
 - CI (`.github/workflows/ci.yml`): macOS arm64, `fmt --check`, `clippy -D warnings`,
   `cargo test --workspace`, smoke-сборка `.app` через `xtask bundle --debug --no-dmg`.
 - Release (`.github/workflows/release.yml`): по тегу `v*` — проверка версии, тесты,
-  матрица `macos-14` (arm64) / `macos-15-intel` (x86_64), DMG, опциональная
+  матрица `macos-15` (arm64) / `macos-15-intel` (x86_64), DMG, опциональная
   подпись/нотаризация, GitHub Release с DMG и `SHA256SUMS`.
 - Кэш Cargo/target обязателен: DuckDB компилируется долго; кэш разделён по архитектурам.
 - Ручной QA-чеклист macOS: Retina, trackpad, VoiceOver (базово), матрица

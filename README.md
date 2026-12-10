@@ -173,7 +173,7 @@ Two GitHub Actions workflows live in `.github/workflows`:
   architecture because DuckDB takes a while to compile.
 - **Release** (`release.yml`) runs on tags matching `v*`. It verifies that the tag equals
   `v` + the workspace version, builds and tests both architectures
-  (`macos-14` → arm64, `macos-15-intel` → x86_64), creates and verifies the DMGs,
+  (`macos-15` → arm64, `macos-15-intel` → x86_64), creates and verifies the DMGs,
   optionally signs/notarizes them, and publishes a GitHub Release with both DMGs and
   `SHA256SUMS`. Re-running the workflow updates the existing release.
 
