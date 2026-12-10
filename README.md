@@ -186,6 +186,9 @@ git push origin main --tags
 ```
 
 The tag must match the workspace version — the workflow fails fast otherwise.
+If a tag event does not start the workflow, run it manually: **Actions → Release →
+Run workflow** and enter the existing tag (for example `v0.1.0`); the same pipeline
+checks out that tag, builds and publishes it.
 
 ### Releases and signing
 
