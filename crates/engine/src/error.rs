@@ -11,6 +11,9 @@ pub enum EngineError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[error("result too large: {rows} rows (max {max_rows})")]
+    ResultTooLarge { rows: u64, max_rows: u64 },
+
     #[error("engine stopped")]
     Stopped,
 

@@ -57,10 +57,14 @@ pub struct Settings {
     pub page_size: u32,
     #[serde(default = "default_memory_limit")]
     pub memory_limit_gb: u8,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_allow_write_sql: bool,
 }
 
 fn default_version() -> u32 {
-    1
+    2
 }
 
 fn default_page_size() -> u32 {
@@ -74,26 +78,21 @@ fn default_memory_limit() -> u8 {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             locale: LocaleSetting::System,
             theme: ThemeSetting::System,
             density: Density::Comfortable,
             page_size: 500,
             memory_limit_gb: 4,
+            mcp_enabled: false,
+            mcp_allow_write_sql: false,
         }
     }
 }
 
 impl Settings {
     pub fn data_dir() -> PathBuf {
-        if let Ok(dir) = std::env::var("CSVX_DATA_DIR") {
-            return PathBuf::from(dir);
-        }
-        if let Some(dirs) = directories::ProjectDirs::from("dev", "csvx", "CSV Explorer") {
-            dirs.data_dir().to_path_buf()
-        } else {
-            std::env::temp_dir().join("csv-explorer")
-        }
+        csvx_ipc::data_dir()
     }
 
     pub fn db_path() -> PathBuf {
@@ -107,8 +106,13 @@ impl Settings {
     pub fn load() -> Self {
         let path = Self::path();
         match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(settings) => settings,
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(mut settings) => {
+                    if settings.version < 2 {
+                        settings.version = 2;
+                    }
+                    settings
+                }
                 Err(error) => {
                     tracing::warn!("failed to parse {}: {error}", path.display());
                     Self::default()
@@ -131,7 +135,9 @@ impl Settings {
             tracing::warn!("failed to create settings directory: {error}");
             return;
         }
-        let Ok(text) = serde_json::to_string_pretty(self) else {
+        let mut settings = self.clone();
+        settings.version = 2;
+        let Ok(text) = serde_json::to_string_pretty(&settings) else {
             return;
         };
         let temp = path.with_extension("json.tmp");

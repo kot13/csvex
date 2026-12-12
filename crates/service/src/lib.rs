@@ -1,0 +1,68 @@
+//! Query service shared by the grid, the SQL console, and MCP.
+//!
+//! The service owns the only `EngineHandle` clone used for dataset access and
+//! the in-memory result store. MCP talks to it through the GUI process; it never
+//! opens DuckDB itself.
+
+mod controller;
+mod dataset;
+mod ipc;
+mod query;
+mod results;
+
+use csvx_engine::EngineError;
+use thiserror::Error;
+
+pub use controller::{McpController, McpStatus};
+pub use dataset::{
+    ActiveDatasetContext, ColumnDescription, DatasetDescription, DatasetId, DatasetKind,
+    DatasetPage, DatasetSummary, ExportInfo, MAX_CELL_CHARS, MAX_DESCRIBE_COLUMNS,
+    MAX_PAGE_COLUMNS, MAX_PREVIEW_ROWS, MAX_STATS_COLUMNS, ResultId, ResultPage, ResultSource,
+    RowPage, SampleRows, SqlOutcome,
+};
+pub use ipc::{IpcServer, IpcStartError, TabHost, TabInfo};
+pub use query::{MAX_RESULT_ROWS, QueryService};
+
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("dataset not found: {0}")]
+    DatasetNotFound(String),
+
+    #[error("result not found: {0}")]
+    ResultNotFound(String),
+
+    #[error("result too large: {rows} rows (max {max_rows})")]
+    ResultTooLarge { rows: u64, max_rows: u64 },
+
+    #[error("result store is full")]
+    ResultStoreFull,
+
+    #[error("result is in use")]
+    ResultInUse,
+
+    #[error("only read-only SQL is allowed")]
+    SqlNotAllowed,
+
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    #[error("export failed: {0}")]
+    Export(String),
+
+    #[error("tab unavailable")]
+    TabUnavailable,
+
+    #[error("engine: {0}")]
+    Engine(EngineError),
+}
+
+impl From<EngineError> for ServiceError {
+    fn from(value: EngineError) -> Self {
+        match value {
+            EngineError::ResultTooLarge { rows, max_rows } => {
+                Self::ResultTooLarge { rows, max_rows }
+            }
+            other => Self::Engine(other),
+        }
+    }
+}

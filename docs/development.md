@@ -18,6 +18,14 @@ Use an isolated workspace when testing.
 CSVX_DATA_DIR="$PWD/tmp/data" cargo run -p csvx-app
 ```
 
+To open the settings screen on startup for a visual check, set
+`CSVX_OPEN_SETTINGS=general` or `CSVX_OPEN_SETTINGS=mcp`.
+
+To verify MCP setup, enable MCP in Settings and send the copied connection
+prompt in a local Codex or Claude Code chat. For DSH, add the copied YAML to
+the active profile's `cordis.patch.yml` and restart DSH. Open a dataset tab and
+send the copied test prompt in the connected client to check `get_active_dataset`.
+
 To smoke-test the GUI import flow without the file picker, open a fixture on
 startup and confirm the import automatically.
 
@@ -46,6 +54,13 @@ cargo test --workspace
 ```
 
 Use `cargo test -p csvx-engine --test engine` for engine integration tests.
+The MCP server is tested with `cargo test -p csvx-mcp`; its crate must stay
+free of DuckDB:
+
+```sh
+! cargo tree -p csvx-mcp -e normal | grep -E 'csvx-engine|duckdb'
+```
+
 The [CI workflow](../.github/workflows/ci.yml) runs the workspace checks and a
 debug bundle smoke test on macOS for pull requests and pushes to `main`.
 The [spec index](specs/README.md) points to feature-specific tests and manual
@@ -100,11 +115,14 @@ build profile. Measure database and DMG sizes from the resulting files.
 
 | Path | Responsibility |
 |---|---|
-| [`crates/engine`](../crates/engine) | DuckDB actor on a dedicated thread, import, paging, SQL, export, and cancellation |
+| [`crates/engine`](../crates/engine) | DuckDB actor on a dedicated thread, import, paging, SQL, materialization, export, and cancellation |
+| [`crates/ipc`](../crates/ipc) | Local Unix-socket contract, NDJSON framing, data directory, and MCP connection commands |
+| [`crates/service`](../crates/service) | Query Service, dataset catalog, result store, IPC server, description, preview, and export |
+| [`crates/mcp`](../crates/mcp) | MCP stdio server on `rmcp`, IPC client, and SEP-2640 skills |
 | [`crates/ui`](../crates/ui) | GPUI Kit workspace, virtualized grid, SQL console, settings, and session state |
 | [`crates/app`](../crates/app) | Application entry point |
 | [`xtask`](../xtask) | Fixture generation and packaging |
 
-The UI sends asynchronous requests through `EngineHandle`. See
+The UI sends grid requests through `QueryService`, which wraps the single `EngineHandle`. See
 [AGENTS.md](../AGENTS.md) for the repository invariants and
 [Cargo.toml](../Cargo.toml) for the stable-Rust patches to GPUI.

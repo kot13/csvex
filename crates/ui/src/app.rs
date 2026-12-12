@@ -5,13 +5,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use csvx_engine::{EngineError, EngineHandle, GridQuery, ProgressEvent, QueryResult, ResultTable};
+use csvx_service::{
+    ActiveDatasetContext, McpController, McpStatus, QueryService, ResultSource, ServiceError,
+    TabHost, TabInfo,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{CompletionMenuOptions, Editor, EditorState, InputEvent};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
@@ -44,8 +50,113 @@ struct SqlSource {
     _snapshot: Option<Arc<ResultTable>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpClient {
+    Codex,
+    Claude,
+    Dsh,
+}
+
+impl McpClient {
+    fn connection_command(self, executable: &Path, data_dir: &Path) -> String {
+        match self {
+            Self::Codex => csvx_ipc::codex_add_command(executable, data_dir),
+            Self::Claude => csvx_ipc::claude_add_command(executable, data_dir),
+            Self::Dsh => csvx_ipc::dsh_patch(executable, data_dir),
+        }
+    }
+
+    fn connection_clipboard(self, command: &str, locale: &str) -> String {
+        let prompt = match self {
+            Self::Codex => t!("settings.mcp.prompt.codex", locale = locale),
+            Self::Claude => t!("settings.mcp.prompt.claude", locale = locale),
+            Self::Dsh => return command.to_owned(),
+        };
+        format!("{prompt}\n\n```sh\n{command}\n```")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpCopy {
+    Connection,
+    Check,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    Mcp,
+}
+
+enum UiCommand {
+    OpenResult {
+        result_id: String,
+        table: Arc<ResultTable>,
+        title: String,
+        reply: async_channel::Sender<Result<TabInfo, ServiceError>>,
+    },
+    ActiveDataset {
+        reply: async_channel::Sender<Result<Option<ActiveDatasetContext>, ServiceError>>,
+    },
+}
+
+struct WorkspaceTabHost {
+    tx: async_channel::Sender<UiCommand>,
+}
+
+impl WorkspaceTabHost {
+    fn request<T>(
+        &self,
+        command: impl FnOnce(async_channel::Sender<Result<T, ServiceError>>) -> UiCommand,
+    ) -> Result<T, ServiceError>
+    where
+        T: Send + 'static,
+    {
+        let (reply, receiver) = async_channel::bounded(1);
+        self.tx
+            .send_blocking(command(reply))
+            .map_err(|_| ServiceError::TabUnavailable)?;
+        let started = Instant::now();
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => return result,
+                Err(async_channel::TryRecvError::Empty) => {
+                    if started.elapsed() > Duration::from_secs(5) {
+                        return Err(ServiceError::TabUnavailable);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(async_channel::TryRecvError::Closed) => {
+                    return Err(ServiceError::TabUnavailable);
+                }
+            }
+        }
+    }
+}
+
+impl TabHost for WorkspaceTabHost {
+    fn open_result(
+        &self,
+        result_id: &str,
+        table: Arc<ResultTable>,
+        title: String,
+    ) -> Result<TabInfo, ServiceError> {
+        self.request(|reply| UiCommand::OpenResult {
+            result_id: result_id.to_string(),
+            table,
+            title,
+            reply,
+        })
+    }
+
+    fn active_dataset(&self) -> Result<Option<ActiveDatasetContext>, ServiceError> {
+        self.request(|reply| UiCommand::ActiveDataset { reply })
+    }
+}
+
 pub struct Workspace {
     engine: EngineHandle,
+    query: Arc<QueryService>,
     temporary_workspace: bool,
     settings: Settings,
     screen: Screen,
@@ -70,6 +181,12 @@ pub struct Workspace {
     sql_running: bool,
     sql_exporting: bool,
     sql_export_status: Option<String>,
+    mcp: McpController,
+    mcp_status: McpStatus,
+    mcp_client: McpClient,
+    mcp_copied: Option<McpCopy>,
+    mcp_copied_generation: u64,
+    settings_section: SettingsSection,
 }
 
 impl Workspace {
@@ -86,6 +203,36 @@ impl Workspace {
         };
 
         settings.apply(cx);
+        let query = Arc::new(QueryService::new(engine.clone()));
+
+        let (tab_tx, tab_rx) = async_channel::unbounded::<UiCommand>();
+        cx.spawn(async move |this, cx| {
+            while let Ok(command) = tab_rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| match command {
+                    UiCommand::OpenResult {
+                        result_id,
+                        table,
+                        title,
+                        reply,
+                    } => {
+                        let result =
+                            this.open_result_tab_from_ipc(result_id, table, title, window, cx);
+                        let _ = reply.send_blocking(result);
+                    }
+                    UiCommand::ActiveDataset { reply } => {
+                        let _ = reply.send_blocking(Ok(this.active_dataset_context(cx)));
+                    }
+                });
+            }
+        })
+        .detach();
+        let tab_host: Arc<dyn TabHost> = Arc::new(WorkspaceTabHost { tx: tab_tx });
+        let mcp = McpController::new(query.clone(), tab_host);
+        query.set_allow_write(settings.mcp_allow_write_sql);
+        if settings.mcp_enabled {
+            mcp.start();
+        }
+        let mcp_status = mcp.status();
 
         let events = engine.events();
         cx.spawn(async move |this, cx| {
@@ -120,6 +267,7 @@ impl Workspace {
 
         let mut workspace = Self {
             engine,
+            query,
             temporary_workspace,
             settings,
             screen: Screen::Library,
@@ -144,6 +292,12 @@ impl Workspace {
             sql_running: false,
             sql_exporting: false,
             sql_export_status: None,
+            mcp,
+            mcp_status,
+            mcp_client: McpClient::Codex,
+            mcp_copied: None,
+            mcp_copied_generation: 0,
+            settings_section: SettingsSection::General,
         };
 
         workspace.show_library(window, cx);
@@ -154,6 +308,14 @@ impl Workspace {
             && !session.tabs.is_empty()
         {
             workspace.restore_session(session, window, cx);
+        }
+        if let Some(section) = std::env::var_os("CSVX_OPEN_SETTINGS") {
+            workspace.settings_open = true;
+            workspace.settings_section = if section == "mcp" {
+                SettingsSection::Mcp
+            } else {
+                SettingsSection::General
+            };
         }
         workspace
     }
@@ -237,9 +399,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let dataset_id = tab.table.clone();
         let table = cx.new(|cx| {
             VirtualTable::new(
-                self.engine.clone(),
+                self.query.clone(),
                 tab,
                 GridData::Table { rows, snapshot },
                 window,
@@ -249,8 +412,79 @@ impl Workspace {
         self.subscriptions
             .push(self.observe_grid(&table, window, cx));
         self.tables.push(table);
+        if !dataset_id.is_empty() {
+            self.query.mark_open(&dataset_id);
+        }
         cx.notify();
         self.tables.len() - 1
+    }
+
+    fn active_dataset_context(&self, cx: &App) -> Option<ActiveDatasetContext> {
+        match self.screen {
+            Screen::Table(index) => self
+                .tables
+                .get(index)
+                .map(|table| table.read(cx).active_dataset_context()),
+            _ => None,
+        }
+    }
+
+    fn open_result_tab_from_ipc(
+        &mut self,
+        result_id: String,
+        table: Arc<ResultTable>,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<TabInfo, ServiceError> {
+        if let Some(index) = self
+            .tables
+            .iter()
+            .position(|tab| tab.read(cx).database_name() == result_id)
+        {
+            let tab_title = self.tables[index].read(cx).title.clone();
+            self.screen = Screen::Table(index);
+            self.save_session(cx);
+            cx.notify();
+            return Ok(TabInfo {
+                result_id,
+                opened: true,
+                tab_title,
+            });
+        }
+
+        let mut title = title;
+        if self.tables.iter().any(|tab| tab.read(cx).title == title) {
+            title = (2..)
+                .map(|index| format!("{title} · {index}"))
+                .find(|candidate| {
+                    self.tables
+                        .iter()
+                        .all(|tab| tab.read(cx).title != *candidate)
+                })
+                .expect("available result tab title");
+        }
+        let columns = table.info.columns.clone();
+        let rows = table.info.rows;
+        let widths = fit_column_widths(window, &columns, &[]);
+        let tab = SessionTab {
+            title: title.clone(),
+            table: result_id.clone(),
+            columns,
+            query: GridQuery::default(),
+            filter_column: String::new(),
+            filter_value: String::new(),
+            widths,
+        };
+        let index = self.add_table(tab, rows, Some(table), window, cx);
+        self.screen = Screen::Table(index);
+        self.save_session(cx);
+        cx.notify();
+        Ok(TabInfo {
+            result_id,
+            opened: true,
+            tab_title: title,
+        })
     }
 
     fn observe_grid(
@@ -377,7 +611,10 @@ impl Workspace {
                 self.settings_open = false;
                 self.open_file(window, cx);
             }
-            desktop::Command::Preferences => self.settings_open = true,
+            desktop::Command::Preferences => {
+                self.settings_open = true;
+                self.settings_section = SettingsSection::General;
+            }
             desktop::Command::ShowTables => self.show_library(window, cx),
             desktop::Command::ToggleFullscreen => window.toggle_fullscreen(),
             desktop::Command::ShowWindow | desktop::Command::Quit => {}
@@ -419,6 +656,14 @@ impl Workspace {
                         this.sql_subscription = None;
                         match snapshot {
                             Ok(Some(snapshot)) => {
+                                if let Err(error) = this.query.register_result(
+                                    snapshot.clone(),
+                                    sql.clone(),
+                                    ResultSource::Console,
+                                    result.truncated,
+                                ) {
+                                    tracing::warn!("could not register SQL result: {error}");
+                                }
                                 let tab = SessionTab {
                                     title: t!("sql.result_tab").to_string(),
                                     table: snapshot.info.name.clone(),
@@ -434,7 +679,7 @@ impl Workspace {
                                 };
                                 let grid = cx.new(|cx| {
                                     VirtualTable::new(
-                                        this.engine.clone(),
+                                        this.query.clone(),
                                         tab,
                                         GridData::QueryResult(snapshot),
                                         window,
@@ -453,6 +698,7 @@ impl Workspace {
                             can_export_all,
                         }));
                         if schema_changed {
+                            this.query.invalidate_catalog();
                             this.refresh_sql_catalog(window, cx);
                         }
                         cx.notify();
@@ -696,8 +942,271 @@ impl Workspace {
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
         self.settings.apply(cx);
         self.settings.save();
+        self.query
+            .set_allow_write(self.settings.mcp_allow_write_sql);
         desktop::update_menus(cx);
         cx.notify();
+    }
+
+    fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.mcp_enabled = enabled;
+        self.settings.save();
+        if enabled {
+            self.mcp.start();
+        } else {
+            self.mcp.stop();
+        }
+        self.mcp_status = self.mcp.status();
+        self.mcp_copied = None;
+        cx.notify();
+    }
+
+    fn set_mcp_allow_write(&mut self, allow: bool, cx: &mut Context<Self>) {
+        self.settings.mcp_allow_write_sql = allow;
+        self.settings.save();
+        self.query.set_allow_write(allow);
+        self.mcp_copied = None;
+        cx.notify();
+    }
+
+    fn set_mcp_client(&mut self, client: McpClient, cx: &mut Context<Self>) {
+        self.mcp_client = client;
+        self.mcp_copied = None;
+        cx.notify();
+    }
+
+    fn mcp_status_text(&self) -> String {
+        match &self.mcp_status {
+            McpStatus::Disabled => t!("settings.mcp.status.disabled").to_string(),
+            McpStatus::Running { .. } => t!("settings.mcp.status.running").to_string(),
+            McpStatus::AnotherInstance => t!("settings.mcp.status.another_instance").to_string(),
+            McpStatus::Error(message) => {
+                t!("settings.mcp.status.error", message = message).to_string()
+            }
+        }
+    }
+
+    fn mcp_copy_button(
+        &self,
+        id: &'static str,
+        action: McpCopy,
+        label: String,
+        content: String,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let label = if self.mcp_copied == Some(action) {
+            t!("settings.mcp.copied").to_string()
+        } else {
+            label
+        };
+        Button::new(id)
+            .small()
+            .outline()
+            .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+                this.mcp_copied = Some(action);
+                this.mcp_copied_generation = this.mcp_copied_generation.wrapping_add(1);
+                let generation = this.mcp_copied_generation;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.mcp_copied_generation == generation {
+                            this.mcp_copied = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+            }))
+    }
+
+    fn render_mcp_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let executable = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("csv-explorer"));
+        let command = self
+            .mcp_client
+            .connection_command(&executable, &Settings::data_dir());
+        let clipboard = self
+            .mcp_client
+            .connection_clipboard(&command, &rust_i18n::locale());
+        let hint = match self.mcp_client {
+            McpClient::Codex => t!("settings.mcp.hint.codex"),
+            McpClient::Claude => t!("settings.mcp.hint.claude"),
+            McpClient::Dsh => t!("settings.mcp.hint.dsh"),
+        };
+        let (command_label, copy_label) = if self.mcp_client == McpClient::Dsh {
+            (t!("settings.mcp.yaml"), t!("settings.mcp.copy_yaml"))
+        } else {
+            (t!("settings.mcp.command"), t!("settings.mcp.copy_prompt"))
+        };
+        let status = self.mcp_status_text();
+        let client_button = |id: &'static str,
+                             label: String,
+                             client: McpClient,
+                             selected: bool,
+                             cx: &mut Context<Self>| {
+            let button = Button::new(id).small().label(label);
+            let button = if selected {
+                button.primary()
+            } else {
+                button.outline()
+            };
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.set_mcp_client(client, cx);
+            }))
+        };
+
+        let enable_switch = Switch::new("settings-mcp-enabled")
+            .checked(self.settings.mcp_enabled)
+            .accessibility_label(t!("settings.mcp.enable").to_string())
+            .on_click(cx.listener(|this, checked, _, cx| {
+                this.set_mcp_enabled(*checked, cx);
+            }));
+        let allow_write_switch = Switch::new("settings-mcp-allow-write")
+            .checked(self.settings.mcp_allow_write_sql)
+            .disabled(!self.settings.mcp_enabled)
+            .accessibility_label(t!("settings.mcp.allow_write").to_string())
+            .on_click(cx.listener(|this, checked, _, cx| {
+                this.set_mcp_allow_write(*checked, cx);
+            }));
+
+        let clients = div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(client_button(
+                "settings-mcp-codex",
+                t!("settings.mcp.clients.codex").to_string(),
+                McpClient::Codex,
+                self.mcp_client == McpClient::Codex,
+                cx,
+            ))
+            .child(client_button(
+                "settings-mcp-claude",
+                t!("settings.mcp.clients.claude").to_string(),
+                McpClient::Claude,
+                self.mcp_client == McpClient::Claude,
+                cx,
+            ))
+            .child(client_button(
+                "settings-mcp-dsh",
+                t!("settings.mcp.clients.dsh").to_string(),
+                McpClient::Dsh,
+                self.mcp_client == McpClient::Dsh,
+                cx,
+            ));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("settings.mcp.description").to_string()),
+            )
+            .child(self.settings_row(
+                t!("settings.mcp.enable").to_string(),
+                status,
+                enable_switch,
+                cx,
+            ))
+            .child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().warning.opacity(0.4))
+                    .bg(cx.theme().warning.opacity(0.12))
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child(t!("settings.mcp.warning").to_string()),
+            )
+            .child(self.settings_row(
+                t!("settings.mcp.allow_write").to_string(),
+                t!("settings.mcp.allow_write_hint").to_string(),
+                allow_write_switch,
+                cx,
+            ))
+            .child(self.settings_row(
+                t!("settings.mcp.client").to_string(),
+                t!("settings.mcp.client_hint").to_string(),
+                clients,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(command_label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("settings-mcp-command")
+                            .w_full()
+                            .max_h(px(200.))
+                            .overflow_y_scrollbar()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted.opacity(0.3))
+                            .p_3()
+                            .text_xs()
+                            .font_family("Menlo")
+                            .child(command),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(self.mcp_copy_button(
+                        "settings-mcp-copy",
+                        McpCopy::Connection,
+                        copy_label.to_string(),
+                        clipboard,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(self.mcp_copy_button(
+                        "settings-mcp-copy-check",
+                        McpCopy::Check,
+                        t!("settings.mcp.copy_check").to_string(),
+                        t!("settings.mcp.prompt.check").to_string(),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("settings.mcp.hint.check").to_string()),
+                    ),
+            )
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -708,8 +1217,12 @@ impl Workspace {
             Screen::Table(active) => Some(*active),
             _ => None,
         };
+        let dataset_id = self.tables[index].read(cx).database_name().to_string();
         self.tables.remove(index);
         drop(self.subscriptions.remove(index));
+        if !dataset_id.is_empty() {
+            self.query.mark_closed(&dataset_id);
+        }
         if let Some(active) = active {
             if self.tables.is_empty() {
                 self.show_library(window, cx);
@@ -847,149 +1360,220 @@ impl Workspace {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div()
-            .w(px(480.))
+        let title = match self.settings_section {
+            SettingsSection::General => t!("settings.general").to_string(),
+            SettingsSection::Mcp => t!("settings.mcp.title").to_string(),
+        };
+        let body: AnyElement = match self.settings_section {
+            SettingsSection::General => self.render_general_settings(cx).into_any_element(),
+            SettingsSection::Mcp => self.render_mcp_settings(cx).into_any_element(),
+        };
+        let selected_bg = cx.theme().table_active;
+        let hover_bg = cx.theme().muted.opacity(0.35);
+
+        let nav_item = |id: &'static str,
+                        label: String,
+                        icon: IconName,
+                        section: SettingsSection,
+                        cx: &mut Context<Self>| {
+            let selected = self.settings_section == section;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |this| this.bg(selected_bg))
+                .hover(move |this| this.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings_section = section;
+                    cx.notify();
+                }))
+                .child(
+                    Icon::new(icon)
+                        .small()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(div().text_sm().child(label))
+        };
+
+        div()
+            .id("settings-screen")
             .flex()
-            .flex_col()
-            .gap_4()
-            .p_5()
+            .size_full()
             .bg(cx.theme().background)
-            .border_1()
+            .text_color(cx.theme().foreground)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.settings_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .w(px(240.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_4()
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.2))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("settings.title").to_string()),
+                    )
+                    .child(nav_item(
+                        "settings-nav-general",
+                        t!("settings.general").to_string(),
+                        IconName::Settings,
+                        SettingsSection::General,
+                        cx,
+                    ))
+                    .child(nav_item(
+                        "settings-nav-mcp",
+                        t!("settings.mcp.title").to_string(),
+                        IconName::Plug,
+                        SettingsSection::Mcp,
+                        cx,
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .px_3()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("CSV Explorer {}", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_8()
+                            .py_5()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                Button::new("settings-close")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::X)
+                                    .accessibility_label(t!("app.close").to_string())
+                                    .tooltip(t!("app.close").to_string())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().min_h_0().overflow_y_scrollbar().child(
+                            div()
+                                .w_full()
+                                .max_w(px(860.))
+                                .p_8()
+                                .flex()
+                                .flex_col()
+                                .gap_6()
+                                .child(body),
+                        ),
+                    ),
+            )
+    }
+
+    fn settings_row<C: IntoElement>(
+        &self,
+        title: String,
+        subtitle: String,
+        control: C,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_6()
+            .py_4()
+            .border_b_1()
             .border_color(cx.theme().border)
-            .rounded_lg()
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
-                            .text_size(px(18.))
-                            .child(t!("settings.title").to_string()),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("settings-close")
-                            .small()
-                            .ghost()
-                            .icon(IconName::X)
-                            .accessibility_label(t!("app.close").to_string())
-                            .tooltip(t!("app.close").to_string())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = false;
-                                cx.notify();
-                            })),
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(subtitle),
                     ),
             )
-            .child(self.setting_choices(
-                t!("settings.language").to_string(),
-                &[
-                    (
-                        "settings-lang-system",
-                        t!("settings.system").to_string(),
-                        self.settings.locale == LocaleSetting::System,
-                        SettingsChoice::Locale(LocaleSetting::System),
-                    ),
-                    (
-                        "settings-lang-en",
-                        t!("settings.english").to_string(),
-                        self.settings.locale == LocaleSetting::En,
-                        SettingsChoice::Locale(LocaleSetting::En),
-                    ),
-                    (
-                        "settings-lang-ru",
-                        t!("settings.russian").to_string(),
-                        self.settings.locale == LocaleSetting::Ru,
-                        SettingsChoice::Locale(LocaleSetting::Ru),
-                    ),
-                ],
-                cx,
-            ))
-            .child(self.setting_choices(
-                t!("settings.theme").to_string(),
-                &[
-                    (
-                        "settings-theme-system",
-                        t!("settings.system").to_string(),
-                        self.settings.theme == ThemeSetting::System,
-                        SettingsChoice::Theme(ThemeSetting::System),
-                    ),
-                    (
-                        "settings-theme-light",
-                        t!("settings.light").to_string(),
-                        self.settings.theme == ThemeSetting::Light,
-                        SettingsChoice::Theme(ThemeSetting::Light),
-                    ),
-                    (
-                        "settings-theme-dark",
-                        t!("settings.dark").to_string(),
-                        self.settings.theme == ThemeSetting::Dark,
-                        SettingsChoice::Theme(ThemeSetting::Dark),
-                    ),
-                ],
-                cx,
-            ))
-            .child(self.setting_choices(
-                t!("settings.density").to_string(),
-                &[
-                    (
-                        "settings-density-comfortable",
-                        t!("settings.comfortable").to_string(),
-                        self.settings.density == Density::Comfortable,
-                        SettingsChoice::Density(Density::Comfortable),
-                    ),
-                    (
-                        "settings-density-compact",
-                        t!("settings.compact").to_string(),
-                        self.settings.density == Density::Compact,
-                        SettingsChoice::Density(Density::Compact),
-                    ),
-                ],
-                cx,
-            ))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t!("settings.hint").to_string()),
-            );
-
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(cx.theme().foreground.opacity(0.18))
-            .child(panel)
+            .child(control)
     }
 
-    fn setting_choices(
+    fn settings_choice_group(
         &self,
-        title: String,
-        choices: &[(&'static str, String, bool, SettingsChoice)],
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let buttons = choices.iter().map(|(id, label, selected, choice)| {
-            let choice = *choice;
-            let mut button = Button::new(*id).label(label.clone());
-            button = if *selected {
-                button.primary()
-            } else {
-                button.outline()
-            };
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                match choice {
-                    SettingsChoice::Locale(value) => this.settings.locale = value,
-                    SettingsChoice::Theme(value) => this.settings.theme = value,
-                    SettingsChoice::Density(value) => this.settings.density = value,
-                }
-                this.apply_settings(cx);
-            }))
-        });
+        choices: Vec<(&'static str, String, bool, SettingsChoice)>,
+    ) -> Div {
+        let buttons = choices
+            .into_iter()
+            .map(|(id, label, selected, choice)| {
+                self.settings_choice_button(id, label, selected, choice, cx)
+            })
+            .collect::<Vec<_>>();
+        div().flex().gap_2().children(buttons)
+    }
 
+    fn settings_choice_button(
+        &self,
+        id: &'static str,
+        label: String,
+        selected: bool,
+        choice: SettingsChoice,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mut button = Button::new(id).small().label(label);
+        button = if selected {
+            button.primary()
+        } else {
+            button.outline()
+        };
+        button.on_click(cx.listener(move |this, _, _, cx| {
+            match choice {
+                SettingsChoice::Locale(value) => this.settings.locale = value,
+                SettingsChoice::Theme(value) => this.settings.theme = value,
+                SettingsChoice::Density(value) => this.settings.density = value,
+            }
+            this.apply_settings(cx);
+        }))
+    }
+
+    fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -997,10 +1581,93 @@ impl Workspace {
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(title),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t!("settings.appearance").to_string()),
             )
-            .child(div().flex().flex_row().gap_2().children(buttons))
+            .child(self.settings_row(
+                t!("settings.language").to_string(),
+                t!("settings.language_hint").to_string(),
+                self.settings_choice_group(
+                    cx,
+                    vec![
+                        (
+                            "settings-lang-system",
+                            t!("settings.system").to_string(),
+                            self.settings.locale == LocaleSetting::System,
+                            SettingsChoice::Locale(LocaleSetting::System),
+                        ),
+                        (
+                            "settings-lang-en",
+                            t!("settings.english").to_string(),
+                            self.settings.locale == LocaleSetting::En,
+                            SettingsChoice::Locale(LocaleSetting::En),
+                        ),
+                        (
+                            "settings-lang-ru",
+                            t!("settings.russian").to_string(),
+                            self.settings.locale == LocaleSetting::Ru,
+                            SettingsChoice::Locale(LocaleSetting::Ru),
+                        ),
+                    ],
+                ),
+                cx,
+            ))
+            .child(self.settings_row(
+                t!("settings.theme").to_string(),
+                t!("settings.theme_hint").to_string(),
+                self.settings_choice_group(
+                    cx,
+                    vec![
+                        (
+                            "settings-theme-system",
+                            t!("settings.system").to_string(),
+                            self.settings.theme == ThemeSetting::System,
+                            SettingsChoice::Theme(ThemeSetting::System),
+                        ),
+                        (
+                            "settings-theme-light",
+                            t!("settings.light").to_string(),
+                            self.settings.theme == ThemeSetting::Light,
+                            SettingsChoice::Theme(ThemeSetting::Light),
+                        ),
+                        (
+                            "settings-theme-dark",
+                            t!("settings.dark").to_string(),
+                            self.settings.theme == ThemeSetting::Dark,
+                            SettingsChoice::Theme(ThemeSetting::Dark),
+                        ),
+                    ],
+                ),
+                cx,
+            ))
+            .child(self.settings_row(
+                t!("settings.density").to_string(),
+                t!("settings.density_hint").to_string(),
+                self.settings_choice_group(
+                    cx,
+                    vec![
+                        (
+                            "settings-density-comfortable",
+                            t!("settings.comfortable").to_string(),
+                            self.settings.density == Density::Comfortable,
+                            SettingsChoice::Density(Density::Comfortable),
+                        ),
+                        (
+                            "settings-density-compact",
+                            t!("settings.compact").to_string(),
+                            self.settings.density == Density::Compact,
+                            SettingsChoice::Density(Density::Compact),
+                        ),
+                    ],
+                ),
+                cx,
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("settings.hint").to_string()),
+            )
     }
 }
 
@@ -1013,6 +1680,9 @@ enum SettingsChoice {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings_open {
+            return self.render_settings(cx).into_any_element();
+        }
         let content = match &self.screen {
             Screen::Library => self.render_library(cx).into_any_element(),
             Screen::Import(id) => self.render_import_tab(*id, cx),
@@ -1106,9 +1776,7 @@ impl Render for Workspace {
                     )
                 },
             )
-            .when(self.settings_open, |this| {
-                this.child(self.render_settings(cx))
-            })
+            .into_any_element()
     }
 }
 
@@ -1178,4 +1846,56 @@ fn format_number(value: u64) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use rust_i18n::t;
+
+    use super::McpClient;
+
+    #[test]
+    fn mcp_connection_clipboard_localizes_prompts_and_preserves_commands() {
+        let exe = Path::new("/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer");
+        let data_dir = Path::new("/tmp/csvx data");
+        for (locale, opening) in [
+            ("en", "Connect CSV Explorer"),
+            ("ru", "Подключи CSV Explorer"),
+        ] {
+            for (client, cli) in [(McpClient::Codex, "codex"), (McpClient::Claude, "claude")] {
+                let command = client.connection_command(exe, data_dir);
+                let text = client.connection_clipboard(&command, locale);
+                assert!(text.starts_with(opening));
+                assert!(text.contains(&format!("{cli} mcp get csv-explorer")));
+                assert!(command.starts_with(&format!("{cli} mcp add ")));
+                assert!(command.contains("CSVX_DATA_DIR='/tmp/csvx data'"));
+                assert!(text.ends_with(&format!("\n\n```sh\n{command}\n```")));
+            }
+
+            let yaml = McpClient::Dsh.connection_command(exe, data_dir);
+            assert!(yaml.contains("\n- insert:"));
+            assert_eq!(McpClient::Dsh.connection_clipboard(&yaml, locale), yaml);
+        }
+    }
+
+    #[test]
+    fn mcp_test_prompt_targets_the_active_dataset_in_both_locales() {
+        let en = t!("settings.mcp.prompt.check", locale = "en");
+        let ru = t!("settings.mcp.prompt.check", locale = "ru");
+        assert!(en.starts_with("Call get_active_dataset"));
+        assert!(ru.starts_with("Вызови get_active_dataset"));
+        assert!(en.contains("applied filters"));
+        assert!(ru.contains("применённые фильтры"));
+    }
+
+    #[test]
+    fn mcp_disabled_status_is_localized() {
+        assert_eq!(t!("settings.mcp.status.disabled", locale = "en"), "Off");
+        assert_eq!(
+            t!("settings.mcp.status.disabled", locale = "ru"),
+            "Выключен"
+        );
+    }
 }

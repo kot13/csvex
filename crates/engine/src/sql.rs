@@ -461,6 +461,35 @@ pub fn stats_query_sql(
     ))
 }
 
+/// SQL for the current filtered and sorted dataset view.
+///
+/// Unlike the page query, filter values are inlined as literals, so the agent
+/// can use the returned SELECT as a subquery. Data columns keep their DuckDB
+/// types; the grid's text cast is intentionally not applied.
+pub fn view_sql(
+    table: &str,
+    columns: &[ColumnSpec],
+    query: &crate::GridQuery,
+) -> EngineResult<String> {
+    if columns.is_empty() {
+        return Err(EngineError::InvalidInput("table has no columns".into()));
+    }
+    let (where_clause, _) = where_clause_mode(query, columns, true)?;
+    let where_sql = where_clause
+        .map(|value| format!(" WHERE {value}"))
+        .unwrap_or_default();
+    let select = columns
+        .iter()
+        .map(|column| quote_ident(&column.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (source, row) = numbered_source(table, columns);
+    Ok(format!(
+        "SELECT {select} FROM {source} AS csvx_data{where_sql} {}",
+        order_clause(query, columns, &row)?
+    ))
+}
+
 /// Build a `COPY` statement for the current table view. Unlike the page query,
 /// this cannot bind parameters, so filter values are inlined as literals.
 pub fn export_table_sql(
@@ -526,6 +555,44 @@ mod tests {
         let sql = read_csv_expr(&spec(), -1);
         assert!(sql.contains("'/tmp/a''b.csv'"));
         assert!(sql.contains("'a''b': 'BIGINT'"));
+    }
+
+    #[test]
+    fn view_sql_inlines_filters_and_keeps_types() {
+        let columns = vec![
+            ColumnSpec {
+                name: "name".into(),
+                duck_type: "VARCHAR".into(),
+            },
+            ColumnSpec {
+                name: "amount".into(),
+                duck_type: "BIGINT".into(),
+            },
+        ];
+        let query = crate::GridQuery {
+            filters: vec![
+                crate::Filter {
+                    column: "name".into(),
+                    op: crate::FilterOp::Contains,
+                    value: "o'k".into(),
+                },
+                crate::Filter {
+                    column: "amount".into(),
+                    op: crate::FilterOp::Gt,
+                    value: "10".into(),
+                },
+            ],
+            sort: Some(crate::SortKey {
+                column: "amount".into(),
+                descending: true,
+            }),
+            ..Default::default()
+        };
+        let sql = view_sql("ds_sales", &columns, &query).expect("view sql");
+        assert!(sql.starts_with("SELECT \"name\", \"amount\" FROM \"ds_sales\""));
+        assert!(sql.contains("ILIKE '%o''k%'"));
+        assert!(sql.contains("CAST('10' AS BIGINT)"));
+        assert!(sql.contains("ORDER BY csvx_data.\"amount\" DESC"));
     }
 
     #[test]

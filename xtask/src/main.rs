@@ -101,6 +101,8 @@ fn bundle(debug: bool, create_dmg: bool) {
     )
     .expect("make binary executable");
     bundle_icon(&resources.join("CSVExplorer.icns"));
+    let skills = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills");
+    copy_dir_all(&skills, &resources.join("skills")).expect("copy MCP skills");
 
     // `github.run_number` is passed through BUILD_NUMBER in CI so that
     // CFBundleVersion increases with every published build.
@@ -264,4 +266,18 @@ fn bundle_icon(destination: &std::path::Path) {
         .status()
         .expect("run iconutil");
     assert!(status.success(), "create macOS app icon");
+}
+
+fn copy_dir_all(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }

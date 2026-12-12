@@ -4,9 +4,8 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use csvx_engine::sql::numeric_type;
-use csvx_engine::{
-    ColumnSpec, EngineHandle, Filter, FilterOp, GridQuery, Page, ResultTable, SortKey, Stats,
-};
+use csvx_engine::{ColumnSpec, Filter, FilterOp, GridQuery, Page, ResultTable, SortKey, Stats};
+use csvx_service::{ActiveDatasetContext, DatasetKind, QueryService};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -120,7 +119,7 @@ impl Shared {
 }
 
 pub struct GridDelegate {
-    engine: EngineHandle,
+    service: Arc<QueryService>,
     table_name: String,
     columns: Vec<ColumnSpec>,
     widths: Vec<f32>,
@@ -175,7 +174,7 @@ impl GridDelegate {
             (generation, shared.query.clone())
         };
 
-        let engine = self.engine.clone();
+        let service = self.service.clone();
         let table_name = self.table_name.clone();
         let columns = self.columns.clone();
         let shared = self.shared.clone();
@@ -183,7 +182,7 @@ impl GridDelegate {
         let offset = (page * PAGE_SIZE) as u64;
 
         cx.spawn(async move |table, cx| {
-            let result = engine
+            let result = service
                 .page_query(table_name, columns, query, offset, PAGE_SIZE as u32)
                 .await;
 
@@ -243,7 +242,7 @@ impl GridDelegate {
             (shared.generation, shared.query.clone())
         };
 
-        let engine = self.engine.clone();
+        let service = self.service.clone();
         let table_name = self.table_name.clone();
         let columns = self.columns.clone();
         let shared = self.shared.clone();
@@ -251,9 +250,9 @@ impl GridDelegate {
 
         cx.spawn(async move |table, cx| {
             let result = if summaries {
-                engine.stats(table_name, columns, query).await
+                service.stats(table_name, columns, query).await
             } else {
-                engine
+                service
                     .count_query(table_name, columns, query)
                     .await
                     .map(|rows| Stats {
@@ -514,7 +513,7 @@ pub struct VirtualTable {
     pub title: String,
     table_name: String,
     columns: Vec<ColumnSpec>,
-    engine: EngineHandle,
+    service: Arc<QueryService>,
     pub result_table: Option<Arc<ResultTable>>,
     embedded: bool,
     preview: bool,
@@ -539,7 +538,7 @@ pub enum GridData {
 
 impl VirtualTable {
     pub fn new(
-        engine: EngineHandle,
+        service: Arc<QueryService>,
         tab: SessionTab,
         data: GridData,
         window: &mut Window,
@@ -608,7 +607,7 @@ impl VirtualTable {
         let view = cx.entity().downgrade();
 
         let delegate = GridDelegate {
-            engine: engine.clone(),
+            service: service.clone(),
             table_name: table_name.clone(),
             columns: columns.clone(),
             widths,
@@ -671,7 +670,7 @@ impl VirtualTable {
             title,
             table_name,
             columns,
-            engine,
+            service,
             result_table,
             embedded,
             preview,
@@ -690,6 +689,26 @@ impl VirtualTable {
         self.shared.lock().expect("grid state").total_rows
     }
 
+    pub fn active_dataset_context(&self) -> ActiveDatasetContext {
+        let shared = self.shared.lock().expect("grid state");
+        ActiveDatasetContext {
+            dataset_id: self.table_name.clone(),
+            kind: if self.result_table.is_some() {
+                DatasetKind::Result
+            } else {
+                DatasetKind::Saved
+            },
+            title: self.title.clone(),
+            columns: self.columns.clone(),
+            row_count: shared.total_rows,
+            filtered_rows: shared.filtered_rows,
+            filters: shared.query.filters.clone(),
+            sort: shared.query.sort.clone(),
+            view_sql: csvx_engine::sql::view_sql(&self.table_name, &self.columns, &shared.query)
+                .ok(),
+        }
+    }
+
     pub fn database_name(&self) -> &str {
         &self.table_name
     }
@@ -702,7 +721,7 @@ impl VirtualTable {
         if self.exporting {
             return;
         }
-        let engine = self.engine.clone();
+        let service = self.service.clone();
         let table = self.table_name.clone();
         let columns = self.columns.clone();
         let query = self.shared.lock().expect("grid state").query.clone();
@@ -724,7 +743,7 @@ impl VirtualTable {
             let result = if let Some(file) = file {
                 let path = file.path();
                 Some(
-                    engine
+                    service
                         .export_table_csv(table, columns, query, path)
                         .await
                         .map(|()| {
@@ -962,12 +981,12 @@ impl VirtualTable {
         self.copying = true;
         self.notice = Some((t!("table.copying").to_string(), false));
         cx.notify();
-        let engine = self.engine.clone();
+        let service = self.service.clone();
         let table = self.table_name.clone();
         let columns = self.columns.clone();
         let copy = cx
             .background_executor()
-            .spawn(copy_range(engine, table, columns, query, range, cached));
+            .spawn(copy_range(service, table, columns, query, range, cached));
         cx.spawn_in(window, async move |this, cx| {
             let result = copy.await;
             let _ = this.update_in(cx, |this, _, cx| {
@@ -1000,7 +1019,7 @@ impl VirtualTable {
 }
 
 async fn copy_range(
-    engine: EngineHandle,
+    service: Arc<QueryService>,
     table: String,
     columns: Vec<ColumnSpec>,
     query: GridQuery,
@@ -1016,7 +1035,7 @@ async fn copy_range(
         let data = if let Some(cached) = cached.get(&page) {
             cached.as_ref()
         } else {
-            fetched = engine
+            fetched = service
                 .page_query(
                     table.clone(),
                     columns.clone(),

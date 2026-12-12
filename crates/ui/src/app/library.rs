@@ -143,6 +143,7 @@ impl Workspace {
                             }
                         }
                         this.sql_drafts.remove(&table.name);
+                        this.query.invalidate_catalog();
                         this.library.tables.retain(|entry| entry.name != table.name);
                         this.refresh_library(window, cx);
                     }

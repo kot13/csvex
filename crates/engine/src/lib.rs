@@ -74,7 +74,14 @@ pub(crate) enum Request {
     RunSql {
         sql: String,
         limit: usize,
+        started: Option<async_channel::Sender<()>>,
         reply: Reply<QueryResult>,
+    },
+    MaterializeSql {
+        sql: String,
+        max_rows: u64,
+        started: Option<async_channel::Sender<()>>,
+        reply: Reply<TableInfo>,
     },
     StoreResult {
         result: Arc<QueryResult>,
@@ -94,6 +101,11 @@ pub(crate) enum Request {
         query: GridQuery,
         path: PathBuf,
         reply: Reply<()>,
+    },
+    ExportRelationCsv {
+        table: String,
+        path: PathBuf,
+        reply: Reply<u64>,
     },
     Shutdown,
 }
@@ -287,12 +299,55 @@ impl EngineHandle {
     }
 
     pub async fn run_sql(&self, sql: impl Into<String>, limit: usize) -> EngineResult<QueryResult> {
+        self.run_sql_with_start(sql, limit, None).await
+    }
+
+    pub async fn run_sql_with_start(
+        &self,
+        sql: impl Into<String>,
+        limit: usize,
+        started: Option<async_channel::Sender<()>>,
+    ) -> EngineResult<QueryResult> {
         self.call(|reply| Request::RunSql {
             sql: sql.into(),
             limit,
+            started,
             reply,
         })
         .await
+    }
+
+    /// Materializes a SELECT/WITH result in a temporary DuckDB table.
+    ///
+    /// The caller receives a handle that releases the table on drop. The
+    /// statement is capped with an outer LIMIT before materialization, so a
+    /// runaway query cannot fill the workspace before the row limit is checked.
+    pub async fn materialize_sql(
+        &self,
+        sql: impl Into<String>,
+        max_rows: u64,
+    ) -> EngineResult<Arc<ResultTable>> {
+        self.materialize_sql_with_start(sql, max_rows, None).await
+    }
+
+    pub async fn materialize_sql_with_start(
+        &self,
+        sql: impl Into<String>,
+        max_rows: u64,
+        started: Option<async_channel::Sender<()>>,
+    ) -> EngineResult<Arc<ResultTable>> {
+        let info = self
+            .call(|reply| Request::MaterializeSql {
+                sql: sql.into(),
+                max_rows,
+                started,
+                reply,
+            })
+            .await?;
+        Ok(Arc::new(ResultTable {
+            info,
+            engine: self.clone(),
+        }))
     }
 
     pub async fn store_result(&self, result: Arc<QueryResult>) -> EngineResult<Arc<ResultTable>> {
@@ -329,6 +384,20 @@ impl EngineHandle {
             table: table.into(),
             columns,
             query,
+            path: path.into(),
+            reply,
+        })
+        .await
+    }
+
+    /// Exports a materialized result or a saved dataset without filters.
+    pub async fn export_relation_csv(
+        &self,
+        table: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) -> EngineResult<u64> {
+        self.call(|reply| Request::ExportRelationCsv {
+            table: table.into(),
             path: path.into(),
             reply,
         })

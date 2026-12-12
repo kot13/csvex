@@ -24,9 +24,14 @@ If macOS blocks an ad-hoc-signed build on first launch, use
 ## Features
 
 - Preview and import CSV/TSV with automatic type detection and cancellable progress.
-- Reopen saved tables and restore tabs, filters, and sort order between launches.
-- Search, filter, sort, and copy cells from large tables. Export the current view to CSV.
+- Reopen saved datasets and restore tabs, filters, and sort order between launches.
+- Search, filter, sort, and copy cells from large datasets. Export the current view to CSV.
 - Run SQL in an editor with schema-aware autocomplete and export full query results.
+- Connect Codex, Claude Code, or DSH to the running app through a local MCP
+  server: list datasets, inspect the active tab, describe them, run SQL, open result tabs, and export
+  CSV without sending large results through the model.
+- Bundled MCP skills for dataset exploration, DuckDB SQL, CSV comparison,
+  activity analysis, and exports.
 
 ## Run from source
 

@@ -556,3 +556,33 @@ fn export_table_view_with_filter() {
     assert!(text.contains("ACME"));
     assert!(!text.contains("Beta LLC"));
 }
+
+#[test]
+fn materialize_and_export_result() {
+    let engine = EngineHandle::open_in_memory().expect("engine");
+    let result = pollster::block_on(engine.materialize_sql(
+        "WITH numbers AS (SELECT i FROM range(1000000) AS t(i)) SELECT i, i * 2 AS doubled FROM numbers ORDER BY i",
+        1_000_000,
+    ))
+    .expect("materialize");
+    assert_eq!(result.info.rows, 1_000_000);
+    assert_eq!(result.info.columns.len(), 2);
+    assert_eq!(result.info.columns[0].name, "i");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("result.csv");
+    let rows = pollster::block_on(engine.export_relation_csv(result.info.name.clone(), &path))
+        .expect("export");
+    assert_eq!(rows, 1_000_000);
+    let csv = std::fs::read_to_string(&path).expect("read csv");
+    assert_eq!(csv.lines().count(), 1_000_001);
+
+    let too_large = pollster::block_on(engine.materialize_sql("SELECT * FROM range(10)", 5));
+    assert!(matches!(
+        too_large,
+        Err(EngineError::ResultTooLarge {
+            rows: 6,
+            max_rows: 5
+        })
+    ));
+}

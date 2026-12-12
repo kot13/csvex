@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- A shared Query Service and local `csvx-ipc` socket contract behind the grid.
+  SQL console results are registered in its result store, and the service can
+  materialize large SQL results, preview them with a bounded sample, and export
+  them as CSV without loading every row into the UI.
+- A local MCP stdio server for Codex, Claude Code, and DSH with nine tools:
+  `list_datasets`, `get_active_dataset`, `describe_dataset`, `preview_rows`,
+  `execute_sql`, `get_result`, `open_result_tab`, `export_csv`, and
+  `release_result`.
+- MCP settings for enabling the server, read-only/write access, and copying
+  connection commands for Codex, Claude Code, and DSH.
+- SEP-2640 skills served over MCP: `explore-dataset`, `duckdb-sql`,
+  `compare-csv`, `analyze-activity`, and `export-results`.
+
+### Changed
+
+- Renamed the table library to Datasets in the English and Russian UI and in
+  the documentation.
+- Settings now open on a full-screen General/MCP surface with a sidebar, and
+  boolean MCP options use switches instead of button pairs.
+
 ## [0.1.1] - 2026-12-10
 
 ### Added

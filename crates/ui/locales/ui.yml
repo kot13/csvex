@@ -64,11 +64,11 @@ app:
 
 library:
   title:
-    en: Tables
-    ru: Таблицы
+    en: Datasets
+    ru: Датасеты
   refresh:
-    en: Refresh table list
-    ru: Обновить список таблиц
+    en: Refresh dataset list
+    ru: Обновить список датасетов
   open:
     en: Open
     ru: Открыть
@@ -76,23 +76,23 @@ library:
     en: "Open %{title}"
     ru: "Открыть %{title}"
   delete:
-    en: Delete table
-    ru: Удалить таблицу
+    en: Delete dataset
+    ru: Удалить датасет
   delete_named:
-    en: "Delete %{title}"
-    ru: "Удалить %{title}"
+    en: "Delete dataset «%{title}»"
+    ru: "Удалить датасет «%{title}»"
   confirm_delete:
-    en: "Permanently delete «%{title}»?"
-    ru: "Удалить таблицу «%{title}» без возможности восстановления?"
+    en: "Permanently delete dataset «%{title}»?"
+    ru: "Удалить датасет «%{title}» без возможности восстановления?"
   delete_detail:
-    en: "Table %{name} will be removed from the workspace and its tabs will close. The source CSV is stored separately."
-    ru: "Таблица %{name} будет удалена из рабочего пространства, а её вкладки закроются. Исходный CSV хранится отдельно."
+    en: "Dataset %{name} will be removed from the workspace and its tabs will close. The source CSV is stored separately."
+    ru: "Датасет %{name} будет удалён из рабочего пространства, а его вкладки закроются. Исходный CSV хранится отдельно."
   loading:
-    en: Loading tables…
-    ru: Загружаем таблицы…
+    en: Loading datasets…
+    ru: Загружаем датасеты…
   empty:
-    en: No saved tables
-    ru: Пока нет сохранённых таблиц
+    en: No saved datasets
+    ru: Пока нет сохранённых датасетов
 
 preview:
   title:
@@ -260,8 +260,8 @@ table:
     en: Select a smaller range or export the current view to CSV.
     ru: Выделите меньший диапазон или экспортируйте текущий вид в CSV.
   copy_unavailable:
-    en: Could not copy the full selection. Reload the table and try again.
-    ru: Не удалось скопировать всё выделение. Обновите таблицу и повторите.
+    en: Could not copy the full selection. Reload the dataset and try again.
+    ru: Не удалось скопировать всё выделение. Обновите датасет и повторите.
   exporting:
     en: Exporting…
     ru: Экспортируем…
@@ -276,15 +276,30 @@ settings:
   title:
     en: Settings
     ru: Настройки
+  general:
+    en: General
+    ru: Основные
+  appearance:
+    en: Appearance
+    ru: Внешний вид
   language:
     en: Language
     ru: Язык
+  language_hint:
+    en: Interface language. System follows macOS.
+    ru: Язык интерфейса. «Системная» следует настройкам macOS.
   theme:
     en: Theme
     ru: Тема
+  theme_hint:
+    en: Light, dark, or the macOS appearance.
+    ru: Светлая, тёмная или оформление macOS.
   density:
     en: Density
     ru: Плотность
+  density_hint:
+    en: Comfortable or compact grid rows.
+    ru: Комфортная или компактная высота строк грида.
   system:
     en: System
     ru: Системная
@@ -306,6 +321,115 @@ settings:
   compact:
     en: Compact
     ru: Компактная
+  mcp:
+    title:
+      en: MCP
+      ru: MCP
+    enable:
+      en: Enable MCP server
+      ru: Включить MCP-сервер
+    allow_write:
+      en: Allow MCP to modify data
+      ru: Разрешить MCP изменять данные
+    allow_write_hint:
+      en: When off, agents can run only read-only SQL. This is a guard, not a security sandbox.
+      ru: Когда выключено, агенты могут выполнять только читающие SQL-запросы. Это защита, а не песочница.
+    warning:
+      en: Connected agents can read all datasets and export files. Enable MCP only for clients you trust.
+      ru: Подключённые агенты видят все датасеты и могут экспортировать файлы. Включайте MCP только для доверенных клиентов.
+    description:
+      en: Connect Codex, Claude Code, or DSH to this running app through a local MCP server.
+      ru: Подключите Codex, Claude Code или DSH к запущенному приложению через локальный MCP-сервер.
+    client:
+      en: Client
+      ru: Клиент
+    client_hint:
+      en: Choose the client you want to connect.
+      ru: Выберите клиент, который хотите подключить.
+    command:
+      en: Connection command
+      ru: Команда подключения
+    yaml:
+      en: DSH configuration
+      ru: Конфигурация DSH
+    off:
+      en: Off
+      ru: Выкл.
+    on:
+      en: On
+      ru: Вкл.
+    copy_prompt:
+      en: Copy prompt
+      ru: Скопировать запрос
+    copy_yaml:
+      en: Copy YAML
+      ru: Скопировать YAML
+    copy_check:
+      en: Copy test prompt
+      ru: Скопировать запрос для проверки
+    copied:
+      en: Copied
+      ru: Скопировано
+    status:
+      disabled:
+        en: "Off"
+        ru: Выключен
+      running:
+        en: Running
+        ru: Работает
+      another_instance:
+        en: Another CSV Explorer instance owns the MCP socket
+        ru: Сокет MCP занят другим экземпляром CSV Explorer
+      error:
+        en: "Error: %{message}"
+        ru: "Ошибка: %{message}"
+    clients:
+      codex:
+        en: Codex
+        ru: Codex
+      claude:
+        en: Claude Code
+        ru: Claude Code
+      dsh:
+        en: DSH
+        ru: DSH
+    hint:
+      codex:
+        en: Paste the copied prompt into a local Codex chat and send it.
+        ru: Вставьте скопированный запрос в локальный чат Codex и отправьте.
+      claude:
+        en: Paste the copied prompt into a local Claude Code session and send it.
+        ru: Вставьте скопированный запрос в локальную сессию Claude Code и отправьте.
+      dsh:
+        en: Add the YAML to cordis.patch.yml in your active DSH profile, then restart DSH.
+        ru: Добавьте YAML в cordis.patch.yml активного профиля и перезапустите DSH.
+      check:
+        en: After connecting, open a dataset tab in CSV Explorer and send this prompt in the connected client.
+        ru: После подключения откройте вкладку датасета в CSV Explorer и отправьте этот запрос в подключённом клиенте.
+    prompt:
+      codex:
+        en: >-
+          Connect CSV Explorer as a local MCP server named csv-explorer. Run the command below and verify registration with
+          codex mcp get csv-explorer. If codex is missing from PATH, use the CLI bundled with the installed ChatGPT app
+          if available. Tell me if I need to restart Codex to activate the server.
+        ru: >-
+          Подключи CSV Explorer как локальный MCP-сервер csv-explorer. Выполни команду ниже и проверь регистрацию через
+          codex mcp get csv-explorer. Если codex не найден в PATH, используй CLI из установленного приложения ChatGPT,
+          если он доступен. Скажи, нужен ли перезапуск Codex для активации сервера.
+      claude:
+        en: >-
+          Connect CSV Explorer as a local MCP server named csv-explorer. Run the command below and verify the connection
+          with claude mcp get csv-explorer. If the server does not appear in /mcp, tell me to start a new Claude Code session.
+        ru: >-
+          Подключи CSV Explorer как локальный MCP-сервер csv-explorer. Выполни команду ниже и проверь подключение через
+          claude mcp get csv-explorer. Если сервер не появился в /mcp, скажи, что нужно запустить новую сессию Claude Code.
+      check:
+        en: >-
+          Call get_active_dataset in CSV Explorer. Tell me the dataset name, list its columns, and show the applied filters.
+          If no dataset tab is active, ask me to open one.
+        ru: >-
+          Вызови get_active_dataset в CSV Explorer. Назови датасет, перечисли колонки и покажи применённые фильтры.
+          Если вкладка датасета не активна, попроси меня открыть её.
   hint:
     en: Changes apply immediately and are saved on this Mac.
     ru: Изменения применяются сразу и сохраняются на этом Mac.
@@ -346,8 +470,8 @@ sql:
     en: SQL result
     ru: Результат SQL
   open_table:
-    en: Write SQL for this table
-    ru: Написать SQL по этой таблице
+    en: Write SQL for this dataset
+    ru: Написать SQL по этому датасету
   workspace:
     en: Workspace SQL
     ru: SQL рабочего пространства
@@ -367,8 +491,8 @@ sql:
     en: Enter a SQL query.
     ru: Введите SQL-запрос.
   changed:
-    en: The query has changed. The table and export still use the last result.
-    ru: Запрос изменён. Таблица и экспорт используют последний результат.
+    en: The query has changed. The dataset and export still use the last result.
+    ru: Запрос изменён. Датасет и экспорт используют последний результат.
   result_info:
     en: "Rows shown: %{rows} · %{time} ms"
     ru: "Показано строк: %{rows} · %{time} мс"

@@ -1,0 +1,215 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use csvx_ipc::{
+    HelloParams, HelloResult, IpcError, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response,
+    methods,
+};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::Mutex;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("CSV Explorer is not running or MCP is disabled")]
+    AppUnavailable,
+    #[error("IPC protocol error: {0}")]
+    Protocol(String),
+    #[error("CSV Explorer error {code}: {message}")]
+    Ipc { code: i32, message: String },
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl ClientError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::AppUnavailable => "app_unavailable",
+            Self::Protocol(_) => "protocol_mismatch",
+            Self::Ipc { code, .. } => match *code {
+                csvx_ipc::codes::MCP_DISABLED => "mcp_disabled",
+                csvx_ipc::codes::DATASET_NOT_FOUND => "dataset_not_found",
+                csvx_ipc::codes::RESULT_NOT_FOUND => "result_not_found",
+                csvx_ipc::codes::RESULT_TOO_LARGE => "result_too_large",
+                csvx_ipc::codes::EXPORT_DENIED | csvx_ipc::codes::EXPORT_FAILED => "export_failed",
+                csvx_ipc::codes::QUERY_CANCELLED => "query_cancelled",
+                csvx_ipc::codes::QUERY_FAILED => "query_failed",
+                csvx_ipc::codes::TAB_UNAVAILABLE => "tab_unavailable",
+                csvx_ipc::codes::RESULT_STORE_FULL => "result_store_full",
+                csvx_ipc::codes::SQL_NOT_ALLOWED => "sql_not_allowed",
+                csvx_ipc::codes::RESULT_IN_USE => "result_in_use",
+                csvx_ipc::codes::INVALID_PARAMS => "invalid_params",
+                _ => "ipc_error",
+            },
+            Self::Io(_) | Self::Json(_) => "ipc_error",
+        }
+    }
+
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Self::AppUnavailable => {
+                "Start CSV Explorer and enable MCP in Settings → MCP, then retry."
+            }
+            Self::Ipc {
+                code: csvx_ipc::codes::DATASET_NOT_FOUND,
+                ..
+            } => "Call list_datasets and use a current dataset_id.",
+            Self::Ipc {
+                code: csvx_ipc::codes::RESULT_NOT_FOUND,
+                ..
+            } => "The result expired or was released. Run the query again.",
+            Self::Ipc {
+                code: csvx_ipc::codes::RESULT_TOO_LARGE,
+                ..
+            } => "Aggregate or add LIMIT; the oversized result was discarded.",
+            Self::Ipc {
+                code: csvx_ipc::codes::SQL_NOT_ALLOWED,
+                ..
+            } => "Only read-only SQL is enabled. The user can enable writes in Settings → MCP.",
+            Self::Ipc {
+                code: csvx_ipc::codes::RESULT_IN_USE,
+                ..
+            } => "Close the result tab or keep the result for later.",
+            Self::Ipc {
+                code: csvx_ipc::codes::RESULT_STORE_FULL,
+                ..
+            } => "Close a result tab or release an old result, then retry.",
+            _ => "Retry the call; if it persists, check the CSV Explorer MCP status.",
+        }
+    }
+}
+
+impl From<IpcError> for ClientError {
+    fn from(value: IpcError) -> Self {
+        Self::Ipc {
+            code: value.code,
+            message: value.message,
+        }
+    }
+}
+
+struct Connection {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    next_id: u64,
+}
+
+impl Connection {
+    async fn connect(endpoint: &PathBuf) -> Result<Self, ClientError> {
+        let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(endpoint))
+            .await
+            .map_err(|_| ClientError::AppUnavailable)?
+            .map_err(|_| ClientError::AppUnavailable)?;
+        let (read, write) = stream.into_split();
+        let mut connection = Self {
+            reader: BufReader::new(read),
+            writer: write,
+            next_id: 0,
+        };
+        let hello = connection
+            .request(
+                methods::HELLO,
+                serde_json::to_value(HelloParams {
+                    protocol: PROTOCOL_VERSION,
+                    client: "csv-explorer-mcp".into(),
+                    pid: Some(std::process::id()),
+                })?,
+            )
+            .await?;
+        let hello: HelloResult = serde_json::from_value(hello)?;
+        if hello.protocol != PROTOCOL_VERSION {
+            return Err(ClientError::Protocol(format!(
+                "app speaks IPC protocol {}, expected {PROTOCOL_VERSION}",
+                hello.protocol
+            )));
+        }
+        Ok(connection)
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let request = Request::new(id, method, params);
+        let mut line = serde_json::to_vec(&request)?;
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(ClientError::Protocol("request frame is too large".into()));
+        }
+        line.push(b'\n');
+        self.writer.write_all(&line).await?;
+        self.writer.flush().await?;
+
+        let mut response = String::new();
+        let read = self.reader.read_line(&mut response).await?;
+        if read == 0 {
+            return Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "CSV Explorer closed the IPC connection",
+            )));
+        }
+        if response.len() > MAX_FRAME_BYTES {
+            return Err(ClientError::Protocol("response frame is too large".into()));
+        }
+        let response: Response = serde_json::from_str(&response)?;
+        if response.id != id {
+            return Err(ClientError::Protocol(format!(
+                "response id {} does not match request id {id}",
+                response.id
+            )));
+        }
+        if let Some(error) = response.error {
+            return Err(error.into());
+        }
+        response
+            .result
+            .ok_or_else(|| ClientError::Protocol("empty IPC response".into()))
+    }
+}
+
+pub struct IpcClient {
+    connection: Mutex<Option<Connection>>,
+    endpoint: PathBuf,
+}
+
+impl IpcClient {
+    pub fn new() -> Self {
+        Self::with_endpoint(csvx_ipc::endpoint_path(&csvx_ipc::data_dir()))
+    }
+
+    /// Explicit endpoint for tests and diagnostics.
+    pub fn with_endpoint(endpoint: PathBuf) -> Self {
+        Self {
+            connection: Mutex::new(None),
+            endpoint,
+        }
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+        let mut guard = self.connection.lock().await;
+        if guard.is_none() {
+            *guard = Some(Connection::connect(&self.endpoint).await?);
+        }
+        let connection = guard.as_mut().expect("connection");
+        match connection.request(method, params).await {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if matches!(
+                    error,
+                    ClientError::Io(_) | ClientError::Json(_) | ClientError::Protocol(_)
+                ) {
+                    *guard = None;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Default for IpcClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}

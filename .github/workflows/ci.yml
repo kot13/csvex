@@ -43,7 +43,15 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: MCP has no DuckDB dependency
+        run: |
+          if cargo tree -p csvx-mcp -e normal | grep -E 'csvx-engine|duckdb'; then
+            echo "csvx-mcp must not depend on csvx-engine or duckdb" >&2
+            exit 1
+          fi
+
       - name: Bundle smoke test
         run: |
           cargo build -p csvx-app
           cargo run -p xtask -- bundle --debug --no-dmg
+          test -f "dist/CSV Explorer.app/Contents/Resources/skills/duckdb-sql/SKILL.md"

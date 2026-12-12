@@ -132,7 +132,13 @@ impl Workspace {
                             filter_value: String::new(),
                         };
                         let grid = cx.new(|cx| {
-                            VirtualTable::new(engine, tab, GridData::Preview(preview), window, cx)
+                            VirtualTable::new(
+                                this.query.clone(),
+                                tab,
+                                GridData::Preview(preview),
+                                window,
+                                cx,
+                            )
                         });
                         this.imports.tabs.insert(
                             id,
@@ -196,6 +202,7 @@ impl Workspace {
                             filter_value: String::new(),
                             widths,
                         };
+                        this.query.invalidate_catalog();
                         let index = this.add_table(tab, info.rows, None, window, cx);
                         if matches!(this.screen, Screen::Import(active) if active == id) {
                             this.screen = Screen::Table(index);

@@ -42,7 +42,9 @@ The bundle and disk image appear in `dist/`. The DMG name follows
 `CSV-Explorer-<version>-<arch>.dmg`, where the architecture is `arm64` or
 `x86_64`. The workspace version sets `CFBundleShortVersionString` and
 `BUILD_NUMBER` sets `CFBundleVersion` (default `1`). The DMG includes an
-Applications shortcut. Use `--no-dmg` to build only the app bundle.
+Applications shortcut. `xtask` also copies `skills/` into
+`Contents/Resources/skills`; keep that directory in the repository and verify
+it after packaging. Use `--no-dmg` to build only the app bundle.
 
 ## Signing and notarization
 

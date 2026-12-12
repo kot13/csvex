@@ -10,6 +10,7 @@ name = "csv-explorer"
 path = "src/main.rs"
 
 [dependencies]
+csvx-mcp = { path = "../mcp" }
 csvx-ui = { path = "../ui" }
 gpui-kit.workspace = true
 tracing.workspace = true

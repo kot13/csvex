@@ -17,7 +17,7 @@ use crate::schema::{
 use crate::sql::{
     bounded_page_sql, copy_to_csv_sql, count_query_sql, count_sql, create_table_sql,
     describe_sql_with_sample, export_table_sql, has_explicit_rowid, page_query_sql,
-    preview_sql_with_sample, quote_ident, stats_query_sql,
+    preview_sql_with_sample, quote_ident, quote_literal, stats_query_sql,
 };
 
 pub(crate) struct Actor {
@@ -109,9 +109,39 @@ impl Actor {
             } => {
                 let _ = reply.send_blocking(self.stats(&table, &columns, &query));
             }
-            Request::RunSql { sql, limit, reply } => {
+            Request::RunSql {
+                sql,
+                limit,
+                started,
+                reply,
+            } => {
                 self.row_spans.clear();
+                if let Some(started) = started {
+                    let _ = started.send_blocking(());
+                }
                 let _ = reply.send_blocking(self.run_sql(&sql, limit));
+            }
+            Request::MaterializeSql {
+                sql,
+                max_rows,
+                started,
+                reply,
+            } => {
+                self.row_spans.clear();
+                if let Some(started) = started {
+                    let _ = started.send_blocking(());
+                }
+                match self.materialize_sql(&sql, max_rows) {
+                    Ok(info) => {
+                        let name = info.name.clone();
+                        if reply.send_blocking(Ok(info)).is_err() {
+                            self.release_result(&name);
+                        }
+                    }
+                    Err(error) => {
+                        let _ = reply.send_blocking(Err(error));
+                    }
+                }
             }
             Request::StoreResult { result, reply } => match self.store_result(&result) {
                 Ok(info) => {
@@ -136,6 +166,9 @@ impl Actor {
                 reply,
             } => {
                 let _ = reply.send_blocking(self.export_table_csv(&table, &columns, &query, &path));
+            }
+            Request::ExportRelationCsv { table, path, reply } => {
+                let _ = reply.send_blocking(self.export_relation_csv(&table, &path));
             }
             Request::Shutdown => {}
         }
@@ -641,6 +674,58 @@ impl Actor {
         Ok(result)
     }
 
+    /// Materializes a SELECT/WITH query into a temporary table.
+    ///
+    /// The outer LIMIT bounds how many rows DuckDB writes before the row
+    /// count is checked. The temporary table is released on any error.
+    fn materialize_sql(&mut self, sql: &str, max_rows: u64) -> EngineResult<TableInfo> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::InvalidInput("empty query".into()));
+        }
+        let table = format!("result_{}", uuid::Uuid::new_v4().simple());
+        let create = format!(
+            "CREATE TEMP TABLE {} AS SELECT * FROM ({}) AS csvx_materialized LIMIT {}",
+            quote_ident(&table),
+            trimmed,
+            max_rows.saturating_add(1)
+        );
+        let result = (|| -> EngineResult<TableInfo> {
+            self.conn.execute_batch(&create)?;
+            let rows: u64 = self.conn.query_row(
+                &format!("SELECT COUNT(*) FROM {}", quote_ident(&table)),
+                [],
+                |row| row.get(0),
+            )?;
+            if rows > max_rows {
+                return Err(EngineError::ResultTooLarge { rows, max_rows });
+            }
+            let mut statement = self
+                .conn
+                .prepare(&format!("DESCRIBE SELECT * FROM {}", quote_ident(&table)))?;
+            let columns = statement
+                .query_map([], |row| {
+                    Ok(ColumnSpec {
+                        name: row.get(0)?,
+                        duck_type: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !has_explicit_rowid(&columns) {
+                self.row_spans.insert(table.clone(), Some(0..rows));
+            }
+            Ok(TableInfo {
+                name: table.clone(),
+                columns,
+                rows,
+            })
+        })();
+        if result.is_err() {
+            self.release_result(&table);
+        }
+        result
+    }
+
     fn store_result(&mut self, result: &QueryResult) -> EngineResult<TableInfo> {
         let mut names = HashSet::new();
         let columns = result
@@ -729,6 +814,22 @@ impl Actor {
         let copy = export_table_sql(table, columns, query, &path)?;
         self.conn.execute_batch(&copy)?;
         Ok(())
+    }
+
+    fn export_relation_csv(&mut self, table: &str, path: &Path) -> EngineResult<u64> {
+        let rows: u64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM {}", quote_ident(table)),
+            [],
+            |row| row.get(0),
+        )?;
+        let path = path.to_string_lossy();
+        let copy = format!(
+            "COPY (SELECT * FROM {}) TO {} (FORMAT CSV, HEADER true)",
+            quote_ident(table),
+            quote_literal(&path)
+        );
+        self.conn.execute_batch(&copy)?;
+        Ok(rows)
     }
 }
 
