@@ -3,7 +3,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: [codex/release-prebuilt-duckdb]
   workflow_dispatch:
     inputs:
       tag:
@@ -16,7 +15,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: ${{ github.ref_type == 'branch' && github.event_name == 'push' }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -39,19 +38,18 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
       BUILD_NUMBER: ${{ github.run_number }}
-      CODESIGN_IDENTITY: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_SIGNING_IDENTITY || '' }}
-      APPLE_CERTIFICATE_P12: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_CERTIFICATE_P12 || '' }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-      APPLE_ID: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_ID || '' }}
-      APPLE_TEAM_ID: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_TEAM_ID || '' }}
-      APPLE_APP_PASSWORD: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_APP_PASSWORD || '' }}
+      CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Verify the tag matches the workspace version
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           if [ "v$version" != "$RELEASE_TAG" ]; then
@@ -168,7 +166,7 @@ jobs:
   publish:
     name: Publish GitHub release
     needs: build
-    if: ${{ always() && needs.build.result != 'cancelled' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ always() && needs.build.result != 'cancelled' }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
