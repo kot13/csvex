@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-12
+
+### Changed
+
+- Faster CI and macOS release builds with the official DuckDB v2.0.1 library
+  pinned by SHA-256. Each DMG includes the signed library for its architecture.
+- Release checks mount the Apple Silicon and Intel DMGs, verify the signatures,
+  and launch the packaged executable.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
