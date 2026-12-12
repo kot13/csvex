@@ -23,7 +23,6 @@ jobs:
     name: Format, lint and test
     runs-on: macos-15
     env:
-      DUCKDB_LIB_DIR: ${{ runner.temp }}/duckdb-v2.0.1
       DUCKDB_NO_PKG_CONFIG: "1"
     steps:
       - uses: actions/checkout@v4
@@ -36,20 +35,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-arm64-duckdb-v2.0.1
-          cache-directories: ${{ env.DUCKDB_LIB_DIR }}
+          cache-directories: ${{ runner.temp }}/duckdb-v2.0.1
 
       - name: Install DuckDB v2.0.1
         shell: bash
         run: |
-          if [[ -f "$DUCKDB_LIB_DIR/libduckdb.dylib" ]]; then
+          duckdb_dir="$RUNNER_TEMP/duckdb-v2.0.1"
+          echo "DUCKDB_LIB_DIR=$duckdb_dir" >> "$GITHUB_ENV"
+          if [[ -f "$duckdb_dir/libduckdb.dylib" ]]; then
             exit 0
           fi
           archive="$RUNNER_TEMP/duckdb-v2.0.1.tar.gz"
           curl --fail --silent --show-error --location --retry 3 --output "$archive" \
             https://install.duckdb.org/v2.0.1/duckdb-shared-libs-osx-universal.tar.gz
           echo "9a4be5a2a31ad5bb8c92bf37f18d59b9c10a79b392d7848cabd6eb2e05837449  $archive" | shasum -a 256 --check
-          mkdir -p "$DUCKDB_LIB_DIR"
-          tar -xzf "$archive" -C "$DUCKDB_LIB_DIR"
+          mkdir -p "$duckdb_dir"
+          tar -xzf "$archive" -C "$duckdb_dir"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
