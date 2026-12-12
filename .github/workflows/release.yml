@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref_type == 'branch' && github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -134,7 +134,8 @@ jobs:
           app="$mount_dir/CSV Explorer.app"
           library="$app/Contents/Frameworks/libduckdb.dylib"
           executable="$app/Contents/MacOS/csv-explorer"
-          lipo -verify_arch "$RELEASE_ARCH" "$library"
+          [[ "$(lipo "$library" -archs)" == "$RELEASE_ARCH" ]]
+          lipo "$executable" -verify_arch "$RELEASE_ARCH"
           otool -L "$executable" | grep '@rpath/libduckdb.dylib'
           codesign --verify --deep --strict --verbose=2 "$app"
           env -i "$executable" --help
