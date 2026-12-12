@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/ci-prebuilt-duckdb]
   pull_request:
   workflow_dispatch:
 
@@ -22,6 +22,9 @@ jobs:
   check:
     name: Format, lint and test
     runs-on: macos-15
+    env:
+      DUCKDB_LIB_DIR: ${{ runner.temp }}/duckdb-v2.0.1
+      DUCKDB_NO_PKG_CONFIG: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -32,26 +35,41 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-arm64
+          shared-key: ci-arm64-duckdb-v2.0.1
+          cache-directories: ${{ env.DUCKDB_LIB_DIR }}
+
+      - name: Install DuckDB v2.0.1
+        shell: bash
+        run: |
+          if [[ -f "$DUCKDB_LIB_DIR/libduckdb.dylib" ]]; then
+            exit 0
+          fi
+          archive="$RUNNER_TEMP/duckdb-v2.0.1.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://install.duckdb.org/v2.0.1/duckdb-shared-libs-osx-universal.tar.gz
+          echo "9a4be5a2a31ad5bb8c92bf37f18d59b9c10a79b392d7848cabd6eb2e05837449  $archive" | shasum -a 256 --check
+          mkdir -p "$DUCKDB_LIB_DIR"
+          tar -xzf "$archive" -C "$DUCKDB_LIB_DIR"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace --no-default-features
 
       - name: MCP has no DuckDB dependency
         run: |
-          if cargo tree -p csvx-mcp -e normal | grep -E 'csvx-engine|duckdb'; then
+          if cargo tree --locked -p csvx-mcp -e normal | grep -E 'csvx-engine|duckdb'; then
             echo "csvx-mcp must not depend on csvx-engine or duckdb" >&2
             exit 1
           fi
 
       - name: Bundle smoke test
         run: |
-          cargo build -p csvx-app
-          cargo run -p xtask -- bundle --debug --no-dmg
+          cargo build --locked -p csvx-app --no-default-features
+          otool -L target/debug/csv-explorer | grep -E "libduckdb[.]dylib"
+          cargo run --locked -p xtask -- bundle --debug --no-dmg
           test -f "dist/CSV Explorer.app/Contents/Resources/skills/duckdb-sql/SKILL.md"

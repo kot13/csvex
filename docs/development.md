@@ -63,6 +63,10 @@ free of DuckDB:
 
 The [CI workflow](../.github/workflows/ci.yml) runs the workspace checks and a
 debug bundle smoke test on macOS for pull requests and pushes to `main`.
+CI passes `--no-default-features` and uses `DUCKDB_LIB_DIR` to link the official
+DuckDB v2.0.1 library. The workflow verifies the archive checksum on download.
+The default `bundled-duckdb` feature builds DuckDB for local development
+and release DMGs.
 The [spec index](specs/README.md) points to feature-specific tests and manual
 checks. See the [release guide](releasing.md) for distribution builds.
 

@@ -10,7 +10,7 @@ license = "MIT"
 
 [workspace.dependencies]
 gpui-kit = { version = "=0.13.0", features = ["tree-sitter-sql"] }
-duckdb = { version = "~1.20001.0", features = ["bundled"] }
+duckdb = "~1.20001.0"
 rust-i18n = "4.2"
 sys-locale = "0.3"
 rfd = "0.15"
