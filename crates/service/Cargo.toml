@@ -5,8 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["bundled-duckdb"]
+bundled-duckdb = ["csvx-engine/bundled-duckdb"]
+
 [dependencies]
-csvx-engine = { path = "../engine" }
+csvx-engine = { path = "../engine", default-features = false }
 csvx-ipc = { path = "../ipc" }
 directories.workspace = true
 pollster = "0.4"

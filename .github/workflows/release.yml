@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: [codex/release-prebuilt-duckdb]
   workflow_dispatch:
     inputs:
       tag:
@@ -11,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
@@ -38,18 +39,19 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
       BUILD_NUMBER: ${{ github.run_number }}
-      CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      CODESIGN_IDENTITY: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_SIGNING_IDENTITY || '' }}
+      APPLE_CERTIFICATE_P12: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_CERTIFICATE_P12 || '' }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+      APPLE_ID: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_ID || '' }}
+      APPLE_TEAM_ID: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_TEAM_ID || '' }}
+      APPLE_APP_PASSWORD: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_APP_PASSWORD || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Verify the tag matches the workspace version
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           if [ "v$version" != "$RELEASE_TAG" ]; then
@@ -61,15 +63,39 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Select DuckDB build
+        id: duckdb
+        run: |
+          # Older tags only support building DuckDB from source.
+          if [[ -f .github/scripts/install-release-duckdb.sh ]]; then
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+            echo "cargo-flags=--no-default-features" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-${{ matrix.arch }}
+          shared-key: release-${{ matrix.arch }}${{ steps.duckdb.outputs.prebuilt == 'true' && '-duckdb-v2.0.1' || '' }}
+          cache-directories: ${{ steps.duckdb.outputs.prebuilt == 'true' && format('{0}/duckdb-v2.0.1', runner.temp) || '' }}
 
-      - name: Test
-        run: cargo test -p csvx-engine
+      - name: Install DuckDB v2.0.1
+        if: steps.duckdb.outputs.prebuilt == 'true'
+        shell: bash
+        run: bash .github/scripts/install-release-duckdb.sh
+
+      - name: Test release targets
+        # Select both packages to reuse the app's dependency graph.
+        env:
+          DUCKDB_FEATURES: ${{ steps.duckdb.outputs.cargo-flags }}
+        run: cargo test --locked --release -p csvx-engine -p csvx-app $DUCKDB_FEATURES
 
       - name: Build release binary
-        run: cargo build --release -p csvx-app
+        run: |
+          if [[ -n "${DUCKDB_LIB_DIR:-}" ]]; then
+            cargo rustc --locked --release -p csvx-app --no-default-features -- \
+              -C link-arg=-Wl,-rpath,@executable_path/../Frameworks
+          else
+            cargo build --locked --release -p csvx-app
+          fi
 
       - name: Import Developer ID certificate
         if: env.APPLE_CERTIFICATE_P12 != ''
@@ -88,7 +114,30 @@ jobs:
           rm -f "$RUNNER_TEMP/certificate.p12"
 
       - name: Build DMG
-        run: cargo run -p xtask -- bundle
+        run: |
+          if [[ -n "${DUCKDB_LIB_DIR:-}" ]]; then
+            cargo run --locked -p xtask -- bundle --duckdb-library "$DUCKDB_LIB_DIR/libduckdb.dylib"
+          else
+            cargo run --locked -p xtask -- bundle
+          fi
+
+      - name: Verify packaged app
+        if: steps.duckdb.outputs.prebuilt == 'true'
+        shell: bash
+        env:
+          RELEASE_ARCH: ${{ matrix.arch }}
+        run: |
+          images=(dist/CSV-Explorer-*-"$RELEASE_ARCH".dmg)
+          mount_dir=$(mktemp -d "$RUNNER_TEMP/csvx-dmg.XXXXXX")
+          hdiutil attach "${images[0]}" -nobrowse -readonly -mountpoint "$mount_dir"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          app="$mount_dir/CSV Explorer.app"
+          library="$app/Contents/Frameworks/libduckdb.dylib"
+          executable="$app/Contents/MacOS/csv-explorer"
+          lipo -verify_arch "$RELEASE_ARCH" "$library"
+          otool -L "$executable" | grep '@rpath/libduckdb.dylib'
+          codesign --verify --deep --strict --verbose=2 "$app"
+          env -i "$executable" --help
 
       - name: Notarize DMG
         if: env.APPLE_CERTIFICATE_P12 != '' && env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_PASSWORD != ''
@@ -118,7 +167,9 @@ jobs:
   publish:
     name: Publish GitHub release
     needs: build
-    if: ${{ always() && needs.build.result != 'cancelled' }}
+    if: ${{ always() && needs.build.result != 'cancelled' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

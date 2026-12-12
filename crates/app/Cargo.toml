@@ -9,9 +9,13 @@ license.workspace = true
 name = "csv-explorer"
 path = "src/main.rs"
 
+[features]
+default = ["bundled-duckdb"]
+bundled-duckdb = ["csvx-ui/bundled-duckdb"]
+
 [dependencies]
 csvx-mcp = { path = "../mcp" }
-csvx-ui = { path = "../ui" }
+csvx-ui = { path = "../ui", default-features = false }
 gpui-kit.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

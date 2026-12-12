@@ -1,4 +1,6 @@
 use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const APP_NAME: &str = "CSV Explorer";
 const BUNDLE_ID: &str = "dev.csvx.csv-explorer";
@@ -24,18 +26,24 @@ fn main() {
         Some("bundle") => {
             let mut debug = false;
             let mut dmg = true;
-            for arg in args {
+            let mut duckdb_library = None;
+            while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--debug" => debug = true,
                     "--no-dmg" => dmg = false,
+                    "--duckdb-library" => {
+                        duckdb_library = Some(PathBuf::from(
+                            args.next().expect("expected DuckDB library path"),
+                        ));
+                    }
                     other => panic!("unknown argument: {other}"),
                 }
             }
-            bundle(debug, dmg);
+            bundle(debug, dmg, duckdb_library.as_deref());
         }
         None | Some("help") => {
             println!("usage: xtask gen [--rows N] [--cols N] [--out PATH]");
-            println!("       xtask bundle [--debug] [--no-dmg]");
+            println!("       xtask bundle [--debug] [--no-dmg] [--duckdb-library PATH]");
         }
         Some(other) => panic!("unknown command: {other}"),
     }
@@ -67,9 +75,8 @@ fn generate(rows: usize, cols: usize, out: &str) {
     println!("wrote {rows} rows x {cols} columns to {out}");
 }
 
-fn bundle(debug: bool, create_dmg: bool) {
+fn bundle(debug: bool, create_dmg: bool, duckdb_library: Option<&Path>) {
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
 
     let profile = if debug { "debug" } else { "release" };
     let binary = std::path::PathBuf::from(format!("target/{profile}/csv-explorer"));
@@ -143,18 +150,28 @@ fn bundle(debug: bool, create_dmg: bool) {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "-".to_string());
-    let mut codesign = Command::new("codesign");
-    codesign.args(["--force", "--sign"]).arg(&identity);
-    if identity != "-" {
-        codesign.args(["--options", "runtime", "--timestamp"]);
+    if let Some(source) = duckdb_library {
+        let frameworks = contents.join("Frameworks");
+        std::fs::create_dir_all(&frameworks).expect("create Frameworks dir");
+        let library = frameworks.join("libduckdb.dylib");
+        let status = Command::new("lipo")
+            .arg(source)
+            .args(["-thin", arch_label(), "-output"])
+            .arg(&library)
+            .status()
+            .expect("run lipo for DuckDB");
+        assert!(
+            status.success(),
+            "extract the DuckDB slice from {}",
+            source.display()
+        );
+        let license = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/DuckDB-LICENSE.txt");
+        std::fs::copy(license, resources.join("DuckDB-LICENSE.txt")).expect("copy DuckDB license");
+        sign(&library, &identity);
     }
-    codesign.arg(&app);
-    let status = codesign.status().expect("run codesign");
-    if !status.success() {
-        panic!("codesign failed with identity {identity:?}");
-    }
+    sign(&app, &identity);
     let status = Command::new("codesign")
-        .args(["--verify", "--strict", "--verbose=2"])
+        .args(["--verify", "--deep", "--strict", "--verbose=2"])
         .arg(&app)
         .status()
         .expect("verify codesign");
@@ -218,6 +235,16 @@ fn bundle(debug: bool, create_dmg: bool) {
     }
 }
 
+fn sign(path: &Path, identity: &str) {
+    let mut codesign = Command::new("codesign");
+    codesign.args(["--force", "--sign", identity]);
+    if identity != "-" {
+        codesign.args(["--options", "runtime", "--timestamp"]);
+    }
+    let status = codesign.arg(path).status().expect("run codesign");
+    assert!(status.success(), "codesign failed for {}", path.display());
+}
+
 fn arch_label() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -232,8 +259,6 @@ fn dmg_name(debug: bool) -> String {
 }
 
 fn bundle_icon(destination: &std::path::Path) {
-    use std::process::Command;
-
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/csv-explorer.png");
     let scratch = tempfile::tempdir().expect("create icon build directory");

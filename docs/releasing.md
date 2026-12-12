@@ -17,9 +17,14 @@
    ```
 
 The [release workflow](../.github/workflows/release.yml) validates the tag
-against the workspace version, runs the engine tests, and builds DMGs on
-macOS for Apple Silicon and Intel. It publishes the available DMGs and
-`SHA256SUMS` to GitHub Releases. Re-running it updates the existing release.
+against the workspace version, tests the engine and application targets in the
+release profile, and builds DMGs on macOS for Apple Silicon and Intel. It
+downloads the official DuckDB v2.0.1 library, verifies its SHA-256, and signs the
+architecture-specific library inside each app bundle. The workflow mounts each
+DMG and runs the packaged executable without build-time library paths. Historical
+tags use the DuckDB build supported by their checkout. The workflow publishes
+the available DMGs and `SHA256SUMS` to GitHub Releases.
+Re-running it updates the existing release.
 
 GitHub release notes combine installation instructions with the changelog
 section for the tag. A missing file, missing section, or empty section stops
