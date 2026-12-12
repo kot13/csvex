@@ -204,9 +204,35 @@ fn bundle(debug: bool, create_dmg: bool, duckdb_library: Option<&Path>) {
     std::os::unix::fs::symlink("/Applications", staging.path().join("Applications"))
         .expect("link /Applications in the DMG");
 
+    // Leave room for filesystem metadata. hdiutil's automatic estimate can
+    // fill the image before the staged library has been copied.
+    let usage = Command::new("du")
+        .args(["-A", "-sk"])
+        .arg(staging.path())
+        .output()
+        .expect("measure DMG staging directory");
+    assert!(
+        usage.status.success(),
+        "du failed for {}",
+        staging.path().display()
+    );
+    let payload_kib: u64 = String::from_utf8_lossy(&usage.stdout)
+        .split_whitespace()
+        .next()
+        .expect("staging size in KiB")
+        .parse()
+        .expect("numeric staging size in KiB");
+    let volume_size = format!("{}m", payload_kib.div_ceil(1024) + 64);
     let volume = format!("{APP_NAME} {VERSION}");
     let status = Command::new("hdiutil")
-        .args(["create", "-volname", &volume, "-srcfolder"])
+        .args([
+            "create",
+            "-size",
+            &volume_size,
+            "-volname",
+            &volume,
+            "-srcfolder",
+        ])
         .arg(staging.path())
         .args(["-ov", "-format", "UDZO"])
         .arg(&dmg)
