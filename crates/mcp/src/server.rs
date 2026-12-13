@@ -15,7 +15,7 @@ use rmcp::model::{
 use rmcp::schemars::JsonSchema;
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::client::{ClientError, IpcClient};
@@ -89,6 +89,132 @@ struct DescribeDatasetArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ProfileColumnArgs {
+    /// Dataset or result id from list_datasets or get_active_dataset.
+    dataset_id: String,
+    /// Exact column name from the dataset schema.
+    column: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RunAnalysisArgs {
+    /// Dataset or result id from list_datasets or get_active_dataset.
+    dataset_id: String,
+    /// Analysis definition. You can reuse the analytics field from get_active_dataset or get_saved_view.
+    query: AnalysisQueryArgs,
+}
+
+// Match the engine's serialized AnalyticsQuery without linking its crate into MCP.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AnalysisQueryArgs {
+    /// Up to 32 grouping columns. Supply at least one grouping column or aggregate.
+    #[serde(default)]
+    #[schemars(length(max = 32))]
+    group_by: Vec<String>,
+    /// Up to 32 aggregates. With no grouping columns, returns a single aggregate row.
+    #[serde(default)]
+    #[schemars(length(max = 32))]
+    aggregates: Vec<AggregateArgs>,
+    /// Filters and quick search applied before grouping. Omit for the entire dataset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<AnalysisSourceArgs>,
+    /// Sort the analysis by a grouping column or aggregate alias.
+    #[serde(default)]
+    sort: Option<AnalysisSortArgs>,
+    /// Maximum output rows. Defaults to 1,000.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 100000))]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AggregateArgs {
+    function: AggregateFunction,
+    /// Required except for count. Omit or leave empty for COUNT(*).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    column: Option<String>,
+    /// Output column name. Omit to derive it from the function and input column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum AggregateFunction {
+    Count,
+    CountDistinct,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AnalysisSourceArgs {
+    #[serde(default)]
+    filters: Vec<AnalysisFilterArgs>,
+    /// Case-insensitive quick search across dataset columns.
+    #[serde(default)]
+    search: String,
+    /// Grid sort, accepted for compatibility with saved queries. Use query.sort to order groups.
+    #[serde(default)]
+    sort: Option<AnalysisSortArgs>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AnalysisFilterArgs {
+    /// Exact column name. An empty name applies a contains filter across columns.
+    column: String,
+    op: AnalysisFilterOp,
+    /// Filter value as text. Use an empty string for is_null and is_not_null.
+    value: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum AnalysisFilterOp {
+    Eq,
+    NotEq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Contains,
+    StartsWith,
+    EndsWith,
+    IsNull,
+    IsNotNull,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AnalysisSortArgs {
+    column: String,
+    #[serde(default)]
+    descending: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListSavedViewsArgs {
+    /// Zero-based offset. Use next_offset from the previous page.
+    #[serde(default)]
+    offset: Option<usize>,
+    /// Views per page (1–200). Defaults to 50.
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GetSavedViewArgs {
+    /// View id returned by list_saved_views.
+    view_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct PreviewRowsArgs {
     /// Dataset id from list_datasets.
     dataset_id: String,
@@ -111,7 +237,7 @@ struct ExecuteSqlArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetResultArgs {
-    /// Result id returned by execute_sql.
+    /// Result id returned by execute_sql or run_analysis.
     result_id: String,
     /// Zero-based row offset.
     #[serde(default)]
@@ -123,7 +249,7 @@ struct GetResultArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct OpenResultTabArgs {
-    /// Result id returned by execute_sql.
+    /// Result id returned by execute_sql or run_analysis.
     result_id: String,
 }
 
@@ -174,7 +300,7 @@ impl CsvExplorerMcp {
     }
 
     #[tool(
-        description = "Return the dataset tab the user is currently looking at: dataset id, kind, schema, row counts, active filters, sort, and a ready-to-use SQL view of the filtered/sorted slice. Call this when the user says 'this tab', 'current view', or 'this slice'.",
+        description = "Return the active dataset tab: id, schema, row counts, filters, quick search, sort, analysis definition, and SQL for the current slice. Call this when the user says 'this tab', 'current view', or 'this slice'.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -246,6 +372,118 @@ impl CsvExplorerMcp {
                     format!("Dataset {title}: {rows} rows, {columns} columns."),
                 )
             }
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Profile a single column over its entire dataset or result. Returns exact null and non-null counts, up to 10 frequent values including NULL, and a histogram for numeric columns. Can scan large datasets.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn profile_column(
+        &self,
+        Parameters(args): Parameters<ProfileColumnArgs>,
+    ) -> CallToolResult {
+        let params = csvx_ipc::ProfileColumnParams {
+            dataset_id: args.dataset_id,
+            column: args.column,
+        };
+        match self
+            .call(csvx_ipc::methods::DATASETS_PROFILE_COLUMN, &params)
+            .await
+        {
+            Ok(value) => {
+                let rows = value["rows"].as_u64().unwrap_or(0);
+                let nulls = value["nulls"].as_u64().unwrap_or(0);
+                Self::success(
+                    value,
+                    format!("Profiled {}: {rows} rows, {nulls} NULLs.", params.column),
+                )
+            }
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Group and aggregate a dataset with the same structured query as the Analysis panel. Applies source filters and quick search before grouping. Creates a temporary result and returns its id, SQL, metadata and sample. If limit_reached is true, the result may have omitted groups. Use get_result or open_result_tab with the result id.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn run_analysis(&self, Parameters(args): Parameters<RunAnalysisArgs>) -> CallToolResult {
+        let params = csvx_ipc::RunAnalysisParams {
+            dataset_id: args.dataset_id,
+            query: args.query,
+        };
+        match self.call(csvx_ipc::methods::ANALYSIS_RUN, &params).await {
+            Ok(value) => {
+                let result = value["result_id"].as_str().unwrap_or_default();
+                let rows = value["row_count"].as_u64().unwrap_or(0);
+                let limit = if value["limit_reached"].as_bool() == Some(true) {
+                    " (at the requested row limit)"
+                } else {
+                    ""
+                };
+                let summary = format!("Analysis {result}: {rows} rows{limit}.");
+                Self::success(value, summary)
+            }
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "List saved dataset views and named SQL queries from the CSV Explorer library. Returns view ids and titles. Use get_saved_view for a definition.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn list_saved_views(
+        &self,
+        Parameters(args): Parameters<ListSavedViewsArgs>,
+    ) -> CallToolResult {
+        let params = csvx_ipc::ListSavedViewsParams {
+            offset: args.offset,
+            limit: args.limit,
+        };
+        match self.call(csvx_ipc::methods::VIEWS_LIST, &params).await {
+            Ok(value) => {
+                let count = value["views"].as_array().map_or(0, Vec::len);
+                let total = value["total"].as_u64().unwrap_or(count as u64);
+                Self::success(
+                    value,
+                    format!("Listed {count} of {total} saved views and queries."),
+                )
+            }
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Read a saved view by id. Dataset views return selected columns, filters, search, sort and any analysis definition. Named SQL queries return their stored SQL text. This tool only reads the definition.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn get_saved_view(
+        &self,
+        Parameters(args): Parameters<GetSavedViewArgs>,
+    ) -> CallToolResult {
+        let params = csvx_ipc::GetSavedViewParams {
+            view_id: args.view_id,
+        };
+        match self.call(csvx_ipc::methods::VIEWS_GET, &params).await {
+            Ok(value) => Self::success(value, format!("Read saved view {}.", params.view_id)),
             Err(error) => Self::failure(error),
         }
     }
@@ -533,7 +771,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_nine_tools_and_resources() {
+    fn exposes_thirteen_tools_and_resources() {
         let server = CsvExplorerMcp::new(Arc::new(IpcClient::new()), None);
         let names = server
             .tool_router
@@ -545,6 +783,10 @@ mod tests {
             "get_active_dataset",
             "list_datasets",
             "describe_dataset",
+            "profile_column",
+            "run_analysis",
+            "list_saved_views",
+            "get_saved_view",
             "preview_rows",
             "execute_sql",
             "get_result",
@@ -557,11 +799,33 @@ mod tests {
                 "missing {expected}"
             );
         }
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 13);
 
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
         assert!(info.capabilities.resources.is_some());
         assert!(!info.capabilities.supports_skills());
+    }
+
+    #[test]
+    fn analysis_arguments_preserve_scope_and_allow_an_optional_count_column() {
+        let args: RunAnalysisArgs = serde_json::from_value(json!({
+            "dataset_id": "ds_orders",
+            "query": {
+                "group_by": ["region"],
+                "aggregates": [{"function": "count"}],
+                "source": {"search": "wholesale"},
+                "sort": {"column": "count", "descending": true}
+            }
+        }))
+        .expect("analysis arguments");
+        let params = csvx_ipc::RunAnalysisParams {
+            dataset_id: args.dataset_id,
+            query: args.query,
+        };
+        let value = serde_json::to_value(params).expect("wire parameters");
+        assert_eq!(value["query"]["source"]["search"], "wholesale");
+        assert_eq!(value["query"]["aggregates"], json!([{"function": "count"}]));
+        assert_eq!(value["query"]["sort"]["descending"], true);
     }
 }

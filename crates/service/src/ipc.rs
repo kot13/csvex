@@ -8,16 +8,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use csvx_engine::{EngineError, ResultTable};
+use csvx_engine::{AnalyticsQuery, EngineError, ResultTable};
 use csvx_ipc::{
-    DescribeDatasetParams, ExecuteSqlParams, ExportCsvParams, GetResultParams, HelloParams,
-    HelloResult, IpcError, Limits, ListDatasetsParams, OpenResultTabParams, PROTOCOL_VERSION,
-    PreviewRowsParams, ReleaseResultParams, Request, Response, codes, methods,
+    DescribeDatasetParams, ExecuteSqlParams, ExportCsvParams, GetResultParams, GetSavedViewParams,
+    HelloParams, HelloResult, IpcError, Limits, ListDatasetsParams, ListSavedViewsParams,
+    OpenResultTabParams, PROTOCOL_VERSION, PreviewRowsParams, ProfileColumnParams,
+    ReleaseResultParams, Request, Response, RunAnalysisParams, codes, methods,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{ActiveDatasetContext, QueryService, ResultSource, ServiceError};
+use crate::{
+    ActiveDatasetContext, ColumnDetail, MAX_CELL_CHARS, QueryService, ResultSource,
+    SavedViewDetails, SavedViewPage, ServiceError, SqlOutcome,
+};
 
 const MAX_CONNECTIONS: usize = 8;
 
@@ -28,7 +32,7 @@ pub struct TabInfo {
     pub tab_title: String,
 }
 
-/// Runs on a background thread and asks the GUI to show a result tab.
+/// Runs on a background thread and requests actions or snapshots from the GUI.
 pub trait TabHost: Send + Sync {
     fn open_result(
         &self,
@@ -39,6 +43,45 @@ pub trait TabHost: Send + Sync {
 
     /// Snapshot of the dataset tab the user is looking at, if any.
     fn active_dataset(&self) -> Result<Option<ActiveDatasetContext>, ServiceError>;
+
+    fn list_saved_views(&self, offset: usize, limit: usize) -> Result<SavedViewPage, ServiceError>;
+
+    fn get_saved_view(&self, view_id: &str) -> Result<SavedViewDetails, ServiceError>;
+}
+
+#[derive(Serialize)]
+struct ColumnProfileResponse {
+    #[serde(flatten)]
+    profile: ColumnDetail,
+    values_truncated: bool,
+}
+
+impl From<ColumnDetail> for ColumnProfileResponse {
+    fn from(mut profile: ColumnDetail) -> Self {
+        let mut values_truncated = false;
+        for value in profile
+            .top_values
+            .iter_mut()
+            .filter_map(|row| row.value.as_mut())
+        {
+            if let Some((end, _)) = value.char_indices().nth(MAX_CELL_CHARS) {
+                value.truncate(end);
+                values_truncated = true;
+            }
+        }
+        Self {
+            profile,
+            values_truncated,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AnalysisResponse {
+    #[serde(flatten)]
+    outcome: SqlOutcome,
+    limit: u32,
+    limit_reached: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -233,6 +276,8 @@ fn handle_request(query: &QueryService, host: &Arc<dyn TabHost>, request: Reques
                         "results".into(),
                         "export".into(),
                         "open_tab".into(),
+                        "analytics".into(),
+                        "saved_views".into(),
                     ],
                     limits: Limits::default(),
                 },
@@ -268,6 +313,68 @@ fn handle_request(query: &QueryService, host: &Arc<dyn TabHost>, request: Reques
             Ok(None) => ok(id, &json!({ "active": null })),
             Err(error) => service_error_response(id, error),
         },
+        methods::DATASETS_PROFILE_COLUMN => {
+            let params = match decode::<ProfileColumnParams>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            match pollster::block_on(query.profile_column(&params.dataset_id, &params.column)) {
+                Ok(profile) => ok(id, &ColumnProfileResponse::from(profile)),
+                Err(error) => service_error_response(id, error),
+            }
+        }
+        methods::ANALYSIS_RUN => {
+            let params = match decode::<RunAnalysisParams<AnalyticsQuery>>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            let limit = params.query.limit();
+            if params
+                .query
+                .limit
+                .is_some_and(|requested| requested != limit)
+            {
+                return service_error_response(
+                    id,
+                    ServiceError::InvalidInput(format!(
+                        "analysis limit must be between 1 and {}",
+                        csvx_engine::analytics::MAX_LIMIT
+                    )),
+                );
+            }
+            match pollster::block_on(query.run_analytics(&params.dataset_id, &params.query, "")) {
+                Ok(outcome) => ok(
+                    id,
+                    &AnalysisResponse {
+                        limit_reached: outcome.row_count == u64::from(limit),
+                        outcome,
+                        limit,
+                    },
+                ),
+                Err(error) => service_error_response(id, error),
+            }
+        }
+        methods::VIEWS_LIST => {
+            let params = match decode::<ListSavedViewsParams>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            let limit = params.limit.unwrap_or(50).clamp(1, 200);
+            match host.list_saved_views(params.offset.unwrap_or(0), limit) {
+                Ok(views) => ok(id, &views),
+                Err(error) => service_error_response(id, error),
+            }
+        }
+        methods::VIEWS_GET => {
+            let params = match decode::<GetSavedViewParams>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            match host.get_saved_view(&params.view_id) {
+                Ok(view) => ok(id, &view),
+                Err(error) => service_error_response(id, error),
+            }
+        }
         methods::DATASETS_PREVIEW => {
             let params = match decode::<PreviewRowsParams>(id, request.params) {
                 Ok(params) => params,
@@ -385,6 +492,10 @@ fn service_error_response(id: u64, error: ServiceError) -> Response {
             codes::RESULT_NOT_FOUND,
             format!("result not found: {result}"),
         ),
+        ServiceError::ViewNotFound(view) => (
+            codes::VIEW_NOT_FOUND,
+            format!("saved view not found: {view}"),
+        ),
         ServiceError::ResultTooLarge { rows, max_rows } => (
             codes::RESULT_TOO_LARGE,
             format!("result too large: {rows} rows (max {max_rows})"),
@@ -395,7 +506,10 @@ fn service_error_response(id: u64, error: ServiceError) -> Response {
             codes::SQL_NOT_ALLOWED,
             "only read-only SQL is allowed".into(),
         ),
-        ServiceError::InvalidInput(message) => (codes::INVALID_PARAMS, message),
+        ServiceError::InvalidInput(message)
+        | ServiceError::Engine(EngineError::InvalidInput(message)) => {
+            (codes::INVALID_PARAMS, message)
+        }
         ServiceError::Export(message) => (codes::EXPORT_FAILED, message),
         ServiceError::TabUnavailable => (codes::TAB_UNAVAILABLE, "tab is unavailable".into()),
         ServiceError::Engine(EngineError::Cancelled) => {

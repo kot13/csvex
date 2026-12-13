@@ -1,4 +1,4 @@
-use csvx_engine::{ColumnSpec, Filter, SortKey};
+use csvx_engine::{AnalyticsQuery, ColumnSpec, Filter, SortKey};
 use serde::{Deserialize, Serialize};
 
 pub type DatasetId = String;
@@ -16,6 +16,7 @@ pub enum DatasetKind {
 pub enum ResultSource {
     Console,
     Mcp,
+    Analysis,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +41,11 @@ pub struct ActiveDatasetContext {
     pub row_count: u64,
     pub filtered_rows: u64,
     pub filters: Vec<Filter>,
+    #[serde(default)]
+    pub search: String,
     pub sort: Option<SortKey>,
+    #[serde(default)]
+    pub analytics: Option<AnalyticsQuery>,
     /// Ready-to-use SQL for the current filtered and sorted slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_sql: Option<String>,
@@ -141,6 +146,68 @@ pub struct ExportInfo {
     pub rows: u64,
     pub bytes: u64,
     pub truncated: bool,
+}
+
+/// Summary statistics for one column, parsed from DuckDB `SUMMARIZE`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ColumnProfile {
+    pub name: String,
+    pub duck_type: String,
+    pub rows: u64,
+    pub non_null: u64,
+    pub nulls: u64,
+    pub null_percentage: f64,
+    pub approx_unique: Option<u64>,
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub avg: Option<String>,
+    pub std: Option<String>,
+    pub q25: Option<String>,
+    pub q50: Option<String>,
+    pub q75: Option<String>,
+}
+
+/// Column summaries for every column of one dataset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetProfile {
+    pub dataset_id: DatasetId,
+    pub title: String,
+    pub rows: u64,
+    pub columns: Vec<ColumnProfile>,
+    pub error: Option<String>,
+}
+
+/// One frequent value and how many rows contain it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileValue {
+    pub value: Option<String>,
+    pub count: u64,
+}
+
+/// One equal-width histogram bucket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistogramBin {
+    pub lower: f64,
+    pub upper: f64,
+    pub count: u64,
+}
+
+/// Frequent values and a numeric histogram for one column.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnDetail {
+    pub dataset_id: DatasetId,
+    pub column: String,
+    pub duck_type: String,
+    /// Exact row count, including rows where the column is `NULL`.
+    pub rows: u64,
+    /// Exact count of non-null values.
+    pub non_null: u64,
+    /// Exact count of `NULL` values.
+    pub nulls: u64,
+    pub bins: u32,
+    pub top_values: Vec<ProfileValue>,
+    pub histogram: Vec<HistogramBin>,
+    pub histogram_error: Option<String>,
 }
 
 pub const MAX_PREVIEW_ROWS: u32 = 200;

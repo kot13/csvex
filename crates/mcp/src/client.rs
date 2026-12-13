@@ -34,6 +34,7 @@ impl ClientError {
                 csvx_ipc::codes::MCP_DISABLED => "mcp_disabled",
                 csvx_ipc::codes::DATASET_NOT_FOUND => "dataset_not_found",
                 csvx_ipc::codes::RESULT_NOT_FOUND => "result_not_found",
+                csvx_ipc::codes::VIEW_NOT_FOUND => "view_not_found",
                 csvx_ipc::codes::RESULT_TOO_LARGE => "result_too_large",
                 csvx_ipc::codes::EXPORT_DENIED | csvx_ipc::codes::EXPORT_FAILED => "export_failed",
                 csvx_ipc::codes::QUERY_CANCELLED => "query_cancelled",
@@ -62,6 +63,10 @@ impl ClientError {
                 code: csvx_ipc::codes::RESULT_NOT_FOUND,
                 ..
             } => "The result expired or was released. Run the query again.",
+            Self::Ipc {
+                code: csvx_ipc::codes::VIEW_NOT_FOUND,
+                ..
+            } => "Call list_saved_views and use a current view_id.",
             Self::Ipc {
                 code: csvx_ipc::codes::RESULT_TOO_LARGE,
                 ..

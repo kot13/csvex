@@ -130,6 +130,7 @@ impl Workspace {
                             query: GridQuery::default(),
                             filter_column: String::new(),
                             filter_value: String::new(),
+                            analytics: None,
                         };
                         let grid = cx.new(|cx| {
                             VirtualTable::new(
@@ -201,6 +202,7 @@ impl Workspace {
                             filter_column: String::new(),
                             filter_value: String::new(),
                             widths,
+                            analytics: None,
                         };
                         this.query.invalidate_catalog();
                         let index = this.add_table(tab, info.rows, None, window, cx);

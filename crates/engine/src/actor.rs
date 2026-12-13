@@ -616,7 +616,10 @@ impl Actor {
             return Err(EngineError::InvalidInput("empty query".into()));
         }
 
-        let mut stmt = self.conn.prepare(trimmed)?;
+        // `prepare` can itself raise the interrupt error for DDL/DML such as
+        // `CREATE TABLE ... AS SELECT`; map it like the execution paths so the
+        // UI sees a cancellation instead of a DuckDB error.
+        let mut stmt = self.conn.prepare(trimmed).map_err(map_query_error)?;
         if stmt.column_count() == 0 {
             drop(stmt);
             if let Err(error) = self.conn.execute_batch(trimmed) {
@@ -691,18 +694,22 @@ impl Actor {
             max_rows.saturating_add(1)
         );
         let result = (|| -> EngineResult<TableInfo> {
-            self.conn.execute_batch(&create)?;
-            let rows: u64 = self.conn.query_row(
-                &format!("SELECT COUNT(*) FROM {}", quote_ident(&table)),
-                [],
-                |row| row.get(0),
-            )?;
+            self.conn.execute_batch(&create).map_err(map_query_error)?;
+            let rows: u64 = self
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {}", quote_ident(&table)),
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(map_query_error)?;
             if rows > max_rows {
                 return Err(EngineError::ResultTooLarge { rows, max_rows });
             }
             let mut statement = self
                 .conn
-                .prepare(&format!("DESCRIBE SELECT * FROM {}", quote_ident(&table)))?;
+                .prepare(&format!("DESCRIBE SELECT * FROM {}", quote_ident(&table)))
+                .map_err(map_query_error)?;
             let columns = statement
                 .query_map([], |row| {
                     Ok(ColumnSpec {

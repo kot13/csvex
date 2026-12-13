@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
+### Added
+
+- Dataset tabs are split into Table, Details, and Analysis sections. Switching
+  sections keeps the grid scroll position, cell selection, filters, and the
+  analysis result. `⌘F` returns to Table and focuses the filter.
+- An Analysis section for grouping and aggregates without SQL: up to 32
+  grouping columns; `COUNT(*)`, `COUNT(DISTINCT)`, `SUM`, `AVG`, `MIN`, and
+  `MAX`; sort by a group or aggregate; the active filters and quick search are
+  applied before grouping. The section shows the generated SQL, warns when the
+  table filters changed after a run, and opens the result in its own tab.
+- A horizontal bar-chart preview of the first aggregate over the grouping
+  columns. Long labels are shortened on the axis and stay complete in the
+  tooltip.
+- A Details section with column profiles built on DuckDB `SUMMARIZE`: exact
+  missing counts, frequent values including `NULL`, quartiles, and 10-bin
+  histograms for numeric columns. Filtered totals come from the grid.
+- Named dataset views and saved SQL queries in `views.json`: filters, sorting,
+  the visible column set, and the analysis definition survive restarts and can
+  be reopened from the library.
+- MCP tools `profile_column`, `run_analysis`, `list_saved_views`, and
+  `get_saved_view` (thirteen tools in total). `get_active_dataset` now includes
+  quick search and the current analysis definition, and analysis results use
+  `source: "analysis"`.
+- MCP instructions point clients at `explore-dataset` for column profiling and
+  `duckdb-sql` for structured analysis or saved reports. The bundled skills
+  cover the new tools and `IPC` methods.
+
+### Changed
+
+- Analysis and saved-view SQL reuse the grid filter escaping, type casts, and
+  identifier quoting. Their results are ordinary temporary results, so
+  `get_result`, `open_result_tab`, `export_csv`, and `release_result` work
+  unchanged.
+- Cancelling `CREATE TABLE ... AS SELECT` now reports cancellation instead of a
+  DuckDB interrupt error.
+
 ## [0.2.1] - 2026-12-12
 
 ### Changed

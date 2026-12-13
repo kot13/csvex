@@ -7,21 +7,24 @@
 mod controller;
 mod dataset;
 mod ipc;
+mod profile;
 mod query;
 mod results;
+mod views;
 
 use csvx_engine::EngineError;
 use thiserror::Error;
 
 pub use controller::{McpController, McpStatus};
 pub use dataset::{
-    ActiveDatasetContext, ColumnDescription, DatasetDescription, DatasetId, DatasetKind,
-    DatasetPage, DatasetSummary, ExportInfo, MAX_CELL_CHARS, MAX_DESCRIBE_COLUMNS,
-    MAX_PAGE_COLUMNS, MAX_PREVIEW_ROWS, MAX_STATS_COLUMNS, ResultId, ResultPage, ResultSource,
-    RowPage, SampleRows, SqlOutcome,
+    ActiveDatasetContext, ColumnDescription, ColumnDetail, ColumnProfile, DatasetDescription,
+    DatasetId, DatasetKind, DatasetPage, DatasetProfile, DatasetSummary, ExportInfo, HistogramBin,
+    MAX_CELL_CHARS, MAX_DESCRIBE_COLUMNS, MAX_PAGE_COLUMNS, MAX_PREVIEW_ROWS, MAX_STATS_COLUMNS,
+    ProfileValue, ResultId, ResultPage, ResultSource, RowPage, SampleRows, SqlOutcome,
 };
 pub use ipc::{IpcServer, IpcStartError, TabHost, TabInfo};
 pub use query::{MAX_RESULT_ROWS, QueryService};
+pub use views::{SavedViewDetails, SavedViewKind, SavedViewPage, SavedViewSummary};
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -30,6 +33,9 @@ pub enum ServiceError {
 
     #[error("result not found: {0}")]
     ResultNotFound(String),
+
+    #[error("saved view not found: {0}")]
+    ViewNotFound(String),
 
     #[error("result too large: {rows} rows (max {max_rows})")]
     ResultTooLarge { rows: u64, max_rows: u64 },

@@ -4,17 +4,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use csvx_engine::analytics::{AnalyticsQuery, analytics_sql};
 use csvx_engine::sql::quote_ident;
+use csvx_engine::sql::{
+    PROFILE_BINS, PROFILE_TOP_VALUES, histogram_sql, null_count_sql, numeric_type, summarize_sql,
+    top_values_sql,
+};
 use csvx_engine::{
     ColumnSpec, EngineHandle, GridQuery, Page, ResultTable, SavedTable, Stats, TableInfo,
 };
 
 use crate::ServiceError;
 use crate::dataset::{
-    DatasetDescription, DatasetId, DatasetKind, DatasetPage, DatasetSummary, ExportInfo,
-    MAX_CELL_CHARS, MAX_DESCRIBE_COLUMNS, MAX_EXPORT_FILE_NAME, MAX_PAGE_COLUMNS, MAX_PREVIEW_ROWS,
-    MAX_STATS_COLUMNS, ResultPage, ResultSource, RowPage, SampleRows, SqlOutcome,
+    ColumnDetail, DatasetDescription, DatasetId, DatasetKind, DatasetPage, DatasetProfile,
+    DatasetSummary, ExportInfo, MAX_CELL_CHARS, MAX_DESCRIBE_COLUMNS, MAX_EXPORT_FILE_NAME,
+    MAX_PAGE_COLUMNS, MAX_PREVIEW_ROWS, MAX_STATS_COLUMNS, ResultPage, ResultSource, RowPage,
+    SampleRows, SqlOutcome,
 };
+use crate::profile::{parse_histogram, parse_null_count, parse_summarize, parse_top_values};
 use crate::results::{ResultEntry, ResultStore, now_ms, result_title};
 
 pub const MAX_RESULT_ROWS: u64 = 10_000_000;
@@ -448,6 +455,132 @@ impl QueryService {
             queued_ms: None,
             sample,
             message: None,
+        })
+    }
+
+    /// Runs a grouped analysis and keeps the result as a temporary dataset.
+    ///
+    /// The generated SQL is returned with the outcome so the UI can show it.
+    /// Like `execute_sql`, the statement is read-only on the workspace.
+    pub async fn run_analytics(
+        &self,
+        id: &str,
+        query: &AnalyticsQuery,
+        title: &str,
+    ) -> Result<SqlOutcome, ServiceError> {
+        let dataset = self.resolve(id).await?;
+        let sql = analytics_sql(id, dataset.columns(), query)?;
+        let started = Instant::now();
+        let table = self.engine.materialize_sql(&sql, MAX_RESULT_ROWS).await?;
+        let elapsed_ms = started.elapsed().as_millis();
+        let info = table.info.clone();
+        let sample = self.sample(&info).await;
+        let result_id = info.name.clone();
+        let title = if title.trim().is_empty() {
+            format!("{} · Σ", dataset.title())
+        } else {
+            title.to_string()
+        };
+        self.results
+            .lock()
+            .expect("results lock")
+            .insert(ResultEntry {
+                table,
+                sql: sql.clone(),
+                title,
+                created_at_ms: now_ms(),
+                source: ResultSource::Analysis,
+                truncated: false,
+                pinned: 0,
+            })?;
+        Ok(SqlOutcome {
+            ok: true,
+            result_id: Some(result_id),
+            sql,
+            columns: info.columns,
+            row_count: info.rows,
+            truncated: false,
+            elapsed_ms,
+            queued_ms: None,
+            sample,
+            message: None,
+        })
+    }
+
+    /// `SUMMARIZE` statistics for every column of a dataset.
+    pub async fn profile_dataset(&self, id: &str) -> Result<DatasetProfile, ServiceError> {
+        let dataset = self.resolve(id).await?;
+        if dataset.columns().is_empty() {
+            return Err(ServiceError::InvalidInput("dataset has no columns".into()));
+        }
+        let rows = dataset.row_count();
+        let result = self
+            .engine
+            .run_sql(summarize_sql(id), CAPTURE_LIMIT)
+            .await?;
+        let columns = parse_summarize(&result, rows).map_err(ServiceError::InvalidInput)?;
+        Ok(DatasetProfile {
+            dataset_id: id.to_string(),
+            title: dataset.title().to_string(),
+            rows,
+            columns,
+            error: None,
+        })
+    }
+
+    /// Frequent values and, for numeric columns, a histogram of one column.
+    pub async fn profile_column(
+        &self,
+        id: &str,
+        column: &str,
+    ) -> Result<ColumnDetail, ServiceError> {
+        let dataset = self.resolve(id).await?;
+        let spec = dataset
+            .columns()
+            .iter()
+            .find(|candidate| candidate.name == column)
+            .cloned()
+            .ok_or_else(|| ServiceError::InvalidInput(format!("unknown column: {column}")))?;
+        let counts = self
+            .engine
+            .run_sql(null_count_sql(id, &spec.name)?, CAPTURE_LIMIT)
+            .await?;
+        let (rows, non_null) = parse_null_count(&counts)
+            .ok_or_else(|| ServiceError::InvalidInput("could not count column values".into()))?;
+        let top = self
+            .engine
+            .run_sql(
+                top_values_sql(id, &spec.name, PROFILE_TOP_VALUES)?,
+                CAPTURE_LIMIT,
+            )
+            .await?;
+        let top_values = parse_top_values(&top);
+        let mut histogram = Vec::new();
+        let mut histogram_error = None;
+        if numeric_type(&spec.duck_type) {
+            match self
+                .engine
+                .run_sql(histogram_sql(id, &spec.name, PROFILE_BINS)?, CAPTURE_LIMIT)
+                .await
+            {
+                Ok(result) => match parse_histogram(&result, PROFILE_BINS) {
+                    Ok(bins) => histogram = bins,
+                    Err(error) => histogram_error = Some(error),
+                },
+                Err(error) => histogram_error = Some(error.to_string()),
+            }
+        }
+        Ok(ColumnDetail {
+            dataset_id: id.to_string(),
+            column: spec.name,
+            duck_type: spec.duck_type,
+            rows,
+            non_null,
+            nulls: rows.saturating_sub(non_null),
+            bins: PROFILE_BINS,
+            top_values,
+            histogram,
+            histogram_error,
         })
     }
 

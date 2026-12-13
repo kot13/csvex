@@ -12,7 +12,8 @@ description: Compare two CSV datasets in CSV Explorer, including the current fil
    side. If a file is not imported, ask the user to import it instead of reading
    arbitrary paths.
 2. Call `describe_dataset` for both. Confirm the key columns, their DuckDB
-   types, row counts, and null percentages.
+   types, and row counts. Use `profile_column` on a whole-dataset comparison
+   key when you need exact missing counts or common key values.
 3. Normalize the join keys to the same type with `TRY_CAST` when needed.
 4. Use `FULL OUTER JOIN` on the key. Compute `only_left`, `only_right`, `both`,
    `duplicate_keys`, and `null_keys` separately or in one aggregate query.
@@ -23,7 +24,8 @@ description: Compare two CSV datasets in CSV Explorer, including the current fil
 
 ## Rules
 
-- Do not assume the key is unique; count duplicates first.
+- Count duplicate keys in the actual comparison scope, including any active
+  tab filters, before interpreting the join.
 - Do not treat `NULL = NULL` as a match. Use `IS NOT DISTINCT FROM` only when
   the user explicitly wants nulls treated as equal.
 - Do not read arbitrary filesystem paths through `read_csv_auto` without

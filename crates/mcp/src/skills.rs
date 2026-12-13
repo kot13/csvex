@@ -3,9 +3,12 @@ use std::sync::Arc;
 
 use rmcp::handler::server::skill_catalog::SkillCatalog;
 
-pub const SKILL_URIS: &[&str] = &[
-    "skill://explore-dataset/SKILL.md",
-    "skill://duckdb-sql/SKILL.md",
+const EXPLORE_DATASET_URI: &str = "skill://explore-dataset/SKILL.md";
+const DUCKDB_SQL_URI: &str = "skill://duckdb-sql/SKILL.md";
+
+const SKILL_URIS: &[&str] = &[
+    EXPLORE_DATASET_URI,
+    DUCKDB_SQL_URI,
     "skill://compare-csv/SKILL.md",
     "skill://analyze-activity/SKILL.md",
     "skill://export-results/SKILL.md",
@@ -39,12 +42,25 @@ fn skills_dir() -> Option<PathBuf> {
 }
 
 pub fn instructions(has_skills: bool) -> String {
-    let mut text = String::from(
+    let mut text = if has_skills {
+        format!(
+            "CSV Explorer workflows. Before profiling a column, read {EXPLORE_DATASET_URI}. \
+             Before analyzing the current slice or running a saved report, read {DUCKDB_SQL_URI}. \
+             Use the Codex read_mcp_resource tool with the configured CSV Explorer server name \
+             (csv-explorer by default) and the indicated URI. If needed, list this server's MCP \
+             resources first. Then apply the workflow to the user's request. "
+        )
+    } else {
+        String::new()
+    };
+    text.push_str(
         "CSV Explorer is a local CSV analytics app. When the user refers to the open tab, \
-         call get_active_dataset first; otherwise call list_datasets. Never guess dataset ids. \
-         execute_sql returns a result_id, metadata, and a small sample; the full result stays \
-         in the app. Use get_result for pages and export_csv for a file. Write SQL only when \
-         the user enabled it in Settings → MCP.",
+         call get_active_dataset first. Use list_datasets to find a dataset and list_saved_views \
+         to find a saved view or named query. Never guess ids. Use profile_column for a column's \
+         distribution and run_analysis for structured grouping and aggregates. Both run_analysis \
+         and analytical execute_sql calls return a result_id, metadata, and a small sample. Use \
+         get_result for pages and export_csv for a file. Write SQL only when the user enabled it \
+         in Settings → MCP.",
     );
     if has_skills {
         text.push_str(" Skills: ");
@@ -52,4 +68,22 @@ pub fn instructions(has_skills: bool) -> String {
         text.push('.');
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_reading_guidance_is_in_the_initial_server_instructions() {
+        let guidance = instructions(true);
+        let preview = guidance.chars().take(512).collect::<String>();
+        assert!(preview.contains(EXPLORE_DATASET_URI));
+        assert!(preview.contains(DUCKDB_SQL_URI));
+        assert!(preview.contains("read_mcp_resource"));
+
+        let without_skills = instructions(false);
+        assert!(!without_skills.contains("skill://"));
+        assert!(!without_skills.contains("read_mcp_resource"));
+    }
 }

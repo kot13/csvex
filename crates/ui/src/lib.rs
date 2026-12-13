@@ -9,6 +9,7 @@ mod i18n;
 mod session;
 pub mod settings;
 mod sql_completion;
+mod views;
 mod virtual_table;
 
 use gpui_kit::component as gpui_component;

@@ -511,16 +511,35 @@ fn sql_result_snapshot_retains_values_and_can_be_queried_and_sorted() {
 
 #[test]
 fn cancelling_a_running_query() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     let engine = EngineHandle::open_in_memory().expect("engine");
     let handle = engine.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    let (started, started_rx) = async_channel::bounded(1);
     let canceller = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        handle.cancel();
+        // Wait until the engine thread has picked up the statement. An
+        // interrupt delivered before the query reaches DuckDB can be cleared
+        // when the statement starts, so keep interrupting until the run ends.
+        if pollster::block_on(started_rx.recv()).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        while !finished.load(Ordering::Relaxed) {
+            handle.cancel();
+            std::thread::sleep(Duration::from_millis(10));
+        }
     });
 
-    let result = pollster::block_on(
-        engine.run_sql("CREATE TABLE t AS SELECT i FROM range(500000000) t(i)", 10),
-    );
+    let result = pollster::block_on(engine.run_sql_with_start(
+        "CREATE TABLE t AS SELECT i FROM range(500000000) t(i)",
+        10,
+        Some(started),
+    ));
+    done.store(true, Ordering::Relaxed);
     let _ = canceller.join();
 
     assert!(
@@ -585,4 +604,91 @@ fn materialize_and_export_result() {
             max_rows: 5
         })
     ));
+}
+
+#[test]
+fn analytics_and_profile_sql_run_on_duckdb() {
+    use csvx_engine::analytics::{
+        Aggregate, AggregateFn, AnalyticsQuery, AnalyticsSort, analytics_sql,
+    };
+
+    pollster::block_on(async {
+        let engine = EngineHandle::open_in_memory().expect("engine");
+        engine
+            .run_sql(
+                "CREATE TABLE ds_stats AS SELECT * FROM (VALUES
+                    ('north', 10, 2), ('north', 5, 1), ('south', 7, 3)) t(region, amount, items)",
+                0,
+            )
+            .await
+            .expect("create");
+        let columns = vec![
+            ColumnSpec {
+                name: "region".into(),
+                duck_type: "VARCHAR".into(),
+            },
+            ColumnSpec {
+                name: "amount".into(),
+                duck_type: "INTEGER".into(),
+            },
+            ColumnSpec {
+                name: "items".into(),
+                duck_type: "INTEGER".into(),
+            },
+        ];
+        let query = AnalyticsQuery {
+            group_by: vec!["region".into()],
+            aggregates: vec![
+                Aggregate {
+                    function: AggregateFn::Sum,
+                    column: "amount".into(),
+                    alias: "total".into(),
+                },
+                Aggregate {
+                    function: AggregateFn::Avg,
+                    column: "items".into(),
+                    alias: "avg_items".into(),
+                },
+            ],
+            sort: Some(AnalyticsSort {
+                column: "total".into(),
+                descending: true,
+            }),
+            ..AnalyticsQuery::default()
+        };
+        let sql = analytics_sql("ds_stats", &columns, &query).expect("analytics sql");
+        let result = engine.run_sql(sql, 10).await.expect("run analytics");
+        assert_eq!(result.columns, ["region", "total", "avg_items"]);
+        assert_eq!(result.rows[0][0].as_deref(), Some("north"));
+        assert_eq!(result.rows[0][1].as_deref(), Some("15"));
+        assert_eq!(result.rows[1][0].as_deref(), Some("south"));
+        assert_eq!(result.rows[1][1].as_deref(), Some("7"));
+
+        let summary = engine
+            .run_sql(csvx_engine::sql::summarize_sql("ds_stats"), 10)
+            .await
+            .expect("summarize");
+        assert!(summary.columns.iter().any(|name| name == "null_percentage"));
+        assert_eq!(summary.rows.len(), 3);
+
+        let counts = engine
+            .run_sql(
+                csvx_engine::sql::null_count_sql("ds_stats", "amount").expect("count sql"),
+                10,
+            )
+            .await
+            .expect("null count");
+        assert_eq!(counts.rows[0][0].as_deref(), Some("3"));
+        assert_eq!(counts.rows[0][1].as_deref(), Some("3"));
+
+        let histogram = engine
+            .run_sql(
+                csvx_engine::sql::histogram_sql("ds_stats", "amount", 10).expect("histogram sql"),
+                100,
+            )
+            .await
+            .expect("histogram");
+        assert!(!histogram.rows.is_empty());
+        assert_eq!(histogram.columns, ["lo", "hi", "bin", "count"]);
+    });
 }

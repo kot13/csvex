@@ -127,6 +127,9 @@ preview:
     ru: Большой файл — типы определены по выборке. Если дальше встретятся другие значения, импорт явно сообщит об ошибке.
 
 table:
+  section_table:
+    en: Table
+    ru: Таблица
   rows:
     en: rows
     ru: строк
@@ -211,6 +214,12 @@ table:
   applied_search:
     en: "Any column contains «%{value}»"
     ru: "Любая колонка содержит «%{value}»"
+  filter_starts_with:
+    en: "%{column} starts with «%{value}»"
+    ru: "%{column} начинается с «%{value}»"
+  filter_ends_with:
+    en: "%{column} ends with «%{value}»"
+    ru: "%{column} заканчивается на «%{value}»"
   no_matches:
     en: No matches. Edit or clear the filter.
     ru: Нет совпадений. Измените или сбросьте фильтр.
@@ -230,8 +239,8 @@ table:
     en: Details
     ru: Сведения
   cell:
-    en: Cell
-    ru: Ячейка
+    en: Cell value
+    ru: Значение ячейки
   cell_position:
     en: "%{column} · row %{row}"
     ru: "%{column} · строка %{row}"
@@ -271,6 +280,210 @@ table:
   export_saved:
     en: "Saved %{file}"
     ru: "Сохранён файл %{file}"
+
+views:
+  title:
+    en: Saved views
+    ru: Сохранённые представления
+  save:
+    en: Save view
+    ru: Сохранить представление
+  save_query:
+    en: Save query
+    ru: Сохранить запрос
+  save_hint:
+    en: Save the current filters, sorting, column set and analysis
+    ru: Сохранить текущие фильтры, сортировку, набор колонок и анализ
+  columns:
+    en: Columns
+    ru: Колонки
+  columns_hint:
+    en: Uncheck columns to show a narrower view. Filters and sorting of hidden columns are dropped.
+    ru: Снимите колонки, чтобы получить более узкое представление. Фильтры и сортировка по скрытым колонкам отбрасываются.
+  name:
+    en: Name
+    ru: Название
+  name_hint:
+    en: View name
+    ru: Название представления
+  name_required:
+    en: Enter a name.
+    ru: Введите название.
+  empty_columns:
+    en: Keep at least one column.
+    ru: Оставьте хотя бы одну колонку.
+  confirm:
+    en: Save
+    ru: Сохранить
+  saved:
+    en: "Saved «%{title}»"
+    ru: "Сохранено «%{title}»"
+  save_failed:
+    en: "Could not save views: %{message}"
+    ru: "Не удалось сохранить представления: %{message}"
+  delete:
+    en: Delete view
+    ru: Удалить представление
+  delete_named:
+    en: "Delete view «%{title}»"
+    ru: "Удалить представление «%{title}»"
+  confirm_delete:
+    en: "Delete view «%{title}»?"
+    ru: "Удалить представление «%{title}»?"
+  delete_detail:
+    en: The dataset and its tabs are not affected.
+    ru: Датасет и его вкладки не изменятся.
+  dataset_kind:
+    en: Dataset view
+    ru: Представление датасета
+  sql_kind:
+    en: SQL query
+    ru: SQL-запрос
+  sql_title:
+    en: SQL query
+    ru: SQL-запрос
+
+analysis:
+  title:
+    en: Analysis
+    ru: Анализ
+  group:
+    en: Group by
+    ru: Группировка
+  group_hint:
+    en: Grouping column…
+    ru: Колонка группировки…
+  add:
+    en: Add
+    ru: Добавить
+  aggregate:
+    en: Aggregate
+    ru: Агрегат
+  aggregate_column:
+    en: Aggregate column
+    ru: Колонка агрегата
+  column_hint:
+    en: Column for the aggregate…
+    ru: Колонка для агрегата…
+  column_required:
+    en: Select a column for this aggregate.
+    ru: Выберите колонку для агрегата.
+  sort:
+    en: Sort
+    ru: Сортировка
+  sort_none:
+    en: Default order
+    ru: По умолчанию
+  sort_ascending:
+    en: Ascending
+    ru: По возрастанию
+  sort_descending:
+    en: Descending
+    ru: По убыванию
+  run:
+    en: Run analysis
+    ru: Запустить анализ
+  running:
+    en: Running…
+    ru: Выполняем…
+  empty_query:
+    en: Add a grouping column or an aggregate.
+    ru: Добавьте колонку группировки или агрегат.
+  cancelled:
+    en: Analysis cancelled.
+    ru: Анализ отменён.
+  no_result:
+    en: Could not keep the analysis result.
+    ru: Не удалось сохранить результат анализа.
+  result_title:
+    en: "Analysis: %{title}"
+    ru: "Анализ: %{title}"
+  result_info:
+    en: "Rows: %{rows} · %{time} ms"
+    ru: "Строк: %{rows} · %{time} мс"
+  filtered_source:
+    en: "Table filters: %{filters}"
+    ru: "Фильтры таблицы: %{filters}"
+  stale_filters:
+    en: Table filters changed. Run the analysis again to update the result.
+    ru: Фильтры таблицы изменились. Запустите анализ снова, чтобы обновить результат.
+  open_result:
+    en: Open result in a new tab
+    ru: Открыть результат в новой вкладке
+  show_sql:
+    en: Show SQL
+    ru: Показать SQL
+  hide_sql:
+    en: Hide SQL
+    ru: Скрыть SQL
+  chart_caption:
+    en: "%{value} by %{group}"
+    ru: "%{value} по %{group}"
+  hint:
+    en: Group rows, add aggregates, then run. The current filters apply before grouping.
+    ru: Сгруппируйте строки, добавьте агрегаты и запустите. Текущие фильтры применяются до группировки.
+  remove:
+    en: "Remove %{item}"
+    ru: "Удалить %{item}"
+
+profile:
+  scope:
+    en: Whole dataset
+    ru: Весь датасет
+  totals:
+    en: Totals
+    ru: Итоги
+  filtered_totals:
+    en: Totals with table filters
+    ru: Итоги по фильтрам таблицы
+  missing_percentage:
+    en: "%{percent}% missing"
+    ru: "%{percent}% пропусков"
+  refresh:
+    en: Refresh column statistics
+    ru: Обновить статистику колонок
+  loading:
+    en: Loading column statistics…
+    ru: Загружаем статистику колонок…
+  loading_column:
+    en: Loading column details…
+    ru: Загружаем сведения о колонке…
+  select_column:
+    en: Select a column to see frequent values and a histogram.
+    ru: Выберите колонку, чтобы увидеть частые значения и гистограмму.
+  unique_short:
+    en: "≈ %{count} unique"
+    ru: "≈ %{count} уникальных"
+  exact_counts:
+    en: "Exact: %{rows} rows, %{nulls} missing"
+    ru: "Точно: %{rows} строк, %{nulls} пропусков"
+  top_values:
+    en: Frequent values
+    ru: Частые значения
+  histogram:
+    en: Histogram
+    ru: Гистограмма
+  no_histogram:
+    en: No numeric values to bin.
+    ru: Нет числовых значений для гистограммы.
+  distinct:
+    en: Approx. unique
+    ru: Уникальных (прибл.)
+  min:
+    en: min
+    ru: минимум
+  max:
+    en: max
+    ru: максимум
+  avg:
+    en: average
+    ru: среднее
+  std:
+    en: deviation
+    ru: отклонение
+  quartiles:
+    en: quartiles
+    ru: квартили
 
 settings:
   title:

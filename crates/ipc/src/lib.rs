@@ -25,6 +25,10 @@ pub mod methods {
     pub const DATASETS_DESCRIBE: &str = "datasets/describe";
     pub const DATASETS_PREVIEW: &str = "datasets/preview";
     pub const DATASETS_ACTIVE: &str = "datasets/active";
+    pub const DATASETS_PROFILE_COLUMN: &str = "datasets/profile_column";
+    pub const ANALYSIS_RUN: &str = "analysis/run";
+    pub const VIEWS_LIST: &str = "views/list";
+    pub const VIEWS_GET: &str = "views/get";
     pub const SQL_EXECUTE: &str = "sql/execute";
     pub const RESULTS_GET: &str = "results/get";
     pub const RESULTS_OPEN_TAB: &str = "results/open_tab";
@@ -54,6 +58,7 @@ pub mod codes {
     pub const RESPONSE_TOO_LARGE: i32 = -32012;
     pub const RESULT_IN_USE: i32 = -32013;
     pub const EXPORT_FAILED: i32 = -32014;
+    pub const VIEW_NOT_FOUND: i32 = -32015;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +479,31 @@ pub struct DescribeDatasetParams {
     pub dataset_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_stats: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileColumnParams {
+    pub dataset_id: String,
+    pub column: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunAnalysisParams<T> {
+    pub dataset_id: String,
+    pub query: T,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListSavedViewsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetSavedViewParams {
+    pub view_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,5 +1,6 @@
 mod import;
 mod library;
+mod views_ui;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use csvx_engine::{EngineError, EngineHandle, GridQuery, ProgressEvent, QueryResult, ResultTable};
 use csvx_service::{
-    ActiveDatasetContext, McpController, McpStatus, QueryService, ResultSource, ServiceError,
-    TabHost, TabInfo,
+    ActiveDatasetContext, McpController, McpStatus, QueryService, ResultSource, SavedViewDetails,
+    SavedViewPage, ServiceError, TabHost, TabInfo,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -25,6 +26,7 @@ use rust_i18n::t;
 use crate::desktop;
 use crate::settings::{Density, LocaleSetting, Settings, ThemeSetting};
 use crate::sql_completion::SqlCompletionProvider;
+use crate::views::{SavedViewKind, ViewStore};
 use crate::virtual_table::{GridData, TableChanged, VirtualTable, fit_column_widths};
 use crate::{
     delimited,
@@ -98,6 +100,15 @@ enum UiCommand {
     ActiveDataset {
         reply: async_channel::Sender<Result<Option<ActiveDatasetContext>, ServiceError>>,
     },
+    ListSavedViews {
+        offset: usize,
+        limit: usize,
+        reply: async_channel::Sender<Result<SavedViewPage, ServiceError>>,
+    },
+    GetSavedView {
+        view_id: String,
+        reply: async_channel::Sender<Result<SavedViewDetails, ServiceError>>,
+    },
 }
 
 struct WorkspaceTabHost {
@@ -152,6 +163,21 @@ impl TabHost for WorkspaceTabHost {
     fn active_dataset(&self) -> Result<Option<ActiveDatasetContext>, ServiceError> {
         self.request(|reply| UiCommand::ActiveDataset { reply })
     }
+
+    fn list_saved_views(&self, offset: usize, limit: usize) -> Result<SavedViewPage, ServiceError> {
+        self.request(|reply| UiCommand::ListSavedViews {
+            offset,
+            limit,
+            reply,
+        })
+    }
+
+    fn get_saved_view(&self, view_id: &str) -> Result<SavedViewDetails, ServiceError> {
+        self.request(|reply| UiCommand::GetSavedView {
+            view_id: view_id.to_owned(),
+            reply,
+        })
+    }
 }
 
 pub struct Workspace {
@@ -187,6 +213,9 @@ pub struct Workspace {
     mcp_copied: Option<McpCopy>,
     mcp_copied_generation: u64,
     settings_section: SettingsSection,
+    views: ViewStore,
+    save_view: Option<views_ui::SaveViewDialog>,
+    view_notice: Option<String>,
 }
 
 impl Workspace {
@@ -221,6 +250,20 @@ impl Workspace {
                     }
                     UiCommand::ActiveDataset { reply } => {
                         let _ = reply.send_blocking(Ok(this.active_dataset_context(cx)));
+                    }
+                    UiCommand::ListSavedViews {
+                        offset,
+                        limit,
+                        reply,
+                    } => {
+                        let _ = reply.send_blocking(Ok(this.views.list(offset, limit)));
+                    }
+                    UiCommand::GetSavedView { view_id, reply } => {
+                        let view = this
+                            .views
+                            .details(&view_id)
+                            .ok_or(ServiceError::ViewNotFound(view_id));
+                        let _ = reply.send_blocking(view);
                     }
                 });
             }
@@ -298,6 +341,9 @@ impl Workspace {
             mcp_copied: None,
             mcp_copied_generation: 0,
             settings_section: SettingsSection::General,
+            views: ViewStore::load(),
+            save_view: None,
+            view_notice: None,
         };
 
         workspace.show_library(window, cx);
@@ -475,6 +521,7 @@ impl Workspace {
             filter_column: String::new(),
             filter_value: String::new(),
             widths,
+            analytics: None,
         };
         let index = self.add_table(tab, rows, Some(table), window, cx);
         self.screen = Screen::Table(index);
@@ -508,6 +555,34 @@ impl Workspace {
                     _snapshot: grid.result_table.clone(),
                 };
                 this.switch_sql(Some(source), window, cx);
+            }
+            TableChanged::SaveView => {
+                if grid.read(cx).result_table.is_some() {
+                    return;
+                }
+                let tab = grid.read(cx).session_tab(cx);
+                let kind = SavedViewKind::Dataset {
+                    dataset: tab.table.clone(),
+                    columns: tab
+                        .columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect(),
+                    query: tab.query.clone(),
+                    analytics: tab.analytics.clone().map(Box::new),
+                };
+                let title = tab.title.clone();
+                this.open_save_view(kind, title, window, cx);
+            }
+            TableChanged::OpenAnalysis => {
+                if let Some((table, title)) = grid.read(cx).analysis_result() {
+                    let result_id = table.info.name.clone();
+                    if let Err(error) =
+                        this.open_result_tab_from_ipc(result_id, table, title, window, cx)
+                    {
+                        tracing::warn!("could not open analysis result: {error}");
+                    }
+                }
             }
             TableChanged::OpenTab => {
                 let source = grid.read(cx);
@@ -676,6 +751,7 @@ impl Workspace {
                                         &snapshot.info.columns,
                                         &result.rows,
                                     ),
+                                    analytics: None,
                                 };
                                 let grid = cx.new(|cx| {
                                     VirtualTable::new(
@@ -871,6 +947,24 @@ impl Workspace {
                             .primary()
                             .disabled(disabled)
                             .on_click(cx.listener(|this, _, window, cx| this.run_sql(window, cx))),
+                    )
+                    .child(
+                        Button::new("sql-save-view")
+                            .label(t!("views.save_query").to_string())
+                            .outline()
+                            .disabled(disabled || self.sql_input.read(cx).value().trim().is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let sql = this.sql_input.read(cx).value().to_string();
+                                if sql.trim().is_empty() {
+                                    return;
+                                }
+                                let title = this
+                                    .sql_source
+                                    .as_ref()
+                                    .map(|source| source.title.clone())
+                                    .unwrap_or_else(|| t!("views.sql_title").to_string());
+                                this.open_save_view(SavedViewKind::Sql { sql }, title, window, cx);
+                            })),
                     )
                     .child(
                         Button::new("sql-export")
@@ -1715,7 +1809,7 @@ impl Render for Workspace {
                 match event.keystroke.key.as_str() {
                     "f" if let Screen::Table(index) = this.screen => {
                         if let Some(table) = this.tables.get(index) {
-                            table.read(cx).filter_focus_handle(cx).focus(window, cx);
+                            table.update(cx, |table, cx| table.focus_filter(window, cx));
                             cx.stop_propagation();
                         }
                     }
@@ -1723,6 +1817,10 @@ impl Render for Workspace {
                 }
             }))
             .child(self.render_tabs(window.is_fullscreen(), cx))
+            .when_some(self.render_save_view(cx), |this, bar| this.child(bar))
+            .when_some(self.render_view_notice(cx), |this, notice| {
+                this.child(notice)
+            })
             .when(self.temporary_workspace, |this| {
                 this.child(
                     div()
@@ -1888,6 +1986,43 @@ mod tests {
         assert!(ru.starts_with("Вызови get_active_dataset"));
         assert!(en.contains("applied filters"));
         assert!(ru.contains("применённые фильтры"));
+    }
+
+    #[test]
+    fn analytics_and_view_strings_exist_in_both_locales() {
+        for key in [
+            "table.section_table",
+            "table.details",
+            "table.cell",
+            "table.filter_starts_with",
+            "table.filter_ends_with",
+            "analysis.title",
+            "analysis.run",
+            "analysis.hint",
+            "analysis.result_info",
+            "analysis.filtered_source",
+            "analysis.stale_filters",
+            "analysis.open_result",
+            "profile.scope",
+            "profile.totals",
+            "profile.filtered_totals",
+            "profile.missing_percentage",
+            "profile.refresh",
+            "profile.loading",
+            "profile.loading_column",
+            "profile.unique_short",
+            "profile.distinct",
+            "profile.histogram",
+            "views.title",
+            "views.save",
+            "views.columns_hint",
+        ] {
+            let en = t!(key, locale = "en");
+            let ru = t!(key, locale = "ru");
+            assert_ne!(en, key, "missing en translation for {key}");
+            assert_ne!(ru, key, "missing ru translation for {key}");
+            assert_ne!(en, ru, "untranslated key {key}");
+        }
     }
 
     #[test]

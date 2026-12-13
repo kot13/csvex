@@ -12,10 +12,10 @@ use crate::{session::SessionTab, virtual_table::fit_column_widths};
 
 #[derive(Default)]
 pub(super) struct Library {
-    tables: Vec<SavedTable>,
-    loading: bool,
-    operation: bool,
-    error: Option<String>,
+    pub(super) tables: Vec<SavedTable>,
+    pub(super) loading: bool,
+    pub(super) operation: bool,
+    pub(super) error: Option<String>,
 }
 
 impl Workspace {
@@ -32,6 +32,7 @@ impl Workspace {
         }
         self.library.loading = true;
         self.library.error = None;
+        self.views = crate::views::ViewStore::load();
         let engine = self.engine.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = engine.saved_tables().await;
@@ -91,6 +92,7 @@ impl Workspace {
                             filter_column: String::new(),
                             filter_value: String::new(),
                             widths,
+                            analytics: None,
                         };
                         let index = this.add_table(tab, info.rows, None, window, cx);
                         this.screen = Screen::Table(index);
@@ -196,35 +198,38 @@ impl Workspace {
             .when_some(self.library.error.clone(), |this, error| {
                 this.child(div().text_sm().text_color(cx.theme().danger).child(error))
             })
-            .when(self.library.tables.is_empty(), |this| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::Database)
-                                .large()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div().font_weight(FontWeight::MEDIUM).child(
-                                if self.library.loading {
-                                    t!("library.loading")
-                                } else {
-                                    t!("library.empty")
-                                }
-                                .to_string(),
-                            ),
-                        )
-                        .when(!self.library.loading, |this| {
-                            this.child(self.open_csv_button(cx))
-                        }),
-                )
-            })
+            .when(
+                self.library.tables.is_empty() && self.views.views.is_empty(),
+                |this| {
+                    this.child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Database)
+                                    .large()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div().font_weight(FontWeight::MEDIUM).child(
+                                    if self.library.loading {
+                                        t!("library.loading")
+                                    } else {
+                                        t!("library.empty")
+                                    }
+                                    .to_string(),
+                                ),
+                            )
+                            .when(!self.library.loading, |this| {
+                                this.child(self.open_csv_button(cx))
+                            }),
+                    )
+                },
+            )
             .when(!self.library.tables.is_empty(), |this| {
                 this.child(
                     div()
@@ -323,5 +328,6 @@ impl Workspace {
                         ),
                 )
             })
+            .child(self.render_library_views(cx))
     }
 }

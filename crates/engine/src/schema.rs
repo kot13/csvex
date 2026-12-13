@@ -106,7 +106,7 @@ impl Filter {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SortKey {
     pub column: String,
     pub descending: bool,
@@ -125,7 +125,8 @@ impl SortKey {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GridQuery {
     pub filters: Vec<Filter>,
     /// Quick search across every text-castable column.

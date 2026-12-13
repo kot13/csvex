@@ -1,28 +1,80 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use csvx_engine::EngineHandle;
+use csvx_engine::{
+    Aggregate, AggregateFn, AnalyticsQuery, EngineHandle, Filter, FilterOp, GridQuery,
+};
 use csvx_ipc::{
     DescribeDatasetParams, ExecuteSqlParams, HelloParams, HelloResult, ListDatasetsParams,
     OpenResultTabParams, Request, Response, codes, methods,
 };
-use csvx_service::{ActiveDatasetContext, DatasetKind, IpcServer, QueryService, TabHost, TabInfo};
+use csvx_service::{
+    ActiveDatasetContext, DatasetKind, IpcServer, QueryService, SavedViewDetails, SavedViewKind,
+    SavedViewPage, SavedViewSummary, ServiceError, TabHost, TabInfo,
+};
+use serde_json::json;
 
 struct FakeHost;
 
 impl TabHost for FakeHost {
     fn active_dataset(&self) -> Result<Option<ActiveDatasetContext>, csvx_service::ServiceError> {
+        let filters = vec![Filter {
+            column: "amount".into(),
+            op: FilterOp::Gt,
+            value: "0".into(),
+        }];
         Ok(Some(ActiveDatasetContext {
             dataset_id: "ds_basic".into(),
             kind: DatasetKind::Saved,
             title: "basic.csv".into(),
             columns: Vec::new(),
             row_count: 3,
-            filtered_rows: 2,
-            filters: Vec::new(),
+            filtered_rows: 1,
+            filters: filters.clone(),
+            search: "m".into(),
             sort: None,
+            analytics: Some(AnalyticsQuery {
+                group_by: vec!["name".into()],
+                aggregates: vec![Aggregate {
+                    function: AggregateFn::Count,
+                    column: String::new(),
+                    alias: "rows".into(),
+                }],
+                source: GridQuery {
+                    filters,
+                    search: "m".into(),
+                    sort: None,
+                },
+                ..AnalyticsQuery::default()
+            }),
             view_sql: Some("SELECT 1".into()),
         }))
+    }
+
+    fn list_saved_views(&self, offset: usize, limit: usize) -> Result<SavedViewPage, ServiceError> {
+        assert_eq!((offset, limit), (0, 1));
+        Ok(SavedViewPage {
+            views: vec![SavedViewSummary {
+                view_id: "view_1".into(),
+                title: "Report".into(),
+                kind: SavedViewKind::Sql,
+                dataset_id: None,
+            }],
+            total: 2,
+            next_offset: Some(1),
+        })
+    }
+
+    fn get_saved_view(&self, view_id: &str) -> Result<SavedViewDetails, ServiceError> {
+        if view_id == "view_1" {
+            Ok(SavedViewDetails::Sql {
+                view_id: view_id.into(),
+                title: "Report".into(),
+                sql: "SELECT count(*) FROM ds_basic".into(),
+            })
+        } else {
+            Err(ServiceError::ViewNotFound(view_id.into()))
+        }
     }
 
     fn open_result(
@@ -119,7 +171,7 @@ fn ipc_handshake_lists_describes_and_executes() {
     assert!(active.error.is_none());
     let active = active.result.expect("active result");
     assert_eq!(active["active"]["dataset_id"], "ds_basic");
-    assert_eq!(active["active"]["filtered_rows"], 2);
+    assert_eq!(active["active"]["filtered_rows"], 1);
     assert_eq!(active["active"]["view_sql"], "SELECT 1");
 
     let describe = call(
@@ -172,6 +224,122 @@ fn ipc_handshake_lists_describes_and_executes() {
 
     server.stop();
     assert!(!endpoint.exists());
+}
+
+#[test]
+fn ipc_profiles_runs_analysis_and_reads_saved_views() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let endpoint = dir.path().join("run/mcp.sock");
+    let query = service();
+    assert!(!query.allow_write());
+    let _server = IpcServer::start(query, Arc::new(FakeHost), endpoint.clone()).expect("server");
+    let mut stream = std::os::unix::net::UnixStream::connect(&endpoint).expect("connect");
+
+    let active = call(&mut stream, 1, methods::DATASETS_ACTIVE, json!({}))
+        .result
+        .expect("active dataset");
+    assert_eq!(active["active"]["search"], "m");
+    assert_eq!(active["active"]["analytics"]["source"]["search"], "m");
+
+    let profile = call(
+        &mut stream,
+        2,
+        methods::DATASETS_PROFILE_COLUMN,
+        json!({
+            "dataset_id": "ds_basic", "column": "note"
+        }),
+    )
+    .result
+    .expect("column profile");
+    assert_eq!(profile["rows"], 3);
+    assert_eq!(profile["nulls"], 1);
+    assert_eq!(profile["non_null"], 2);
+    assert!(
+        profile["top_values"]
+            .as_array()
+            .expect("values")
+            .iter()
+            .any(|row| row["value"].is_null())
+    );
+    assert_eq!(profile["histogram"], json!([]));
+
+    let analysis = call(
+        &mut stream,
+        3,
+        methods::ANALYSIS_RUN,
+        json!({
+            "dataset_id": "ds_basic", "query": active["active"]["analytics"]
+        }),
+    )
+    .result
+    .expect("analysis");
+    assert_eq!(analysis["row_count"], 1);
+    assert_eq!(analysis["sample"]["rows"], json!([["ACME", "1"]]));
+    assert_eq!(analysis["limit_reached"], false);
+    let page = call(
+        &mut stream,
+        4,
+        methods::RESULTS_GET,
+        json!({
+            "result_id": analysis["result_id"]
+        }),
+    )
+    .result
+    .expect("result page");
+    assert_eq!(page["source"], "analysis");
+    assert_eq!(page["rows"], analysis["sample"]["rows"]);
+
+    let capped = call(
+        &mut stream,
+        9,
+        methods::ANALYSIS_RUN,
+        json!({
+            "dataset_id": "ds_basic", "query": {"group_by": ["name"], "limit": 1}
+        }),
+    )
+    .result
+    .expect("capped result");
+    assert_eq!(capped["row_count"], 1);
+    assert_eq!(capped["limit_reached"], true);
+
+    let invalid = call(
+        &mut stream,
+        5,
+        methods::ANALYSIS_RUN,
+        json!({
+            "dataset_id": "ds_basic", "query": {"group_by": ["missing"]}
+        }),
+    );
+    assert_eq!(
+        invalid.error.expect("invalid analysis").code,
+        codes::INVALID_PARAMS
+    );
+
+    let views = call(&mut stream, 6, methods::VIEWS_LIST, json!({"limit": 1}))
+        .result
+        .expect("views page");
+    assert_eq!(views["views"][0]["view_id"], "view_1");
+    assert_eq!(views["next_offset"], 1);
+    let view = call(
+        &mut stream,
+        7,
+        methods::VIEWS_GET,
+        json!({"view_id": "view_1"}),
+    )
+    .result
+    .expect("saved view");
+    assert_eq!(view["kind"], "sql");
+    assert_eq!(view["sql"], "SELECT count(*) FROM ds_basic");
+    let missing = call(
+        &mut stream,
+        8,
+        methods::VIEWS_GET,
+        json!({"view_id": "missing"}),
+    );
+    assert_eq!(
+        missing.error.expect("missing view").code,
+        codes::VIEW_NOT_FOUND
+    );
 }
 
 #[test]

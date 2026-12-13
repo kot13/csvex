@@ -1,4 +1,5 @@
 mod actor;
+pub mod analytics;
 pub mod error;
 pub mod schema;
 pub mod sql;
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use duckdb::InterruptHandle;
 
+pub use analytics::{Aggregate, AggregateFn, AnalyticsQuery, AnalyticsSort};
 pub use error::{EngineError, EngineResult};
 pub use schema::{
     Catalog, CatalogTable, ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery, Inspection,

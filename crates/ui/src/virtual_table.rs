@@ -1,3 +1,6 @@
+mod analysis;
+mod profile;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::ops::Range;
@@ -12,6 +15,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
@@ -23,6 +27,8 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 use crate::{delimited, session::SessionTab, settings::Density};
+use analysis::{AnalysisState, Choice};
+use profile::ProfileState;
 
 const PAGE_SIZE: usize = 500;
 const MAX_CLIPBOARD_CELLS: usize = 100_000;
@@ -76,11 +82,43 @@ impl SearchableListItem for FilterColumn {
     }
 }
 
+fn format_filter(filter: &Filter) -> String {
+    let column = &filter.column;
+    let value = &filter.value;
+    let comparison = match filter.op {
+        FilterOp::Contains if column.is_empty() => {
+            return t!("table.applied_search", value = value).to_string();
+        }
+        FilterOp::Contains => {
+            return t!("table.applied_filter", column = column, value = value).to_string();
+        }
+        FilterOp::StartsWith => {
+            return t!("table.filter_starts_with", column = column, value = value).to_string();
+        }
+        FilterOp::EndsWith => {
+            return t!("table.filter_ends_with", column = column, value = value).to_string();
+        }
+        FilterOp::IsNull => return format!("{column} IS NULL"),
+        FilterOp::IsNotNull => return format!("{column} IS NOT NULL"),
+        FilterOp::Eq => "=",
+        FilterOp::NotEq => "≠",
+        FilterOp::Gt => ">",
+        FilterOp::Gte => "≥",
+        FilterOp::Lt => "<",
+        FilterOp::Lte => "≤",
+    };
+    format!("{column} {comparison} {value}")
+}
+
 #[derive(Clone, Copy)]
 pub enum TableChanged {
     Query,
     OpenSql,
     OpenTab,
+    /// Open the analysis preview result in a full tab.
+    OpenAnalysis,
+    /// Save the current filters, sorting, columns and analysis as a named view.
+    SaveView,
 }
 
 #[derive(Default)]
@@ -509,6 +547,26 @@ impl TableDelegate for GridDelegate {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DatasetSection {
+    #[default]
+    Table,
+    Details,
+    Analysis,
+}
+
+impl DatasetSection {
+    const ALL: [Self; 3] = [Self::Table, Self::Details, Self::Analysis];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Table => "table.section_table",
+            Self::Details => "table.details",
+            Self::Analysis => "analysis.title",
+        }
+    }
+}
+
 pub struct VirtualTable {
     pub title: String,
     table_name: String,
@@ -517,6 +575,8 @@ pub struct VirtualTable {
     pub result_table: Option<Arc<ResultTable>>,
     embedded: bool,
     preview: bool,
+    analysis_preview: bool,
+    section: DatasetSection,
     shared: Arc<Mutex<Shared>>,
     table: Entity<TableState<GridDelegate>>,
     filter_input: Entity<InputState>,
@@ -525,6 +585,8 @@ pub struct VirtualTable {
     copying: bool,
     exporting: bool,
     notice: Option<(String, bool)>,
+    analysis: AnalysisState,
+    profile: ProfileState,
 }
 
 pub enum GridData {
@@ -533,7 +595,28 @@ pub enum GridData {
         snapshot: Option<Arc<ResultTable>>,
     },
     QueryResult(Arc<ResultTable>),
+    AnalysisResult(Arc<ResultTable>),
     Preview(Vec<Vec<Option<String>>>),
+}
+
+pub(crate) fn analysis_source(query: &GridQuery) -> GridQuery {
+    let mut source = GridQuery {
+        sort: None,
+        ..query.clone()
+    };
+    // The grid displays quick search as an all-column filter. Promote one
+    // equivalent filter to search and preserve any additional search terms.
+    if source.search.is_empty()
+        && let Some(index) = source.filters.iter().position(|filter| {
+            filter.column.is_empty()
+                && filter.op == FilterOp::Contains
+                && !filter.value.is_empty()
+                && filter.value.trim() == filter.value
+        })
+    {
+        source.search = source.filters.remove(index).value;
+    }
+    source
 }
 
 impl VirtualTable {
@@ -551,13 +634,17 @@ impl VirtualTable {
             mut query,
             filter_column,
             widths,
+            analytics,
             ..
         } = tab;
         let preview = matches!(data, GridData::Preview(_));
         let embedded = !matches!(data, GridData::Table { .. });
+        let analysis_preview = matches!(data, GridData::AnalysisResult(_));
         let (rows, result_table, pages) = match data {
             GridData::Table { rows, snapshot } => (rows, snapshot, HashMap::new()),
-            GridData::QueryResult(result) => (result.info.rows, Some(result), HashMap::new()),
+            GridData::QueryResult(result) | GridData::AnalysisResult(result) => {
+                (result.info.rows, Some(result), HashMap::new())
+            }
             GridData::Preview(sample) => {
                 let count = sample.len() as u64;
                 let mut pages = HashMap::new();
@@ -604,6 +691,7 @@ impl VirtualTable {
             pages,
             ..Shared::default()
         }));
+        let analysis = analysis::new_state(&columns, window, cx);
         let view = cx.entity().downgrade();
 
         let delegate = GridDelegate {
@@ -650,6 +738,15 @@ impl VirtualTable {
         )
         .detach();
         cx.subscribe_in(&table, window, Self::table_event).detach();
+        cx.subscribe_in(
+            &analysis.sort_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
+                let SelectEvent::Confirm(value) = event;
+                this.set_analysis_sort(value.clone(), cx);
+            },
+        )
+        .detach();
 
         if !preview {
             table.update(cx, |state, cx| {
@@ -666,7 +763,7 @@ impl VirtualTable {
             });
         }
 
-        Self {
+        let mut virtual_table = Self {
             title,
             table_name,
             columns,
@@ -674,6 +771,8 @@ impl VirtualTable {
             result_table,
             embedded,
             preview,
+            analysis_preview,
+            section: DatasetSection::default(),
             shared,
             table,
             filter_input,
@@ -682,7 +781,13 @@ impl VirtualTable {
             copying: false,
             exporting: false,
             notice: None,
+            analysis,
+            profile: ProfileState::default(),
+        };
+        if let Some(analytics) = analytics {
+            virtual_table.restore_analytics(&analytics, window, cx);
         }
+        virtual_table
     }
 
     pub fn total_rows(&self) -> u64 {
@@ -691,6 +796,12 @@ impl VirtualTable {
 
     pub fn active_dataset_context(&self) -> ActiveDatasetContext {
         let shared = self.shared.lock().expect("grid state");
+        let source = analysis_source(&shared.query);
+        let search = source.search.clone();
+        let analytics = self.current_analytics().map(|mut analytics| {
+            analytics.source = source;
+            analytics
+        });
         ActiveDatasetContext {
             dataset_id: self.table_name.clone(),
             kind: if self.result_table.is_some() {
@@ -703,7 +814,9 @@ impl VirtualTable {
             row_count: shared.total_rows,
             filtered_rows: shared.filtered_rows,
             filters: shared.query.filters.clone(),
+            search,
             sort: shared.query.sort.clone(),
+            analytics,
             view_sql: csvx_engine::sql::view_sql(&self.table_name, &self.columns, &shared.query)
                 .ok(),
         }
@@ -783,6 +896,7 @@ impl VirtualTable {
                 .unwrap_or_default(),
             filter_value: String::new(),
             widths: self.table.read(cx).delegate().widths.clone(),
+            analytics: self.current_analytics(),
         }
     }
 
@@ -851,15 +965,42 @@ impl VirtualTable {
         cx.notify();
     }
 
-    pub fn filter_focus_handle(&self, cx: &App) -> FocusHandle {
+    fn filter_focus_handle(&self, cx: &App) -> FocusHandle {
         self.filter_input.focus_handle(cx)
+    }
+
+    pub fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_section(DatasetSection::Table, window, cx);
+        self.filter_focus_handle(cx).focus(window, cx);
+    }
+
+    fn show_section(
+        &mut self,
+        section: DatasetSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.section == section {
+            return;
+        }
+        // Keep the grid entity mounted only in Table. It owns the selection and
+        // both scroll handles, so showing it again uses the same position.
+        self.section = section;
+        if section == DatasetSection::Details {
+            if self.profile.profile.is_none() && self.profile.error.is_none() {
+                self.load_profile(window, cx);
+            }
+            self.table
+                .update(cx, |table, cx| table.delegate_mut().fetch_stats(true, cx));
+        }
+        cx.notify();
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
         self.table.update(cx, |state, cx| {
             state.delegate_mut().restart(cx);
-            if self.details_open {
+            if self.embedded && !self.analysis_preview && self.details_open {
                 state.delegate_mut().fetch_stats(true, cx);
             }
             state.clear_selection(cx);
@@ -1010,7 +1151,11 @@ impl VirtualTable {
 
     fn set_details(&mut self, open: bool, cx: &mut Context<Self>) {
         self.details_open = open;
-        if open && self.shared.lock().expect("grid state").selection.is_none() {
+        if self.embedded
+            && !self.analysis_preview
+            && open
+            && self.shared.lock().expect("grid state").selection.is_none()
+        {
             self.table
                 .update(cx, |table, cx| table.delegate_mut().fetch_stats(true, cx));
         }
@@ -1088,6 +1233,29 @@ async fn copy_range(
 impl EventEmitter<TableChanged> for VirtualTable {}
 
 impl VirtualTable {
+    fn render_sections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = DatasetSection::ALL
+            .iter()
+            .position(|section| *section == self.section)
+            .expect("dataset section");
+        TabBar::new("dataset-sections")
+            .underline()
+            .small()
+            .w_full()
+            .px_4()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .selected_index(selected)
+            .children(
+                DatasetSection::ALL
+                    .into_iter()
+                    .map(|section| Tab::new().label(t!(section.label()).to_string())),
+            )
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                this.show_section(DatasetSection::ALL[*index], window, cx);
+            }))
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -1116,7 +1284,14 @@ impl VirtualTable {
                             .small()
                             .ghost()
                             .icon(IconName::PanelRight)
-                            .label(t!("table.details").to_string())
+                            .label(
+                                if self.embedded {
+                                    t!("table.details")
+                                } else {
+                                    t!("table.cell")
+                                }
+                                .to_string(),
+                            )
                             .selected(self.details_open)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_details(!this.details_open, cx)
@@ -1143,6 +1318,19 @@ impl VirtualTable {
                             .label(t!("table.open_tab").to_string())
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(TableChanged::OpenTab))),
                     )
+                    .when(!self.embedded && self.result_table.is_none(), |this| {
+                        this.child(
+                            Button::new("table-save-view")
+                                .small()
+                                .ghost()
+                                .icon(IconName::BookmarkPlus)
+                                .label(t!("views.save").to_string())
+                                .tooltip(t!("views.save_hint").to_string())
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(TableChanged::SaveView)),
+                                ),
+                        )
+                    })
                     .when(!self.embedded, |this| {
                         this.child(
                             Button::new("table-export")
@@ -1245,16 +1433,7 @@ impl VirtualTable {
                                 .child(t!("table.filters_all").to_string()),
                         )
                         .children(applied.into_iter().enumerate().map(|(index, filter)| {
-                            let label = if filter.column.is_empty() {
-                                t!("table.applied_search", value = filter.value).to_string()
-                            } else {
-                                t!(
-                                    "table.applied_filter",
-                                    column = filter.column,
-                                    value = filter.value
-                                )
-                                .to_string()
-                            };
+                            let label = format_filter(&filter);
                             div()
                                 .flex()
                                 .min_w_0()
@@ -1284,7 +1463,7 @@ impl VirtualTable {
     fn render_details(
         &self,
         selection: Option<CellRange>,
-        stats: Stats,
+        stats: Option<Stats>,
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1318,10 +1497,10 @@ impl VirtualTable {
                     .gap_2()
                     .child(
                         div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                            if selected.is_some() {
-                                t!("table.cell")
-                            } else {
+                            if selected.is_none() && stats.is_some() {
                                 t!("table.details")
+                            } else {
+                                t!("table.cell")
                             }
                             .to_string(),
                         ),
@@ -1369,29 +1548,34 @@ impl VirtualTable {
                         .text_color(cx.theme().muted_foreground)
                         .child(t!("table.select_cell").to_string()),
                 )
-                .children(stats.sums.into_iter().filter_map(|sum| {
-                    let value = sum.value?;
-                    Some(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .gap_2()
-                            .text_sm()
-                            .child(
+                .children(
+                    stats
+                        .into_iter()
+                        .flat_map(|stats| stats.sums)
+                        .filter_map(|sum| {
+                            let value = sum.value?;
+                            Some(
                                 div()
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("Σ {}", sum.column)),
+                                    .flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("Σ {}", sum.column)),
+                                    )
+                                    .child(
+                                        div().font_features(TABULAR_FIGURES.clone()).child(value),
+                                    ),
                             )
-                            .child(div().font_features(TABULAR_FIGURES.clone()).child(value)),
-                    )
-                }))
+                        }),
+                )
         }
     }
-}
 
-impl Render for VirtualTable {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_grid(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (count, sort, filter, selection, stats, error) = {
             let shared = self.shared.lock().expect("grid state");
             let filters = shared.query.filters.clone();
@@ -1435,7 +1619,8 @@ impl Render for VirtualTable {
                 sort,
                 filters,
                 shared.selection,
-                self.details_open.then(|| shared.stats.clone()),
+                (self.details_open && self.embedded && !self.analysis_preview)
+                    .then(|| shared.stats.clone()),
                 shared.error.clone(),
             )
         };
@@ -1448,7 +1633,9 @@ impl Render for VirtualTable {
             .flex()
             .flex_col()
             .size_full()
-            .when(!self.preview, |this| this.child(self.render_toolbar(cx)))
+            .when(!self.preview && !self.analysis_preview, |this| {
+                this.child(self.render_toolbar(cx))
+            })
             .when(!self.embedded, |this| {
                 this.child(self.render_filter(filter, cx))
             })
@@ -1500,7 +1687,7 @@ impl Render for VirtualTable {
                                     .bordered(false),
                             ),
                     )
-                    .when_some(stats, |this, stats| {
+                    .when(self.details_open, |this| {
                         this.child(self.render_details(selection, stats, narrow, cx))
                     }),
             )
@@ -1540,6 +1727,22 @@ impl Render for VirtualTable {
                         this.child(div().min_w_0().truncate().child(sort))
                     }),
             )
+    }
+}
+
+impl Render for VirtualTable {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.section {
+            DatasetSection::Table => self.render_grid(window, cx).into_any_element(),
+            DatasetSection::Details => self.render_profile(window, cx).into_any_element(),
+            DatasetSection::Analysis => self.render_analysis(window, cx).into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .when(!self.embedded, |this| this.child(self.render_sections(cx)))
+            .child(div().flex_1().min_h_0().min_w_0().child(content))
     }
 }
 
@@ -1601,4 +1804,31 @@ fn format_number(value: u64) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use csvx_engine::{Filter, GridQuery, SortKey};
+
+    use super::analysis_source;
+
+    #[test]
+    fn analysis_source_exposes_one_global_filter_as_search() {
+        let query = GridQuery {
+            filters: vec![
+                Filter::all_columns(" wholesale ".into()),
+                Filter::all_columns("north".into()),
+                Filter::all_columns("active".into()),
+            ],
+            sort: Some(SortKey::row_number(false)),
+            ..GridQuery::default()
+        };
+        let source = analysis_source(&query);
+        assert_eq!(source.search, "north");
+        assert_eq!(
+            source.filters,
+            [query.filters[0].clone(), query.filters[2].clone()]
+        );
+        assert!(source.sort.is_none());
+    }
 }

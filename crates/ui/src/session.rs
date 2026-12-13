@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use csvx_engine::analytics::AnalyticsQuery;
 use csvx_engine::{ColumnSpec, GridQuery};
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,9 @@ pub struct SessionTab {
     pub filter_value: String,
     #[serde(default)]
     pub widths: Vec<f32>,
+    /// Analysis definition shown in the panel. Filters live in `query`.
+    #[serde(default)]
+    pub analytics: Option<AnalyticsQuery>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,5 +72,68 @@ impl Session {
         if let Err(error) = std::fs::rename(&temp, &path) {
             tracing::warn!("failed to replace session: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use csvx_engine::analytics::{Aggregate, AggregateFn, AnalyticsQuery, AnalyticsSort};
+
+    use super::*;
+
+    #[test]
+    fn old_tabs_without_analytics_still_load() {
+        let tab: SessionTab = serde_json::from_str(
+            r#"{
+                "title": "basic.csv",
+                "table": "ds_basic",
+                "columns": [{"name": "amount", "duck_type": "DOUBLE"}],
+                "query": {"filters": [], "search": "", "sort": null},
+                "filter_column": "",
+                "filter_value": "",
+                "widths": [120.0]
+            }"#,
+        )
+        .expect("old session tab");
+        assert!(tab.analytics.is_none());
+        assert_eq!(tab.columns.len(), 1);
+    }
+
+    #[test]
+    fn analysis_is_restored_with_the_tab() {
+        let tab = SessionTab {
+            title: "basic.csv".into(),
+            table: "ds_basic".into(),
+            columns: vec![ColumnSpec {
+                name: "amount".into(),
+                duck_type: "DOUBLE".into(),
+            }],
+            query: GridQuery::default(),
+            filter_column: String::new(),
+            filter_value: String::new(),
+            widths: vec![120.0],
+            analytics: Some(AnalyticsQuery {
+                group_by: vec!["name".into()],
+                aggregates: vec![Aggregate {
+                    function: AggregateFn::Sum,
+                    column: "amount".into(),
+                    alias: "sum_amount".into(),
+                }],
+                sort: Some(AnalyticsSort {
+                    column: "sum_amount".into(),
+                    descending: true,
+                }),
+                ..AnalyticsQuery::default()
+            }),
+        };
+        let text = serde_json::to_string(&tab).expect("json");
+        let parsed: SessionTab = serde_json::from_str(&text).expect("parse");
+        let analytics = parsed.analytics.expect("analytics");
+        assert_eq!(analytics.group_by, vec!["name"]);
+        assert_eq!(analytics.aggregates[0].alias, "sum_amount");
+        assert_eq!(
+            analytics.sort.as_ref().map(|sort| sort.descending),
+            Some(true)
+        );
     }
 }

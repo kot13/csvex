@@ -4,16 +4,16 @@
 
 1. Move the relevant entries from `[Unreleased]` in the
    [changelog](../CHANGELOG.md) into a version section such as
-   `## [0.2.0] - YYYY-MM-DD`. Leave `[Unreleased]` at the top for future work.
+   `## [0.3.0] - YYYY-MM-DD`. Leave `[Unreleased]` at the top for future work.
 2. Update `[workspace.package].version` in [Cargo.toml](../Cargo.toml), let
    Cargo update `Cargo.lock`, and run the [workspace checks](development.md#checks).
 3. Commit the version and changelog together. Push that commit to `main` and
-   create and push its matching tag. The commands below use version `0.2.0`.
+   create and push its matching tag. The commands below use version `0.3.0`.
 
    ```sh
    git push origin main
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.3.0
+   git push origin v0.3.0
    ```
 
 The [release workflow](../.github/workflows/release.yml) validates the tag

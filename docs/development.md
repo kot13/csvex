@@ -25,6 +25,10 @@ To verify MCP setup, enable MCP in Settings and send the copied connection
 prompt in a local Codex or Claude Code chat. For DSH, add the copied YAML to
 the active profile's `cordis.patch.yml` and restart DSH. Open a dataset tab and
 send the copied test prompt in the connected client to check `get_active_dataset`.
+For an analytics smoke test, open the dataset's Analysis section, configure grouping, and use
+the returned `analytics` definition as `run_analysis.query`. Use the result id
+with `open_result_tab`. Save a view and a SQL query in the app, then check both
+definitions with `list_saved_views` and `get_saved_view`.
 
 To smoke-test the GUI import flow without the file picker, open a fixture on
 startup and confirm the import automatically.
@@ -120,11 +124,11 @@ build profile. Measure database and DMG sizes from the resulting files.
 
 | Path | Responsibility |
 |---|---|
-| [`crates/engine`](../crates/engine) | DuckDB actor on a dedicated thread, import, paging, SQL, materialization, export, and cancellation |
+| [`crates/engine`](../crates/engine) | DuckDB actor on a dedicated thread, import, paging, SQL, analysis SQL, profiling SQL, materialization, export, and cancellation |
 | [`crates/ipc`](../crates/ipc) | Local Unix-socket contract, NDJSON framing, data directory, and MCP connection commands |
-| [`crates/service`](../crates/service) | Query Service, dataset catalog, result store, IPC server, description, preview, and export |
+| [`crates/service`](../crates/service) | Query Service, dataset catalog, result store, profiling, analysis, saved-view bridge, IPC server, description, preview, and export |
 | [`crates/mcp`](../crates/mcp) | MCP stdio server on `rmcp`, IPC client, and SEP-2640 skills |
-| [`crates/ui`](../crates/ui) | GPUI Kit workspace, virtualized grid, SQL console, settings, and session state |
+| [`crates/ui`](../crates/ui) | GPUI Kit workspace, virtualized grid, Table/Details/Analysis sections, saved views, SQL console, settings, and session state |
 | [`crates/app`](../crates/app) | Application entry point |
 | [`xtask`](../xtask) | Fixture generation and packaging |
 
