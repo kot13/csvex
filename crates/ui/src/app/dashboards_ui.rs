@@ -7,12 +7,16 @@ use chrono::{Local, TimeZone};
 use csvx_engine::{ColumnSpec, Filter, FilterOp, GridQuery};
 use csvx_service::{
     Dashboard, DashboardCommit, DashboardDetails, DashboardExecution, DashboardPoint,
-    DashboardWidget, DashboardWidgetData, DashboardWidgetError, MAX_DASHBOARD_WIDGETS,
-    ServiceError,
+    DashboardWidget, DashboardWidgetData, DashboardWidgetError, DashboardWidgetLayout,
+    MAX_DASHBOARD_WIDGETS, ServiceError,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::chart::BarChart;
+use gpui_kit::component::grid_layout::{
+    GridArea, GridItem, GridLayoutEvent, GridLayoutState, grid_drag_handle,
+    grid_layout as component_grid_layout,
+};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::plot::shape::BarAlignment;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -26,7 +30,8 @@ use rust_i18n::t;
 use super::{Screen, Workspace, library::Destination};
 use crate::dashboards::{
     WidgetOption, format_metric_value, new_dashboard_id, new_widget_id, pinned_options,
-    row_count_option, sql_widget_options, unique_title, widget_options,
+    row_count_option, sql_widget_options, unique_title, widget_layouts, widget_options,
+    widget_reading_order,
 };
 use crate::virtual_table::VirtualTable;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -63,6 +68,8 @@ pub(super) struct DashboardTab {
     draft: bool,
     filters_open: bool,
     pub focus: FocusHandle,
+    /// Grid placement of the cards; stays in sync with `dashboard.widgets`.
+    pub layout: Entity<GridLayoutState>,
     _subscriptions: Vec<Subscription>,
     pub columns: Vec<ColumnSpec>,
     pub schema_loading: bool,
@@ -218,6 +225,39 @@ fn format_number_float(value: f64) -> String {
 fn updated_text(ms: Option<u64>) -> Option<String> {
     let date = Local.timestamp_millis_opt(ms? as i64).single()?;
     Some(date.format("%H:%M").to_string())
+}
+
+fn dashboard_areas(board: &Dashboard) -> Vec<GridArea> {
+    board
+        .widgets
+        .iter()
+        .zip(widget_layouts(board))
+        .map(|(widget, layout)| {
+            GridArea::new(widget.id.clone())
+                .col(layout.col)
+                .row(layout.row)
+                .col_span(layout.col_span)
+                .row_span(layout.row_span)
+                .min_span(1, 1)
+        })
+        .collect()
+}
+
+fn apply_areas_to_dashboard(board: &mut Dashboard, areas: &[GridArea]) {
+    for widget in &mut board.widgets {
+        if let Some(area) = areas.iter().find(|area| area.id.as_ref() == widget.id) {
+            widget.layout = Some(DashboardWidgetLayout {
+                col: area.col,
+                row: area.row,
+                col_span: area.col_span,
+                row_span: area.row_span,
+            });
+        }
+    }
+}
+
+fn dashboard_has_saved_layout(board: &Dashboard) -> bool {
+    board.widgets.iter().any(|widget| widget.layout.is_some())
 }
 
 fn widget_error_text(error: &DashboardWidgetError) -> String {
@@ -574,6 +614,7 @@ impl Workspace {
             tab.refreshing = false;
             tab.dashboard = dashboard.clone();
             tab.runs.clear();
+            self.sync_dashboard_layout(index, cx);
             self.load_dashboard_schema(index, window, cx);
         }
         Ok(dashboard.details())
@@ -659,9 +700,22 @@ impl Workspace {
         let filter_value = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("dashboards.filter_hint").to_string())
         });
+        let areas = dashboard_areas(&dashboard);
+        let layout = cx.new(|cx| {
+            GridLayoutState::new(cx)
+                .cols(usize::from(dashboard.effective_columns()))
+                .default_areas(areas)
+        });
+        let dashboard_id = dashboard.id.clone();
         let subscriptions = vec![
             cx.observe(&filter_op, |_, _, cx| cx.notify()),
             cx.observe(&filter_value, |_, _, cx| cx.notify()),
+            cx.observe(&layout, |_, _, cx| cx.notify()),
+            cx.subscribe(&layout, move |this, _, event: &GridLayoutEvent, cx| {
+                if let GridLayoutEvent::Change(areas) = event {
+                    this.apply_dashboard_layout(&dashboard_id, areas, cx);
+                }
+            }),
         ];
         DashboardTab {
             dashboard,
@@ -670,6 +724,7 @@ impl Workspace {
             draft: false,
             filters_open: false,
             focus: cx.focus_handle(),
+            layout,
             _subscriptions: subscriptions,
             columns: Vec::new(),
             schema_loading: true,
@@ -882,14 +937,65 @@ impl Workspace {
         dashboard_id: &str,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self
+        let Some(tab) = self
             .dashboard_tabs
             .iter_mut()
             .find(|tab| tab.dashboard.id == dashboard_id)
-        {
-            tab.presenting = !tab.presenting;
-            cx.notify();
+        else {
+            return;
+        };
+        tab.presenting = !tab.presenting;
+        let presenting = tab.presenting;
+        let layout = tab.layout.clone();
+        layout.update(cx, |state, cx| {
+            state.set_draggable(!presenting, cx);
+            state.set_resizable(!presenting, cx);
+        });
+        cx.notify();
+    }
+
+    fn sync_dashboard_layout(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.dashboard_tabs.get(index) else {
+            return;
+        };
+        let areas = dashboard_areas(&tab.dashboard);
+        let columns = usize::from(tab.dashboard.effective_columns()).max(1);
+        let presenting = tab.presenting;
+        let layout = tab.layout.clone();
+        layout.update(cx, |state, cx| {
+            state.set_cols(columns, cx);
+            state.set_areas(areas, cx);
+            state.set_draggable(!presenting, cx);
+            state.set_resizable(!presenting, cx);
+        });
+    }
+
+    fn persist_dashboard_layout_from_state(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.dashboard_tabs.get(index) else {
+            return;
+        };
+        if !dashboard_has_saved_layout(&tab.dashboard) {
+            return;
         }
+        let areas = tab.layout.read(cx).areas().to_vec();
+        apply_areas_to_dashboard(&mut self.dashboard_tabs[index].dashboard, &areas);
+    }
+
+    fn apply_dashboard_layout(
+        &mut self,
+        dashboard_id: &str,
+        areas: &[GridArea],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .dashboard_tabs
+            .iter()
+            .position(|tab| tab.dashboard.id == dashboard_id)
+        else {
+            return;
+        };
+        apply_areas_to_dashboard(&mut self.dashboard_tabs[index].dashboard, areas);
+        self.commit_dashboard(dashboard_id, cx);
     }
 
     pub(super) fn focus_dashboard_filter(
@@ -957,8 +1063,10 @@ impl Workspace {
             column: option.column,
             label: option.label_column,
             value: option.value_column,
+            layout: None,
         });
         self.dashboard_tabs[index].add_open = false;
+        self.sync_dashboard_layout(index, cx);
         self.commit_dashboard(dashboard_id, cx);
         self.request_dashboard_refresh(dashboard_id, window, cx);
     }
@@ -982,6 +1090,8 @@ impl Workspace {
             .widgets
             .retain(|widget| widget.id != widget_id);
         self.dashboard_tabs[index].runs.remove(widget_id);
+        self.sync_dashboard_layout(index, cx);
+        self.persist_dashboard_layout_from_state(index, cx);
         self.commit_dashboard(dashboard_id, cx);
         self.request_dashboard_refresh(dashboard_id, window, cx);
     }
@@ -1000,15 +1110,47 @@ impl Workspace {
         else {
             return;
         };
-        let widgets = &mut self.dashboard_tabs[index].dashboard.widgets;
-        let Some(position) = widgets.iter().position(|widget| widget.id == widget_id) else {
-            return;
-        };
-        let target = position as isize + delta;
-        if target < 0 || target >= widgets.len() as isize {
-            return;
+        if dashboard_has_saved_layout(&self.dashboard_tabs[index].dashboard) {
+            let board = &self.dashboard_tabs[index].dashboard;
+            let layouts = widget_layouts(board);
+            let mut order = board
+                .widgets
+                .iter()
+                .zip(layouts)
+                .map(|(widget, layout)| (widget.id.clone(), layout))
+                .collect::<Vec<_>>();
+            order.sort_by_key(|(_, layout)| (layout.row, layout.col));
+            let Some(position) = order.iter().position(|(id, _)| id == widget_id) else {
+                return;
+            };
+            let target = position as isize + delta;
+            if target < 0 || target >= order.len() as isize {
+                return;
+            }
+            let target = target as usize;
+            let (other_id, other_layout) = order[target].clone();
+            let (_, own_layout) = order[position].clone();
+            for widget in &mut self.dashboard_tabs[index].dashboard.widgets {
+                if widget.id == widget_id {
+                    widget.layout = Some(other_layout);
+                } else if widget.id == other_id {
+                    widget.layout = Some(own_layout);
+                }
+            }
+            self.sync_dashboard_layout(index, cx);
+            self.persist_dashboard_layout_from_state(index, cx);
+        } else {
+            let widgets = &mut self.dashboard_tabs[index].dashboard.widgets;
+            let Some(position) = widgets.iter().position(|widget| widget.id == widget_id) else {
+                return;
+            };
+            let target = position as isize + delta;
+            if target < 0 || target >= widgets.len() as isize {
+                return;
+            }
+            widgets.swap(position, target as usize);
+            self.sync_dashboard_layout(index, cx);
         }
-        widgets.swap(position, target as usize);
         self.commit_dashboard(dashboard_id, cx);
     }
 
@@ -1018,14 +1160,17 @@ impl Workspace {
         columns: u8,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self
+        let Some(index) = self
             .dashboard_tabs
-            .iter_mut()
-            .find(|tab| tab.dashboard.id == dashboard_id)
-        {
-            tab.dashboard.columns = columns.clamp(1, 3);
-            self.commit_dashboard(dashboard_id, cx);
-        }
+            .iter()
+            .position(|tab| tab.dashboard.id == dashboard_id)
+        else {
+            return;
+        };
+        self.dashboard_tabs[index].dashboard.columns = columns.clamp(1, 3);
+        self.sync_dashboard_layout(index, cx);
+        self.persist_dashboard_layout_from_state(index, cx);
+        self.commit_dashboard(dashboard_id, cx);
     }
 
     fn commit_dashboard(&mut self, dashboard_id: &str, cx: &mut Context<Self>) {
@@ -1385,10 +1530,12 @@ impl Workspace {
                 column: option.column,
                 label: option.label_column,
                 value: option.value_column,
+                layout: None,
             });
         }
         self.new_sql_widget = None;
         self.dashboard_notice = None;
+        self.sync_dashboard_layout(index, cx);
         self.commit_dashboard(&dashboard_id, cx);
         self.request_dashboard_refresh(&dashboard_id, window, cx);
     }
@@ -2037,11 +2184,6 @@ impl Workspace {
         let exit_id = dashboard_id.clone();
         let retry_id = dashboard_id.clone();
         let narrow = window.viewport_size().width < px(760.);
-        let columns = if narrow {
-            1
-        } else {
-            tab.dashboard.effective_columns()
-        };
         let dataset_title = self
             .library
             .tables
@@ -2211,20 +2353,27 @@ impl Workspace {
                 })
                 .into_any_element()
         } else {
-            let mut grid = div()
+            let mut layout = component_grid_layout("dashboard-grid-layout", &tab.layout, cx)
+                .row_height(rems(8.))
+                .accessibility_label(t!("dashboards.grid").to_string())
+                .when(narrow, |layout| layout.reflow(1));
+            for (position, widget) in tab.dashboard.widgets.iter().enumerate() {
+                layout = layout.item(
+                    GridItem::new(widget.id.clone())
+                        .accessibility_label(widget.title.clone())
+                        .drag_handle_only(true)
+                        .rounded_md()
+                        .child(self.render_dashboard_card(index, position, widget, cx)),
+                );
+            }
+            div()
                 .id("dashboard-grid")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .flex()
-                .flex_wrap()
-                .content_start()
-                .gap_3()
-                .p_4();
-            for (position, widget) in tab.dashboard.widgets.iter().enumerate() {
-                grid = grid.child(self.render_dashboard_card(index, position, widget, columns, cx));
-            }
-            grid.into_any_element()
+                .p_4()
+                .child(layout)
+                .into_any_element()
         };
 
         let mut root = div()
@@ -2520,7 +2669,6 @@ impl Workspace {
         tab_index: usize,
         position: usize,
         widget: &DashboardWidget,
-        columns: u8,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tab = &self.dashboard_tabs[tab_index];
@@ -2534,11 +2682,13 @@ impl Workspace {
         let updated = updated_text(run.and_then(|run| run.updated_at_ms));
         let widget_id = widget.id.clone();
         let view_id = widget.view.clone();
-        let width = if columns == 1 || tab.dashboard.widgets.len() == 1 {
-            relative(1.0)
-        } else {
-            relative(1.0 / f32::from(columns) - 0.01)
-        };
+        let order = widget_reading_order(&tab.dashboard);
+        let order_position = order
+            .iter()
+            .position(|id| id == &widget.id)
+            .unwrap_or(position);
+        let can_move_left = order_position > 0;
+        let can_move_right = order_position + 1 < order.len();
         let measure = if !widget.column.is_empty() {
             widget.column.clone()
         } else if !widget.label.is_empty() || !widget.value.is_empty() {
@@ -2555,8 +2705,7 @@ impl Workspace {
             widget.measure.clone()
         };
         let mut card = div()
-            .w(width)
-            .min_w(px(260.))
+            .size_full()
             .flex()
             .flex_col()
             .rounded_md()
@@ -2574,7 +2723,7 @@ impl Workspace {
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        div()
+                        grid_drag_handle(&tab.layout, widget.id.clone())
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -2638,7 +2787,7 @@ impl Workspace {
                                 .xsmall()
                                 .ghost()
                                 .label("←".to_string())
-                                .disabled(position == 0)
+                                .disabled(!can_move_left)
                                 .tooltip(t!("dashboards.move_left").to_string())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.move_dashboard_widget(
@@ -2654,7 +2803,7 @@ impl Workspace {
                                 .xsmall()
                                 .ghost()
                                 .label("→".to_string())
-                                .disabled(position + 1 == tab.dashboard.widgets.len())
+                                .disabled(!can_move_right)
                                 .tooltip(t!("dashboards.move_right").to_string())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.move_dashboard_widget(
@@ -2685,7 +2834,8 @@ impl Workspace {
 
         let body = if loading && run.is_none() {
             div()
-                .h(px(190.))
+                .flex_1()
+                .min_h_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2706,7 +2856,8 @@ impl Workspace {
                             widget_error_body(error, danger)
                         } else {
                             div()
-                                .h(px(190.))
+                                .flex_1()
+                                .min_h_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2730,7 +2881,8 @@ impl Workspace {
                             widget_error_body(error, danger)
                         } else if points.is_empty() {
                             div()
-                                .h(px(190.))
+                                .flex_1()
+                                .min_h_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2759,7 +2911,8 @@ impl Workspace {
                                 .tooltip_value(|_, value| format_number_float(value).into())
                                 .accessibility_label(widget.title.clone());
                             div()
-                                .h(px(190.))
+                                .flex_1()
+                                .min_h_0()
                                 .flex()
                                 .flex_col()
                                 .p_2()
@@ -2778,7 +2931,8 @@ impl Workspace {
                 }
             } else {
                 div()
-                    .h(px(190.))
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2789,7 +2943,8 @@ impl Workspace {
             }
         } else {
             div()
-                .h(px(190.))
+                .flex_1()
+                .min_h_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2818,7 +2973,7 @@ impl Workspace {
                     .child(t!("dashboards.filters_ignored", filters = ignored).to_string()),
             );
         }
-        card = card.child(body).child(div().flex_1()).child(
+        card = card.child(body).child(
             div()
                 .flex()
                 .items_center()
@@ -2843,7 +2998,8 @@ impl Workspace {
 
 fn widget_error_body(error: &DashboardWidgetError, danger: Hsla) -> AnyElement {
     div()
-        .h(px(190.))
+        .flex_1()
+        .min_h_0()
         .flex()
         .items_center()
         .justify_center()

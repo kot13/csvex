@@ -153,6 +153,24 @@ library:
   delete_detail:
     en: "Dataset %{name} will be removed from the workspace and its tabs will close. The source CSV is stored separately."
     ru: "Датасет %{name} будет удалён из рабочего пространства, а его вкладки закроются. Исходный CSV хранится отдельно."
+  rename:
+    en: Rename dataset
+    ru: Переименовать датасет
+  rename_name:
+    en: Dataset name
+    ru: Название датасета
+  rename_hint:
+    en: Name shown in the library and tabs
+    ru: Название в библиотеке и вкладках
+  rename_save:
+    en: Save name
+    ru: Сохранить название
+  rename_required:
+    en: Enter a name.
+    ru: Введите название.
+  rename_too_long:
+    en: The name is too long.
+    ru: Название слишком длинное.
   loading:
     en: Loading datasets…
     ru: Загружаем датасеты…
@@ -550,6 +568,27 @@ profile:
   quartiles:
     en: quartiles
     ru: квартили
+  dataset_description:
+    en: Dataset description
+    ru: Описание датасета
+  dataset_note_hint:
+    en: Describe what this dataset contains. Saved with the dataset and shared with MCP agents.
+    ru: Опишите, что содержит датасет. Сохраняется вместе с датасетом и доступно MCP-агентам.
+  column_description:
+    en: Column description
+    ru: Описание колонки
+  column_note_hint:
+    en: Explain what this column means. Saved with the dataset and shared with MCP agents.
+    ru: Опишите смысл колонки. Сохраняется вместе с датасетом и доступно MCP-агентам.
+  save_note:
+    en: Save description
+    ru: Сохранить описание
+  saving_note:
+    en: Saving…
+    ru: Сохраняем…
+  note_saved:
+    en: Saved
+    ru: Сохранено
 
 settings:
   title:
@@ -874,6 +913,9 @@ dashboards:
   columns:
     en: Grid columns
     ru: Колонки сетки
+  grid:
+    en: Dashboard cards
+    ru: Карточки дашборда
   title:
     en: Dashboards
     ru: Дашборды

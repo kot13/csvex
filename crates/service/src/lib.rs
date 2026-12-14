@@ -23,8 +23,8 @@ pub use dashboard::{
     CreateDashboardParams, Dashboard, DashboardData, DashboardDetails, DashboardExecution,
     DashboardPage, DashboardPoint, DashboardSummary, DashboardWidget, DashboardWidgetData,
     DashboardWidgetDetails, DashboardWidgetError, DashboardWidgetInput, DashboardWidgetKind,
-    DeleteDashboardParams, MAX_DASHBOARD_CHART_POINTS, MAX_DASHBOARD_WIDGETS, MAX_WIDGET_SQL_ROWS,
-    UpdateDashboardParams, WidgetFilters, chart_points,
+    DashboardWidgetLayout, DeleteDashboardParams, MAX_DASHBOARD_CHART_POINTS,
+    MAX_DASHBOARD_WIDGETS, MAX_WIDGET_SQL_ROWS, UpdateDashboardParams, WidgetFilters, chart_points,
 };
 pub use dataset::{
     ActiveDatasetContext, ColumnDescription, ColumnDetail, ColumnProfile, DatasetDescription,

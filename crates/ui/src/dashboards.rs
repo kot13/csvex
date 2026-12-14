@@ -13,7 +13,7 @@ use csvx_engine::sql::numeric_type;
 use csvx_engine::{AnalyticsQuery, ColumnSpec, GridQuery};
 use csvx_service::{
     Dashboard, DashboardDetails, DashboardPage, DashboardSummary, DashboardWidgetKind,
-    SavedViewDetails,
+    DashboardWidgetLayout, SavedViewDetails,
 };
 use csvx_service::{apply_columns, prune_analytics};
 use rust_i18n::t;
@@ -23,6 +23,95 @@ use crate::settings::Settings;
 use crate::views::ViewStore;
 
 pub const DASHBOARDS_VERSION: u32 = 1;
+
+/// Cards are two grid rows tall by default, so one card has the height the
+/// metric and chart bodies were designed for.
+pub const DEFAULT_WIDGET_ROW_SPAN: usize = 2;
+
+fn layouts_overlap(a: &DashboardWidgetLayout, b: &DashboardWidgetLayout) -> bool {
+    a.col < b.col.saturating_add(b.col_span)
+        && b.col < a.col.saturating_add(a.col_span)
+        && a.row < b.row.saturating_add(b.row_span)
+        && b.row < a.row.saturating_add(a.row_span)
+}
+
+/// Placements for every widget: saved placements when present, and a stable
+/// row-major flow for old dashboards and cards that were never arranged.
+pub fn widget_layouts(board: &Dashboard) -> Vec<DashboardWidgetLayout> {
+    let columns = usize::from(board.effective_columns()).max(1);
+    let mut layouts = vec![None; board.widgets.len()];
+    let mut occupied = Vec::new();
+    let mut any_saved = false;
+    for (index, widget) in board.widgets.iter().enumerate() {
+        if let Some(layout) = widget.layout {
+            any_saved = true;
+            let layout = layout.clamped(columns);
+            layouts[index] = Some(layout);
+            occupied.push(layout);
+        }
+    }
+    if !any_saved {
+        let single = board.widgets.len() == 1;
+        for (index, layout) in layouts.iter_mut().enumerate() {
+            *layout = Some(if single {
+                DashboardWidgetLayout {
+                    col: 0,
+                    row: 0,
+                    col_span: columns,
+                    row_span: DEFAULT_WIDGET_ROW_SPAN,
+                }
+            } else {
+                DashboardWidgetLayout {
+                    col: index % columns,
+                    row: (index / columns) * DEFAULT_WIDGET_ROW_SPAN,
+                    col_span: 1,
+                    row_span: DEFAULT_WIDGET_ROW_SPAN,
+                }
+            });
+        }
+        return layouts.into_iter().flatten().collect();
+    }
+    for slot in &mut layouts {
+        if slot.is_some() {
+            continue;
+        }
+        let mut row = 0;
+        'search: loop {
+            for col in 0..columns {
+                let candidate = DashboardWidgetLayout {
+                    col,
+                    row,
+                    col_span: 1,
+                    row_span: DEFAULT_WIDGET_ROW_SPAN,
+                };
+                if occupied
+                    .iter()
+                    .any(|other| layouts_overlap(other, &candidate))
+                {
+                    continue;
+                }
+                *slot = Some(candidate);
+                occupied.push(candidate);
+                break 'search;
+            }
+            row += 1;
+        }
+    }
+    layouts.into_iter().flatten().collect()
+}
+
+/// Widget ids in the order the cards read on screen.
+pub fn widget_reading_order(board: &Dashboard) -> Vec<String> {
+    let layouts = widget_layouts(board);
+    let mut order = board
+        .widgets
+        .iter()
+        .zip(layouts)
+        .map(|(widget, layout)| (widget.id.clone(), layout))
+        .collect::<Vec<_>>();
+    order.sort_by_key(|(_, layout)| (layout.row, layout.col));
+    order.into_iter().map(|(id, _)| id).collect()
+}
 
 #[derive(Clone, PartialEq)]
 pub struct WidgetOption {
@@ -522,6 +611,7 @@ mod tests {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                layout: None,
             }],
         }
     }
@@ -612,6 +702,7 @@ mod tests {
             column: option.column,
             label: option.label_column,
             value: option.value_column,
+            layout: None,
         });
         assert!(same.already_pinned(&dashboard));
         assert!(!row_count_option(GridQuery::default()).already_pinned(&dashboard));
@@ -629,6 +720,57 @@ mod tests {
                 .search,
             "north"
         );
+    }
+
+    #[test]
+    fn layouts_flow_in_order_and_keep_saved_placements() {
+        let mut dashboard = sample();
+        dashboard.columns = 2;
+        for index in 2..=5 {
+            dashboard.widgets.push(DashboardWidget {
+                id: format!("widget_{index}"),
+                kind: DashboardWidgetKind::Metric,
+                title: format!("Widget {index}"),
+                view: format!("view_{index}"),
+                analytics: None,
+                measure: "sum_amount".into(),
+                sql: None,
+                column: String::new(),
+                label: String::new(),
+                value: String::new(),
+                layout: None,
+            });
+        }
+        let flow = widget_layouts(&dashboard);
+        assert_eq!((flow[0].col, flow[0].row), (0, 0));
+        assert_eq!((flow[1].col, flow[1].row), (1, 0));
+        assert_eq!((flow[2].col, flow[2].row), (0, 2));
+        assert_eq!((flow[3].col, flow[3].row), (1, 2));
+
+        dashboard.columns = 3;
+        dashboard.widgets[0].layout = Some(DashboardWidgetLayout {
+            col: 2,
+            row: 1,
+            col_span: 1,
+            row_span: 4,
+        });
+        dashboard.widgets[1].layout = Some(DashboardWidgetLayout {
+            col: 1,
+            row: 0,
+            col_span: 1,
+            row_span: 2,
+        });
+        let placed = widget_layouts(&dashboard);
+        assert_eq!(placed[0], dashboard.widgets[0].layout.unwrap());
+        assert_eq!(placed[1], dashboard.widgets[1].layout.unwrap());
+        // Unarranged cards fill free cells without overlapping placed ones.
+        assert_eq!((placed[2].col, placed[2].row), (0, 0));
+        for (index, layout) in placed.iter().enumerate().skip(2) {
+            for other in &placed[2..index.min(placed.len())] {
+                assert!(!layouts_overlap(layout, other));
+            }
+        }
+        assert_eq!(widget_reading_order(&dashboard)[0], "widget_3");
     }
 
     #[test]

@@ -11,8 +11,8 @@ use duckdb::{Connection, appender_params_from_iter, params, params_from_iter};
 use crate::Request;
 use crate::error::{EngineError, EngineResult};
 use crate::schema::{
-    Catalog, CatalogTable, ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page,
-    ProgressEvent, QueryResult, SavedTable, Stats, TableInfo,
+    Catalog, CatalogTable, ColumnNote, ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page,
+    ProgressEvent, QueryResult, SavedTable, Stats, TableInfo, TableNotes,
 };
 use crate::sql::{
     bounded_page_sql, copy_to_csv_sql, count_query_sql, count_sql, create_table_sql,
@@ -27,6 +27,16 @@ pub(crate) struct Actor {
 }
 
 const IMPORT_CATALOG: &str = "__csvx_imports";
+
+/// A comment value for DuckDB, or SQL NULL when the note is being cleared.
+fn comment_value(description: &str) -> String {
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        "NULL".into()
+    } else {
+        quote_literal(trimmed)
+    }
+}
 
 impl Actor {
     pub(crate) fn new(conn: Connection, events: async_channel::Sender<ProgressEvent>) -> Self {
@@ -79,8 +89,34 @@ impl Actor {
             Request::SavedTableInfo { table, reply } => {
                 let _ = reply.send_blocking(self.saved_table_info(&table));
             }
+            Request::SavedTableNotes { table, reply } => {
+                let _ = reply.send_blocking(self.saved_table_notes(&table));
+            }
+            Request::SetTableDescription {
+                table,
+                description,
+                reply,
+            } => {
+                let _ = reply.send_blocking(self.set_table_description(&table, &description));
+            }
+            Request::SetColumnDescription {
+                table,
+                column,
+                description,
+                reply,
+            } => {
+                let _ =
+                    reply.send_blocking(self.set_column_description(&table, &column, &description));
+            }
             Request::DeleteSavedTable { table, reply } => {
                 let _ = reply.send_blocking(self.delete_saved_table(&table));
+            }
+            Request::RenameSavedTable {
+                table,
+                title,
+                reply,
+            } => {
+                let _ = reply.send_blocking(self.rename_saved_table(&table, &title));
             }
             Request::PageQuery {
                 table,
@@ -344,7 +380,7 @@ impl Actor {
     fn saved_tables(&self) -> EngineResult<Vec<SavedTable>> {
         self.ensure_import_catalog()?;
         let mut statement = self.conn.prepare(
-            "SELECT tables.table_name, imports.title
+            "SELECT tables.table_name, imports.title, tables.comment
              FROM duckdb_tables() AS tables
              LEFT JOIN main.__csvx_imports AS imports ON imports.table_name = tables.table_name
              WHERE tables.database_name = current_database() AND tables.schema_name = 'main'
@@ -360,7 +396,12 @@ impl Actor {
                     .filter(|(_, stamp)| stamp.bytes().all(|byte| byte.is_ascii_digit()))
                     .map_or_else(|| name.clone(), |(stem, _)| stem.to_string())
             });
-            Ok(SavedTable { name, title })
+            let description: Option<String> = row.get(2)?;
+            Ok(SavedTable {
+                name,
+                title,
+                description: description.unwrap_or_default(),
+            })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -484,6 +525,88 @@ impl Actor {
             columns,
             rows,
         })
+    }
+
+    fn saved_table_notes(&self, table: &str) -> EngineResult<TableNotes> {
+        self.saved_table_name(table)?;
+        let description: Option<String> = self.conn.query_row(
+            "SELECT comment FROM duckdb_tables()
+             WHERE database_name = current_database() AND schema_name = 'main'
+               AND NOT temporary AND NOT internal AND table_name = ?",
+            [table],
+            |row| row.get(0),
+        )?;
+        let mut statement = self.conn.prepare(
+            "SELECT column_name, comment FROM duckdb_columns()
+             WHERE database_name = current_database() AND schema_name = 'main'
+               AND NOT internal AND table_name = ?
+             ORDER BY column_index",
+        )?;
+        let columns = statement
+            .query_map([table], |row| {
+                let name: String = row.get(0)?;
+                let comment: Option<String> = row.get(1)?;
+                Ok(ColumnNote {
+                    name,
+                    description: comment.unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(TableNotes {
+            description: description.unwrap_or_default(),
+            columns,
+        })
+    }
+
+    fn set_table_description(&self, table: &str, description: &str) -> EngineResult<()> {
+        let qualified = self.saved_table_name(table)?;
+        let value = comment_value(description);
+        self.conn
+            .execute_batch(&format!("COMMENT ON TABLE {qualified} IS {value}"))?;
+        Ok(())
+    }
+
+    fn set_column_description(
+        &self,
+        table: &str,
+        column: &str,
+        description: &str,
+    ) -> EngineResult<()> {
+        let qualified = self.saved_table_name(table)?;
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM duckdb_columns()
+             WHERE database_name = current_database() AND schema_name = 'main'
+               AND NOT internal AND table_name = ? AND column_name = ?",
+            params![table, column],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(EngineError::InvalidInput(format!(
+                "unknown column for description: {column}"
+            )));
+        }
+        let value = comment_value(description);
+        self.conn.execute_batch(&format!(
+            "COMMENT ON COLUMN {qualified}.{} IS {value}",
+            quote_ident(column)
+        ))?;
+        Ok(())
+    }
+
+    fn rename_saved_table(&mut self, table: &str, title: &str) -> EngineResult<()> {
+        self.saved_table_name(table)?;
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "dataset title must not be empty".into(),
+            ));
+        }
+        self.ensure_import_catalog()?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO main.__csvx_imports (table_name, title) VALUES (?, ?)",
+            params![table, title],
+        )?;
+        Ok(())
     }
 
     fn delete_saved_table(&mut self, table: &str) -> EngineResult<()> {

@@ -203,6 +203,7 @@ fn dashboard_details() -> DashboardDetails {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                layout: None,
             },
             DashboardWidgetDetails {
                 widget_id: "widget_rows".into(),
@@ -222,6 +223,7 @@ fn dashboard_details() -> DashboardDetails {
                     }],
                     ..Default::default()
                 })),
+                layout: None,
             },
         ],
     }

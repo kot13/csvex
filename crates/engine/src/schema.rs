@@ -38,6 +38,22 @@ pub struct TableInfo {
 pub struct SavedTable {
     pub name: String,
     pub title: String,
+    /// User description stored as the DuckDB table comment.
+    pub description: String,
+}
+
+/// User descriptions for one saved table and its columns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableNotes {
+    pub description: String,
+    pub columns: Vec<ColumnNote>,
+}
+
+/// The description of one column, stored as its DuckDB column comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnNote {
+    pub name: String,
+    pub description: String,
 }
 
 /// One table or view visible to SQL completion.

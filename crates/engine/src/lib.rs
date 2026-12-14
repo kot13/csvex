@@ -12,8 +12,9 @@ use duckdb::InterruptHandle;
 pub use analytics::{Aggregate, AggregateFn, AnalyticsQuery, AnalyticsSort};
 pub use error::{EngineError, EngineResult};
 pub use schema::{
-    Catalog, CatalogTable, ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery, Inspection,
-    Page, ProgressEvent, QueryResult, SavedTable, SortKey, Stats, TableInfo,
+    Catalog, CatalogTable, ColumnNote, ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery,
+    Inspection, Page, ProgressEvent, QueryResult, SavedTable, SortKey, Stats, TableInfo,
+    TableNotes,
 };
 
 pub type Reply<T> = async_channel::Sender<EngineResult<T>>;
@@ -49,8 +50,28 @@ pub(crate) enum Request {
         table: String,
         reply: Reply<TableInfo>,
     },
+    SavedTableNotes {
+        table: String,
+        reply: Reply<TableNotes>,
+    },
+    SetTableDescription {
+        table: String,
+        description: String,
+        reply: Reply<()>,
+    },
+    SetColumnDescription {
+        table: String,
+        column: String,
+        description: String,
+        reply: Reply<()>,
+    },
     DeleteSavedTable {
         table: String,
+        reply: Reply<()>,
+    },
+    RenameSavedTable {
+        table: String,
+        title: String,
         reply: Reply<()>,
     },
     PageQuery {
@@ -224,6 +245,50 @@ impl EngineHandle {
     pub async fn delete_saved_table(&self, table: String) -> EngineResult<()> {
         self.call(|reply| Request::DeleteSavedTable { table, reply })
             .await
+    }
+
+    /// Change the display title of a saved table without changing its name.
+    pub async fn rename_saved_table(&self, table: String, title: String) -> EngineResult<()> {
+        self.call(|reply| Request::RenameSavedTable {
+            table,
+            title,
+            reply,
+        })
+        .await
+    }
+
+    /// Table and column descriptions stored as DuckDB comments.
+    pub async fn saved_table_notes(&self, table: String) -> EngineResult<TableNotes> {
+        self.call(|reply| Request::SavedTableNotes { table, reply })
+            .await
+    }
+
+    pub async fn set_table_description(
+        &self,
+        table: String,
+        description: String,
+    ) -> EngineResult<()> {
+        self.call(|reply| Request::SetTableDescription {
+            table,
+            description,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn set_column_description(
+        &self,
+        table: String,
+        column: String,
+        description: String,
+    ) -> EngineResult<()> {
+        self.call(|reply| Request::SetColumnDescription {
+            table,
+            column,
+            description,
+            reply,
+        })
+        .await
     }
 
     pub async fn page(

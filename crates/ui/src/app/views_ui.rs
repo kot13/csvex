@@ -354,6 +354,7 @@ impl Workspace {
                                     query,
                                     filter_column: String::new(),
                                     filter_value: String::new(),
+                                    chart_width: 340.0,
                                     analytics,
                                 };
                                 let index = this.add_table(tab, info.rows, None, window, cx);

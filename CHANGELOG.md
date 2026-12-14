@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-14
+
+### Added
+
+- Dashboard cards can be dragged by their title and resized from the corner;
+  placement and spans are saved in `dashboards.json` (`widgets[].layout`), and
+  old dashboards keep their row-major grid until arranged.
+- The Analysis chart sidebar has a draggable divider between 220 and 900 px;
+  its width is restored from `workspace.json`.
+- Dataset and column descriptions can be edited in the Details section and are
+  stored as DuckDB comments in `workspace.duckdb`. MCP `list_datasets`,
+  `describe_dataset` and `profile_column` return them to the agent.
+- Saved datasets can be renamed from the library row menu without changing the
+  table name, open tab source, or CSV file; MCP dataset titles follow the new
+  name.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

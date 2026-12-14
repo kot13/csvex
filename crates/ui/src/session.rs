@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::Settings;
 
+/// Initial width of the chart sidebar in the Analysis section.
+pub const DEFAULT_ANALYSIS_CHART_WIDTH: f32 = 340.0;
+
+fn default_analysis_chart_width() -> f32 {
+    DEFAULT_ANALYSIS_CHART_WIDTH
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionTab {
     pub title: String,
@@ -19,6 +26,9 @@ pub struct SessionTab {
     /// Analysis definition shown in the panel. Filters live in `query`.
     #[serde(default)]
     pub analytics: Option<AnalyticsQuery>,
+    /// Width of the chart sidebar in the Analysis section.
+    #[serde(default = "default_analysis_chart_width")]
+    pub chart_width: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -117,6 +127,7 @@ mod tests {
         .expect("old session tab");
         assert!(tab.analytics.is_none());
         assert_eq!(tab.columns.len(), 1);
+        assert_eq!(tab.chart_width, DEFAULT_ANALYSIS_CHART_WIDTH);
     }
 
     #[test]
@@ -132,6 +143,7 @@ mod tests {
             filter_column: String::new(),
             filter_value: String::new(),
             widths: vec![120.0],
+            chart_width: 420.0,
             analytics: Some(AnalyticsQuery {
                 group_by: vec!["name".into()],
                 aggregates: vec![Aggregate {
@@ -148,6 +160,7 @@ mod tests {
         };
         let text = serde_json::to_string(&tab).expect("json");
         let parsed: SessionTab = serde_json::from_str(&text).expect("parse");
+        assert_eq!(parsed.chart_width, 420.0);
         let analytics = parsed.analytics.expect("analytics");
         assert_eq!(analytics.group_by, vec!["name"]);
         assert_eq!(analytics.aggregates[0].alias, "sum_amount");

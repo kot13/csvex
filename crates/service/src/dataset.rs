@@ -24,6 +24,9 @@ pub struct DatasetSummary {
     pub dataset_id: DatasetId,
     pub kind: DatasetKind,
     pub title: String,
+    /// User description of a saved dataset; empty for results.
+    #[serde(default)]
+    pub description: String,
     pub column_count: Option<usize>,
     pub row_count: Option<u64>,
     pub truncated: bool,
@@ -62,6 +65,9 @@ pub struct DatasetPage {
 pub struct ColumnDescription {
     pub name: String,
     pub duck_type: String,
+    /// User description of the column; empty when not set or for results.
+    #[serde(default)]
+    pub description: String,
     pub null_percentage: Option<f64>,
     pub approx_unique: Option<u64>,
     pub min: Option<String>,
@@ -78,6 +84,9 @@ pub struct DatasetDescription {
     pub dataset_id: DatasetId,
     pub kind: DatasetKind,
     pub title: String,
+    /// User description of a saved dataset; empty for results.
+    #[serde(default)]
+    pub description: String,
     pub row_count: u64,
     pub columns: Vec<ColumnDescription>,
     pub columns_truncated: bool,
@@ -153,6 +162,9 @@ pub struct ExportInfo {
 pub struct ColumnProfile {
     pub name: String,
     pub duck_type: String,
+    /// User description of the column.
+    #[serde(default)]
+    pub description: String,
     pub rows: u64,
     pub non_null: u64,
     pub nulls: u64,
@@ -172,6 +184,9 @@ pub struct ColumnProfile {
 pub struct DatasetProfile {
     pub dataset_id: DatasetId,
     pub title: String,
+    /// User description of a saved dataset.
+    #[serde(default)]
+    pub description: String,
     pub rows: u64,
     pub columns: Vec<ColumnProfile>,
     pub error: Option<String>,
@@ -198,6 +213,9 @@ pub struct ColumnDetail {
     pub dataset_id: DatasetId,
     pub column: String,
     pub duck_type: String,
+    /// User description of the column.
+    #[serde(default)]
+    pub description: String,
     /// Exact row count, including rows where the column is `NULL`.
     pub rows: u64,
     /// Exact count of non-null values.

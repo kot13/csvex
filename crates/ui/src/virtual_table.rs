@@ -12,6 +12,7 @@ use csvx_service::{ActiveDatasetContext, DatasetKind, QueryService};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::resizable::ResizablePanelEvent;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -27,10 +28,10 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 use crate::{delimited, session::SessionTab, settings::Density};
-use analysis::{AnalysisState, Choice};
+use analysis::{AnalysisState, Choice, clamp_chart_width};
 
 pub(crate) use csvx_service::analysis_source;
-use profile::ProfileState;
+use profile::{ProfileState, new_state as new_profile_state};
 
 const PAGE_SIZE: usize = 500;
 const MAX_CLIPBOARD_CELLS: usize = 100_000;
@@ -746,6 +747,7 @@ impl VirtualTable {
             filter_column,
             widths,
             analytics,
+            chart_width,
             ..
         } = tab;
         let preview = matches!(data, GridData::Preview(_));
@@ -802,7 +804,8 @@ impl VirtualTable {
             pages,
             ..Shared::default()
         }));
-        let analysis = analysis::new_state(&columns, window, cx);
+        let mut analysis = analysis::new_state(&columns, window, cx);
+        analysis.chart_width = clamp_chart_width(chart_width);
         let view = cx.entity().downgrade();
 
         let delegate = GridDelegate {
@@ -858,6 +861,43 @@ impl VirtualTable {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &analysis.result_panels,
+            window,
+            |this, panels, event, _, cx| {
+                if matches!(event, ResizablePanelEvent::Resized)
+                    && let Some(width) = panels.read(cx).sizes().get(1)
+                {
+                    let width = clamp_chart_width(width.as_f32());
+                    if (this.analysis.chart_width - width).abs() > 0.5 {
+                        this.analysis.chart_width = width;
+                        cx.emit(TableChanged::Query);
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        let profile = new_profile_state(window, cx);
+        cx.subscribe_in(
+            &profile.dataset_note,
+            window,
+            |this, _, _: &InputEvent, _, cx| {
+                this.profile.dataset_saved = false;
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &profile.column_note,
+            window,
+            |this, _, _: &InputEvent, _, cx| {
+                this.profile.column_saved = false;
+                cx.notify();
+            },
+        )
+        .detach();
 
         if !preview {
             table.update(cx, |state, cx| {
@@ -893,7 +933,7 @@ impl VirtualTable {
             exporting: false,
             notice: None,
             analysis,
-            profile: ProfileState::default(),
+            profile,
         };
         if let Some(analytics) = analytics {
             virtual_table.restore_analytics(&analytics, window, cx);
@@ -1008,6 +1048,7 @@ impl VirtualTable {
             filter_value: String::new(),
             widths: self.table.read(cx).delegate().widths.clone(),
             analytics: self.current_analytics(),
+            chart_width: self.analysis.chart_width,
         }
     }
 

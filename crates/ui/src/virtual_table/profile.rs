@@ -3,6 +3,7 @@
 use csvx_service::{ColumnDetail, ColumnProfile, DatasetProfile, ServiceError};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::*;
@@ -11,7 +12,6 @@ use rust_i18n::t;
 
 use super::VirtualTable;
 
-#[derive(Default)]
 pub(super) struct ProfileState {
     pub loading: bool,
     pub error: Option<String>,
@@ -20,6 +20,40 @@ pub(super) struct ProfileState {
     pub detail_loading: bool,
     pub detail: Option<ColumnDetail>,
     pub detail_error: Option<String>,
+    pub dataset_note: Entity<TextareaState>,
+    pub column_note: Entity<TextareaState>,
+    pub dataset_saving: bool,
+    pub dataset_error: Option<String>,
+    pub dataset_saved: bool,
+    pub column_saving: bool,
+    pub column_error: Option<String>,
+    pub column_saved: bool,
+}
+
+pub(super) fn new_state(window: &mut Window, cx: &mut Context<VirtualTable>) -> ProfileState {
+    let dataset_note = cx.new(|cx| {
+        TextareaState::new(window, cx).placeholder(t!("profile.dataset_note_hint").to_string())
+    });
+    let column_note = cx.new(|cx| {
+        TextareaState::new(window, cx).placeholder(t!("profile.column_note_hint").to_string())
+    });
+    ProfileState {
+        loading: false,
+        error: None,
+        profile: None,
+        selected: None,
+        detail_loading: false,
+        detail: None,
+        detail_error: None,
+        dataset_note,
+        column_note,
+        dataset_saving: false,
+        dataset_error: None,
+        dataset_saved: false,
+        column_saving: false,
+        column_error: None,
+        column_saved: false,
+    }
 }
 
 impl VirtualTable {
@@ -34,10 +68,21 @@ impl VirtualTable {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = service.profile_dataset(&table).await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.profile.loading = false;
                 match result {
                     Ok(profile) => {
+                        let note = profile.description.clone();
+                        let dataset_note = this.profile.dataset_note.clone();
+                        dataset_note.update(cx, |input, cx| input.set_value(note, window, cx));
+                        let column_note = this.profile.column_note.clone();
+                        column_note.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.profile.dataset_saving = false;
+                        this.profile.dataset_error = None;
+                        this.profile.dataset_saved = false;
+                        this.profile.column_saving = false;
+                        this.profile.column_error = None;
+                        this.profile.column_saved = false;
                         this.profile.profile = Some(profile);
                         this.profile.detail = None;
                         this.profile.selected = None;
@@ -45,6 +90,92 @@ impl VirtualTable {
                     }
                     Err(ServiceError::Engine(csvx_engine::EngineError::Cancelled)) => {}
                     Err(error) => this.profile.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn notes_editable(&self) -> bool {
+        self.result_table.is_none() && !self.preview && !self.table_name.is_empty()
+    }
+
+    pub(super) fn save_dataset_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile.dataset_saving || !self.notes_editable() {
+            return;
+        }
+        let text = self
+            .profile
+            .dataset_note
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let service = self.service.clone();
+        let table = self.table_name.clone();
+        self.profile.dataset_saving = true;
+        self.profile.dataset_error = None;
+        self.profile.dataset_saved = false;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = service.set_dataset_description(&table, &text).await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.profile.dataset_saving = false;
+                match result {
+                    Ok(()) => {
+                        this.profile.dataset_saved = true;
+                        if let Some(profile) = this.profile.profile.as_mut() {
+                            profile.description = text.clone();
+                        }
+                    }
+                    Err(error) => this.profile.dataset_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_column_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile.column_saving || !self.notes_editable() {
+            return;
+        }
+        let Some(column) = self.profile.selected.clone() else {
+            return;
+        };
+        let text = self.profile.column_note.read(cx).value().trim().to_string();
+        let service = self.service.clone();
+        let table = self.table_name.clone();
+        self.profile.column_saving = true;
+        self.profile.column_error = None;
+        self.profile.column_saved = false;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = service.set_column_description(&table, &column, &text).await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.profile.selected.as_deref() != Some(column.as_str()) {
+                    return;
+                }
+                this.profile.column_saving = false;
+                match result {
+                    Ok(()) => {
+                        this.profile.column_saved = true;
+                        if let Some(profile) = this.profile.profile.as_mut()
+                            && let Some(entry) = profile
+                                .columns
+                                .iter_mut()
+                                .find(|entry| entry.name == column)
+                        {
+                            entry.description = text.clone();
+                        }
+                        if let Some(detail) = this.profile.detail.as_mut()
+                            && detail.column == column
+                        {
+                            detail.description = text.clone();
+                        }
+                    }
+                    Err(error) => this.profile.column_error = Some(error.to_string()),
                 }
                 cx.notify();
             });
@@ -62,6 +193,23 @@ impl VirtualTable {
         self.profile.detail = None;
         self.profile.detail_error = None;
         self.profile.detail_loading = true;
+        self.profile.column_saving = false;
+        self.profile.column_error = None;
+        self.profile.column_saved = false;
+        let note = self
+            .profile
+            .profile
+            .as_ref()
+            .and_then(|profile| {
+                profile
+                    .columns
+                    .iter()
+                    .find(|entry| entry.name == column)
+                    .map(|entry| entry.description.clone())
+            })
+            .unwrap_or_default();
+        let column_note = self.profile.column_note.clone();
+        column_note.update(cx, |input, cx| input.set_value(note, window, cx));
         let service = self.service.clone();
         let table = self.table_name.clone();
         cx.notify();
@@ -226,6 +374,79 @@ impl VirtualTable {
         let Some(profile) = profile else {
             return panel;
         };
+        if self.notes_editable() || !profile.description.is_empty() {
+            let mut block = div().flex().flex_col().gap_1().child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t!("profile.dataset_description").to_string()),
+            );
+            if self.notes_editable() {
+                let draft = self
+                    .profile
+                    .dataset_note
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let dirty = draft != profile.description;
+                block = block
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("profile.dataset_note_hint").to_string()),
+                    )
+                    .child(
+                        Textarea::new(&self.profile.dataset_note)
+                            .w_full()
+                            .h(px(72.))
+                            .aria_label(t!("profile.dataset_description").to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("profile-dataset-note-save")
+                                    .small()
+                                    .primary()
+                                    .label(
+                                        if self.profile.dataset_saving {
+                                            t!("profile.saving_note")
+                                        } else {
+                                            t!("profile.save_note")
+                                        }
+                                        .to_string(),
+                                    )
+                                    .disabled(self.profile.dataset_saving || !dirty)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_dataset_note(window, cx)
+                                    })),
+                            )
+                            .when(self.profile.dataset_saved && !dirty, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.success)
+                                        .child(t!("profile.note_saved").to_string()),
+                                )
+                            })
+                            .when_some(self.profile.dataset_error.clone(), |row, error| {
+                                row.child(div().text_xs().text_color(danger).child(error))
+                            }),
+                    );
+            } else {
+                block = block.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(profile.description.clone()),
+                );
+            }
+            panel = panel.child(block);
+        }
 
         let mut columns = div()
             .id("profile-columns")
@@ -290,7 +511,16 @@ impl VirtualTable {
                                     )
                                     .child(div().text_xs().text_color(muted).child(missing)),
                             )
-                            .child(div().text_xs().text_color(muted).truncate().child(schema)),
+                            .child(div().text_xs().text_color(muted).truncate().child(schema))
+                            .when(!column.description.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(column.description.clone()),
+                                )
+                            }),
                     ),
             );
         }
@@ -311,11 +541,20 @@ impl VirtualTable {
                         .min_h_0()
                         .pr_3()
                         .overflow_y_scrollbar()
-                        .child(self.render_profile_detail(profile, primary, muted, border, danger)),
+                        .child(self.render_profile_detail(
+                            profile,
+                            primary,
+                            muted,
+                            border,
+                            danger,
+                            theme.success,
+                            cx,
+                        )),
                 ),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_profile_detail(
         &self,
         profile: &DatasetProfile,
@@ -323,6 +562,8 @@ impl VirtualTable {
         muted: Hsla,
         border: Hsla,
         danger: Hsla,
+        success: Hsla,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(column) = profile
             .columns
@@ -342,35 +583,98 @@ impl VirtualTable {
                 .child(t!("profile.loading_column").to_string())
                 .into_any_element();
         }
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
+        let mut content = div().flex().flex_col().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(column.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(column.duck_type.clone()),
+                ),
+        );
+        if self.notes_editable() || !column.description.is_empty() {
+            let mut block = div().flex().flex_col().gap_1().child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(column.name.clone()),
-                    )
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t!("profile.column_description").to_string()),
+            );
+            if self.notes_editable() {
+                let draft = self.profile.column_note.read(cx).value().trim().to_string();
+                let dirty = draft != column.description;
+                block = block
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(column.duck_type.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .children(profile_stats(column, muted)),
-            );
+                            .child(t!("profile.column_note_hint").to_string()),
+                    )
+                    .child(
+                        Textarea::new(&self.profile.column_note)
+                            .w_full()
+                            .h(px(72.))
+                            .aria_label(t!("profile.column_description").to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("profile-column-note-save")
+                                    .small()
+                                    .primary()
+                                    .label(
+                                        if self.profile.column_saving {
+                                            t!("profile.saving_note")
+                                        } else {
+                                            t!("profile.save_note")
+                                        }
+                                        .to_string(),
+                                    )
+                                    .disabled(self.profile.column_saving || !dirty)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_column_note(window, cx)
+                                    })),
+                            )
+                            .when(self.profile.column_saved && !dirty, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(success)
+                                        .child(t!("profile.note_saved").to_string()),
+                                )
+                            })
+                            .when_some(self.profile.column_error.clone(), |row, error| {
+                                row.child(div().text_xs().text_color(danger).child(error))
+                            }),
+                    );
+            } else {
+                block = block.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(column.description.clone()),
+                );
+            }
+            content = content.child(block);
+        }
+        content = content.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .children(profile_stats(column, muted)),
+        );
         if let Some(error) = &self.profile.detail_error {
             content = content.child(div().text_xs().text_color(danger).child(error.clone()));
         }

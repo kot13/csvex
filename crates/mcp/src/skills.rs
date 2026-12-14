@@ -56,7 +56,9 @@ pub fn instructions(has_skills: bool) -> String {
     text.push_str(
         "CSV Explorer is a local CSV analytics app. When the user refers to the open tab, \
          call get_active_dataset first. Use list_datasets to find a dataset and list_saved_views \
-         to find a saved view or named query. For a saved dashboard, use list_dashboards, \
+         to find a saved view or named query. describe_dataset returns the dataset and column \
+         descriptions written by the user; read them before interpreting ambiguous columns. \
+         For a saved dashboard, use list_dashboards, \
          get_active_dashboard, get_dashboard and get_dashboard_data. Inspect ignored_filters per widget. \
          Use validate_dashboard to preview changes, add_widgets or update_widgets for incremental edits, \
          and open_dashboard to show the result. create_dashboard, update_dashboard, duplicate_dashboard and \

@@ -30,6 +30,63 @@ fn default_columns() -> u8 {
     2
 }
 
+fn default_widget_col_span() -> usize {
+    1
+}
+
+fn default_widget_row_span() -> usize {
+    2
+}
+
+/// Placement of one widget in the dashboard grid, in zero-based cells.
+///
+/// Columns belong to the dashboard's 1–3 column grid; a widget may span
+/// several columns and rows. Stored next to the widget so the order of the
+/// list stays meaningful even after cards are dragged or resized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardWidgetLayout {
+    #[serde(default)]
+    pub col: usize,
+    #[serde(default)]
+    pub row: usize,
+    #[serde(default = "default_widget_col_span")]
+    pub col_span: usize,
+    #[serde(default = "default_widget_row_span")]
+    pub row_span: usize,
+}
+
+impl Default for DashboardWidgetLayout {
+    fn default() -> Self {
+        Self {
+            col: 0,
+            row: 0,
+            col_span: default_widget_col_span(),
+            row_span: default_widget_row_span(),
+        }
+    }
+}
+
+impl DashboardWidgetLayout {
+    /// Clamp the placement to a grid of `columns` columns. Rows and spans keep
+    /// at least one cell.
+    pub fn clamped(self, columns: usize) -> Self {
+        let columns = columns.max(1);
+        let col_span = self.col_span.clamp(1, columns);
+        let row_span = self.row_span.max(1);
+        let col = if self.col.saturating_add(col_span) > columns {
+            columns - col_span
+        } else {
+            self.col
+        };
+        Self {
+            col,
+            row: self.row,
+            col_span,
+            row_span,
+        }
+    }
+}
+
 /// Stored dashboard configuration in `dashboards.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dashboard {
@@ -71,6 +128,7 @@ impl Dashboard {
                     column: widget.column.clone(),
                     label: widget.label.clone(),
                     value: widget.value.clone(),
+                    layout: widget.layout,
                 })
                 .collect(),
         }
@@ -102,6 +160,10 @@ pub struct DashboardWidget {
     /// Chart value column for a SQL widget.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub value: String,
+    /// Saved grid placement. Missing on old dashboards: the UI lays the cards
+    /// out in their list order until the user arranges them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<DashboardWidgetLayout>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +203,8 @@ pub struct DashboardWidgetDetails {
     pub label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<DashboardWidgetLayout>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +245,8 @@ pub struct DashboardWidgetInput {
     pub label: Option<String>,
     #[serde(default)]
     pub value: Option<String>,
+    #[serde(default)]
+    pub layout: Option<DashboardWidgetLayout>,
 }
 
 impl DashboardWidgetInput {
@@ -199,6 +265,7 @@ impl DashboardWidgetInput {
             column: self.column.unwrap_or_default(),
             label: self.label.unwrap_or_default(),
             value: self.value.unwrap_or_default(),
+            layout: self.layout,
         }
     }
 }
@@ -998,12 +1065,27 @@ mod tests {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                layout: Some(DashboardWidgetLayout {
+                    col: 1,
+                    row: 2,
+                    col_span: 2,
+                    row_span: 3,
+                }),
             }],
         };
         let details = dashboard.details();
         assert_eq!(details.columns, 3);
         assert_eq!(details.widgets[0].widget_id, "widget_1");
         assert_eq!(details.widgets[0].view_id, "view_1");
+        assert_eq!(
+            details.widgets[0].layout,
+            Some(DashboardWidgetLayout {
+                col: 1,
+                row: 2,
+                col_span: 2,
+                row_span: 3,
+            })
+        );
         let text = serde_json::to_string(&dashboard).expect("json");
         let parsed: Dashboard = serde_json::from_str(&text).expect("parse");
         assert_eq!(parsed, dashboard);

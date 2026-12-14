@@ -391,6 +391,126 @@ fn profile_summarizes_columns_and_loads_detail() {
 }
 
 #[test]
+fn dataset_and_column_notes_reach_describe_list_and_profile() {
+    let service = imported();
+    pollster::block_on(async {
+        service
+            .set_dataset_description("ds_basic", "Orders from basic.csv")
+            .await
+            .expect("dataset description");
+        service
+            .set_column_description("ds_basic", "amount", "Order total in USD")
+            .await
+            .expect("column description");
+
+        let page = service.list_datasets(50, None).await.expect("list");
+        assert_eq!(page.datasets[0].description, "Orders from basic.csv");
+        let description = service
+            .describe_dataset("ds_basic", false)
+            .await
+            .expect("describe");
+        assert_eq!(description.description, "Orders from basic.csv");
+        assert_eq!(
+            description
+                .columns
+                .iter()
+                .find(|column| column.name == "amount")
+                .map(|column| column.description.as_str()),
+            Some("Order total in USD")
+        );
+        let profile = service.profile_dataset("ds_basic").await.expect("profile");
+        assert_eq!(profile.description, "Orders from basic.csv");
+        assert_eq!(
+            profile
+                .columns
+                .iter()
+                .find(|column| column.name == "amount")
+                .map(|column| column.description.as_str()),
+            Some("Order total in USD")
+        );
+        let detail = service
+            .profile_column("ds_basic", "amount")
+            .await
+            .expect("detail");
+        assert_eq!(detail.description, "Order total in USD");
+
+        service
+            .set_dataset_description("ds_basic", "  ")
+            .await
+            .expect("clear description");
+        service
+            .set_column_description("ds_basic", "amount", "")
+            .await
+            .expect("clear column description");
+        let page = service.list_datasets(50, None).await.expect("list");
+        assert_eq!(page.datasets[0].description, "");
+        let detail = service
+            .profile_column("ds_basic", "amount")
+            .await
+            .expect("detail");
+        assert_eq!(detail.description, "");
+
+        let outcome = service
+            .execute_sql("SELECT 1 AS value", 10, ResultSource::Mcp)
+            .await
+            .expect("result");
+        let result_id = outcome.result_id.expect("result id");
+        assert!(matches!(
+            service.set_dataset_description(&result_id, "x").await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            service
+                .set_column_description("ds_basic", "missing", "x")
+                .await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+    });
+}
+
+#[test]
+fn renaming_a_dataset_updates_list_describe_and_rejects_results() {
+    let service = imported();
+    pollster::block_on(async {
+        service
+            .rename_dataset("ds_basic", "  Продажи  ")
+            .await
+            .expect("rename");
+        let page = service.list_datasets(50, None).await.expect("list");
+        assert_eq!(page.datasets[0].dataset_id, "ds_basic");
+        assert_eq!(page.datasets[0].title, "Продажи");
+        let description = service
+            .describe_dataset("ds_basic", false)
+            .await
+            .expect("describe");
+        assert_eq!(description.title, "Продажи");
+        assert_eq!(description.dataset_id, "ds_basic");
+        assert!(matches!(
+            service.rename_dataset("ds_basic", " ").await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            service.rename_dataset("ds_basic", &"я".repeat(201)).await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+
+        let outcome = service
+            .execute_sql("SELECT 1 AS value", 10, ResultSource::Mcp)
+            .await
+            .expect("result");
+        let result_id = outcome.result_id.expect("result id");
+        assert!(matches!(
+            service.rename_dataset(&result_id, "Renamed").await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            service.rename_dataset("ds_missing", "Renamed").await,
+            Err(ServiceError::DatasetNotFound(_))
+        ));
+    });
+}
+
+#[test]
 fn pinned_dashboard_combines_local_and_shared_filters_without_a_view() {
     let service = imported();
     let mut definition = AnalyticsQuery {
@@ -425,6 +545,7 @@ fn pinned_dashboard_combines_local_and_shared_filters_without_a_view() {
             value: String::new(),
             analytics: Some(Box::new(definition.clone())),
             kind,
+            layout: None,
         });
     }
     let execution = DashboardExecution {
@@ -479,6 +600,7 @@ fn dashboard_runs_widgets_with_filters_without_registering_results() {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                layout: None,
             },
             DashboardWidgetDetails {
                 widget_id: "widget_chart".into(),
@@ -491,6 +613,7 @@ fn dashboard_runs_widgets_with_filters_without_registering_results() {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                layout: None,
             },
             DashboardWidgetDetails {
                 widget_id: "widget_count".into(),
@@ -503,6 +626,7 @@ fn dashboard_runs_widgets_with_filters_without_registering_results() {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                layout: None,
             },
             DashboardWidgetDetails {
                 widget_id: "widget_missing".into(),
@@ -515,6 +639,7 @@ fn dashboard_runs_widgets_with_filters_without_registering_results() {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                layout: None,
             },
         ],
     };
@@ -669,6 +794,7 @@ fn dashboard_sql_widgets_read_result_columns_and_filters() {
                         column: "amount".into(),
                         label: String::new(),
                         value: String::new(),
+                        layout: None,
                     },
                     DashboardWidgetDetails {
                         widget_id: "widget_chart".into(),
@@ -681,6 +807,7 @@ fn dashboard_sql_widgets_read_result_columns_and_filters() {
                         column: String::new(),
                         label: "label".into(),
                         value: "amount".into(),
+                        layout: None,
                     },
                 ],
             },

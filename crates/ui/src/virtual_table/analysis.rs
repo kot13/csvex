@@ -8,6 +8,7 @@ use csvx_service::ServiceError;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::chart::BarChart;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectState};
@@ -19,7 +20,7 @@ use rust_i18n::t;
 use super::{
     DatasetSection, GridData, TableChanged, VirtualTable, fit_column_widths, format_filter,
 };
-use crate::session::SessionTab;
+use crate::session::{DEFAULT_ANALYSIS_CHART_WIDTH, SessionTab};
 
 /// Cap on rows fetched for the embedded result preview and the chart.
 const ANALYSIS_LIMIT: u32 = 1_000;
@@ -29,6 +30,16 @@ const MAX_CHART_BARS: usize = 12;
 /// Axis labels are shortened because a single grouping value can be a UUID.
 /// The full value stays available in the tooltip.
 const MAX_CHART_LABEL_CHARS: usize = 24;
+pub(super) const MIN_CHART_WIDTH: f32 = 220.0;
+pub(super) const MAX_CHART_WIDTH: f32 = 900.0;
+
+pub(super) fn clamp_chart_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_CHART_WIDTH, MAX_CHART_WIDTH)
+    } else {
+        DEFAULT_ANALYSIS_CHART_WIDTH
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Choice {
@@ -83,6 +94,9 @@ pub(super) struct AnalysisState {
     pub error: Option<String>,
     pub result: Option<AnalysisResult>,
     pub show_sql: bool,
+    /// State of the resizable result grid and chart sidebar.
+    pub result_panels: Entity<ResizableState>,
+    pub chart_width: f32,
 }
 
 pub(super) fn column_choices(columns: &[ColumnSpec]) -> Vec<Choice> {
@@ -235,6 +249,8 @@ pub(super) fn new_state(
     let sort =
         cx.new(|cx| SelectState::new(sort_choices(&[], &[]), Some(IndexPath::new(0)), window, cx));
 
+    let result_panels = cx.new(|_| ResizableState::default());
+
     AnalysisState {
         group_select: groups,
         function_select: functions,
@@ -248,6 +264,8 @@ pub(super) fn new_state(
         error: None,
         result: None,
         show_sql: false,
+        result_panels,
+        chart_width: DEFAULT_ANALYSIS_CHART_WIDTH,
     }
 }
 
@@ -454,6 +472,7 @@ impl VirtualTable {
                             filter_column: String::new(),
                             filter_value: String::new(),
                             widths: fit_column_widths(window, &table.info.columns, &[]),
+                            chart_width: 340.0,
                             analytics: None,
                         };
                         let grid = cx.new(|cx| {
@@ -830,21 +849,7 @@ impl VirtualTable {
             .child(controls);
         if let Some(result) = result {
             let narrow = window.viewport_size().width < px(760.);
-            let mut result_row = div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .gap_3()
-                .when(narrow, |this| this.flex_col())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(result.grid.clone()),
-                );
-            if !result.chart.is_empty() {
+            let chart_panel = (!result.chart.is_empty()).then(|| {
                 let caption = t!(
                     "analysis.chart_caption",
                     value = result.chart_value,
@@ -861,24 +866,74 @@ impl VirtualTable {
                     .grid(true)
                     .tooltip_title(|point: &ChartPoint| point.full.clone().into())
                     .tooltip_value(|_, value| format_number_float(value).into());
-                result_row = result_row.child(
-                    div()
-                        .flex_shrink_0()
-                        .when(narrow, |this| this.w_full().h(relative(0.36)))
-                        .when(!narrow, |this| this.w(px(340.)))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(caption),
-                        )
-                        .child(div().flex_1().min_h_0().child(chart)),
-                );
-            }
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(caption),
+                    )
+                    .child(div().flex_1().min_h_0().child(chart))
+            });
+            let grid = div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(result.grid.clone());
+            let result_row: AnyElement = if narrow {
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .gap_3()
+                    .child(grid);
+                if let Some(panel) = chart_panel {
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .h(relative(0.36))
+                            .flex_shrink_0()
+                            .child(panel),
+                    );
+                }
+                row.into_any_element()
+            } else if let Some(panel) = chart_panel {
+                let width = clamp_chart_width(self.analysis.chart_width);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .child(
+                        h_resizable("analysis-result-panels")
+                            .with_state(&self.analysis.result_panels)
+                            .child(resizable_panel().child(grid))
+                            .child(
+                                resizable_panel()
+                                    .size(px(width))
+                                    .size_range(px(MIN_CHART_WIDTH)..px(MAX_CHART_WIDTH))
+                                    .flex_none()
+                                    .fixed()
+                                    .child(panel),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(grid)
+                    .into_any_element()
+            };
             panel = panel
                 .when(
                     analysis_filters_changed(&result.query.source, &current_source),

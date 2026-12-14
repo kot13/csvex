@@ -25,6 +25,12 @@ pub(super) enum Destination {
 }
 use crate::{session::SessionTab, virtual_table::fit_column_widths};
 
+pub(super) struct RenameDatasetDialog {
+    pub table: String,
+    pub title: Entity<InputState>,
+    pub error: Option<String>,
+}
+
 pub(super) struct Library {
     pub(super) state: LibraryState,
     pub(super) search: Entity<InputState>,
@@ -144,6 +150,7 @@ impl Workspace {
                             filter_column: String::new(),
                             filter_value: String::new(),
                             widths,
+                            chart_width: 340.0,
                             analytics: None,
                         };
                         let index = this.add_table(tab, info.rows, None, window, cx);
@@ -207,6 +214,148 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    pub(super) fn open_rename_dataset(
+        &mut self,
+        table: SavedTable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.library.operation {
+            return;
+        }
+        let title = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("library.rename_hint").to_string())
+        });
+        title.update(cx, |input, cx| {
+            input.set_value(table.title.clone(), window, cx)
+        });
+        title.focus_handle(cx).focus(window, cx);
+        self.rename_dataset = Some(RenameDatasetDialog {
+            table: table.name,
+            title,
+            error: None,
+        });
+        self.library.error = None;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_rename_dataset(&mut self, cx: &mut Context<Self>) {
+        self.rename_dataset = None;
+        cx.notify();
+    }
+
+    pub(super) fn confirm_rename_dataset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.rename_dataset.as_ref() else {
+            return;
+        };
+        let title = dialog.title.read(cx).value().trim().to_string();
+        let table = dialog.table.clone();
+        let mut error = None;
+        if title.is_empty() {
+            error = Some(t!("library.rename_required").to_string());
+        } else if title.chars().count() > 200 {
+            error = Some(t!("library.rename_too_long").to_string());
+        }
+        if let Some(message) = error {
+            if let Some(dialog) = self.rename_dataset.as_mut() {
+                dialog.error = Some(message);
+            }
+            cx.notify();
+            return;
+        }
+        if self.library.operation {
+            return;
+        }
+        self.rename_dataset = None;
+        self.library.operation = true;
+        self.library.error = None;
+        cx.notify();
+        let query = self.query.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = query.rename_dataset(&table, &title).await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.library.operation = false;
+                match result {
+                    Ok(()) => {
+                        if let Some(entry) = this
+                            .library
+                            .tables
+                            .iter_mut()
+                            .find(|entry| entry.name == table)
+                        {
+                            entry.title = title.clone();
+                        }
+                        for grid in &this.tables {
+                            if grid.read(cx).database_name() == table {
+                                grid.update(cx, |grid, cx| {
+                                    grid.title = title.clone();
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        this.save_session(cx);
+                    }
+                    Err(error) => this.library.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_rename_dataset(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.rename_dataset.as_ref()?;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted;
+        let danger = cx.theme().danger;
+        Some(
+            div()
+                .id("rename-dataset-bar")
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(border)
+                .bg(muted.opacity(0.4))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(t!("library.rename").to_string()),
+                )
+                .child(
+                    div().w(px(320.)).child(
+                        Input::new(&dialog.title)
+                            .small()
+                            .aria_label(t!("library.rename_name").to_string()),
+                    ),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("rename-dataset-confirm")
+                        .small()
+                        .primary()
+                        .label(t!("library.rename_save").to_string())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_rename_dataset(window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("rename-dataset-cancel")
+                        .small()
+                        .ghost()
+                        .label(t!("app.cancel").to_string())
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_rename_dataset(cx))),
+                )
+                .when_some(dialog.error.clone(), |this, error| {
+                    this.child(div().text_xs().text_color(danger).child(error))
+                })
+                .into_any_element(),
+        )
     }
 
     fn select_library_section(
@@ -711,8 +860,19 @@ impl Workspace {
                 if let Target::Table(table) = &target {
                     let ws = workspace.clone();
                     let t = table.clone();
+                    let ws_rename = workspace.clone();
+                    let t_rename = table.clone();
                     menu = menu
                         .label(table.name.clone())
+                        .item(
+                            PopupMenuItem::new(t!("library.rename").to_string()).on_click(
+                                move |_, window, cx| {
+                                    let _ = ws_rename.update(cx, |this, cx| {
+                                        this.open_rename_dataset(t_rename.clone(), window, cx)
+                                    });
+                                },
+                            ),
+                        )
                         .item(
                             PopupMenuItem::new(t!("dashboards.new").to_string()).on_click(
                                 move |_, window, cx| {

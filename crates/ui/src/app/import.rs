@@ -130,6 +130,7 @@ impl Workspace {
                             query: GridQuery::default(),
                             filter_column: String::new(),
                             filter_value: String::new(),
+                            chart_width: 340.0,
                             analytics: None,
                         };
                         let grid = cx.new(|cx| {
@@ -202,6 +203,7 @@ impl Workspace {
                             filter_column: String::new(),
                             filter_value: String::new(),
                             widths,
+                            chart_width: 340.0,
                             analytics: None,
                         };
                         this.query.invalidate_catalog();

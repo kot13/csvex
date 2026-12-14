@@ -7,8 +7,8 @@ use serde::Deserialize;
 
 use crate::{
     CreateDashboardParams, Dashboard, DashboardData, DashboardDetails, DashboardExecution,
-    DashboardWidget, DashboardWidgetInput, DashboardWidgetKind, MAX_DASHBOARD_WIDGETS,
-    QueryService, ServiceError, TabHost, UpdateDashboardParams,
+    DashboardWidget, DashboardWidgetInput, DashboardWidgetKind, DashboardWidgetLayout,
+    MAX_DASHBOARD_WIDGETS, QueryService, ServiceError, TabHost, UpdateDashboardParams,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -24,6 +24,7 @@ pub struct WidgetPatch {
     pub column: Option<String>,
     pub label: Option<String>,
     pub value: Option<String>,
+    pub layout: Option<DashboardWidgetLayout>,
 }
 
 #[derive(Debug)]
@@ -91,6 +92,9 @@ impl WidgetPatch {
         if let Some(v) = self.value {
             w.value = v;
         }
+        if let Some(layout) = self.layout {
+            w.layout = Some(layout);
+        }
         Ok(())
     }
 }
@@ -141,6 +145,7 @@ impl DashboardCommit {
                 column: w.column.clone(),
                 label: w.label.clone(),
                 value: w.value.clone(),
+                layout: w.layout,
             })
             .collect::<Vec<_>>();
         if let Some(replacement) = params.widgets {
@@ -199,6 +204,7 @@ impl DashboardCommit {
         if !(1..=3).contains(&board.columns) {
             return Err(invalid("columns must be 1, 2 or 3"));
         }
+        let columns = usize::from(board.columns);
         if board.widgets.len() > MAX_DASHBOARD_WIDGETS {
             return Err(invalid(format!("At most {MAX_DASHBOARD_WIDGETS} widgets")));
         }
@@ -206,6 +212,9 @@ impl DashboardCommit {
         let mut titles = HashSet::new();
         for (i, w) in board.widgets.iter_mut().enumerate() {
             w.title = w.title.trim().to_owned();
+            if let Some(layout) = w.layout {
+                w.layout = Some(layout.clamped(columns));
+            }
             if w.title.is_empty()
                 || w.title.chars().count() > 200
                 || !titles.insert(w.title.to_lowercase())

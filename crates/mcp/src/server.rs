@@ -422,7 +422,7 @@ struct ReleaseResultArgs {
 #[tool_router]
 impl CsvExplorerMcp {
     #[tool(
-        description = "List datasets available in the running CSV Explorer: saved CSV imports and in-memory SQL results. Call this before other tools; never guess dataset ids.",
+        description = "List datasets available in the running CSV Explorer: saved CSV imports and in-memory SQL results. Saved entries include their user description when set. Call this before other tools; never guess dataset ids.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -451,7 +451,7 @@ impl CsvExplorerMcp {
     }
 
     #[tool(
-        description = "Return the active dataset tab: id, schema, row counts, filters, quick search, sort, analysis definition, and SQL for the current slice. Call this when the user says 'this tab', 'current view', or 'this slice'.",
+        description = "Return the active dataset tab: id, schema, row counts, filters, quick search, sort, analysis definition, and SQL for the current slice. Call this when the user says 'this tab', 'current view', or 'this slice'. Use describe_dataset for dataset and column descriptions.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -489,7 +489,7 @@ impl CsvExplorerMcp {
     }
 
     #[tool(
-        description = "Describe a dataset by id: columns, DuckDB types, exact row count, and per-column statistics. Use before writing SQL; statistics can be expensive on very large datasets.",
+        description = "Describe a dataset by id: columns, DuckDB types, exact row count, the dataset description, per-column descriptions, and per-column statistics. Use before writing SQL; statistics can be expensive on very large datasets.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -528,7 +528,7 @@ impl CsvExplorerMcp {
     }
 
     #[tool(
-        description = "Profile a single column over its entire dataset or result. Returns exact null and non-null counts, up to 10 frequent values including NULL, and a histogram for numeric columns. Can scan large datasets.",
+        description = "Profile a single column over its entire dataset or result. Returns the column description, exact null and non-null counts, up to 10 frequent values including NULL, and a histogram for numeric columns. Can scan large datasets.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

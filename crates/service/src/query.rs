@@ -12,6 +12,7 @@ use csvx_engine::sql::{
 };
 use csvx_engine::{
     ColumnSpec, EngineHandle, GridQuery, Page, ResultTable, SavedTable, Stats, TableInfo,
+    TableNotes,
 };
 
 use crate::ServiceError;
@@ -216,6 +217,7 @@ impl QueryService {
                 dataset_id: saved.name.clone(),
                 kind: DatasetKind::Saved,
                 title: saved.title.clone(),
+                description: saved.description.clone(),
                 column_count: cache.columns.get(&saved.name).copied(),
                 row_count: None,
                 truncated: false,
@@ -232,6 +234,7 @@ impl QueryService {
                 dataset_id: entry.table.info.name.clone(),
                 kind: DatasetKind::Result,
                 title: entry.title,
+                description: String::new(),
                 column_count: Some(entry.table.info.columns.len()),
                 row_count: Some(entry.table.info.rows),
                 truncated: entry.truncated,
@@ -261,6 +264,7 @@ impl QueryService {
         include_stats: bool,
     ) -> Result<DatasetDescription, ServiceError> {
         let dataset = self.resolve(id).await?;
+        let notes = self.notes_for(id, &dataset).await?;
         let columns = dataset.columns().to_vec();
         let (stats, stats_error) = if include_stats {
             self.column_stats(id).await
@@ -281,6 +285,12 @@ impl QueryService {
                 crate::dataset::ColumnDescription {
                     name: column.name.clone(),
                     duck_type: column.duck_type.clone(),
+                    description: notes
+                        .columns
+                        .iter()
+                        .find(|note| note.name == column.name)
+                        .map(|note| note.description.clone())
+                        .unwrap_or_default(),
                     null_percentage: stat.null_percentage,
                     approx_unique: stat.approx_unique,
                     min: stat.min,
@@ -297,6 +307,7 @@ impl QueryService {
             dataset_id: id.to_string(),
             kind: dataset.kind(),
             title: dataset.title().to_string(),
+            description: notes.description,
             row_count: dataset.row_count(),
             columns: descriptions,
             columns_truncated,
@@ -515,21 +526,116 @@ impl QueryService {
         })
     }
 
+    async fn notes_for(&self, id: &str, dataset: &DatasetRef) -> Result<TableNotes, ServiceError> {
+        match dataset {
+            DatasetRef::Saved { .. } => Ok(self.engine.saved_table_notes(id.to_string()).await?),
+            DatasetRef::Result(_) => Ok(TableNotes::default()),
+        }
+    }
+
+    /// Rename the display title of a saved dataset; its table name is unchanged.
+    pub async fn rename_dataset(&self, id: &str, title: &str) -> Result<(), ServiceError> {
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > 200 {
+            return Err(ServiceError::InvalidInput(
+                "Use a dataset name of 1–200 characters".into(),
+            ));
+        }
+        let dataset = self.resolve(id).await?;
+        if !matches!(dataset, DatasetRef::Saved { .. }) {
+            return Err(ServiceError::InvalidInput(
+                "only saved datasets can be renamed".into(),
+            ));
+        }
+        self.engine
+            .rename_saved_table(id.to_string(), title.to_string())
+            .await?;
+        self.invalidate_catalog();
+        Ok(())
+    }
+
+    /// User descriptions of a dataset and its columns.
+    pub async fn dataset_notes(&self, id: &str) -> Result<TableNotes, ServiceError> {
+        let dataset = self.resolve(id).await?;
+        self.notes_for(id, &dataset).await
+    }
+
+    /// Set the dataset description; only saved datasets keep descriptions.
+    pub async fn set_dataset_description(
+        &self,
+        id: &str,
+        description: &str,
+    ) -> Result<(), ServiceError> {
+        let dataset = self.resolve(id).await?;
+        if !matches!(dataset, DatasetRef::Saved { .. }) {
+            return Err(ServiceError::InvalidInput(
+                "descriptions are available only for saved datasets".into(),
+            ));
+        }
+        self.engine
+            .set_table_description(id.to_string(), description.trim().to_string())
+            .await?;
+        self.invalidate_catalog();
+        Ok(())
+    }
+
+    /// Set a column description; only saved datasets keep descriptions.
+    pub async fn set_column_description(
+        &self,
+        id: &str,
+        column: &str,
+        description: &str,
+    ) -> Result<(), ServiceError> {
+        let dataset = self.resolve(id).await?;
+        if !dataset
+            .columns()
+            .iter()
+            .any(|candidate| candidate.name == column)
+        {
+            return Err(ServiceError::InvalidInput(format!(
+                "unknown column: {column}"
+            )));
+        }
+        if !matches!(dataset, DatasetRef::Saved { .. }) {
+            return Err(ServiceError::InvalidInput(
+                "descriptions are available only for saved datasets".into(),
+            ));
+        }
+        self.engine
+            .set_column_description(
+                id.to_string(),
+                column.to_string(),
+                description.trim().to_string(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// `SUMMARIZE` statistics for every column of a dataset.
     pub async fn profile_dataset(&self, id: &str) -> Result<DatasetProfile, ServiceError> {
         let dataset = self.resolve(id).await?;
         if dataset.columns().is_empty() {
             return Err(ServiceError::InvalidInput("dataset has no columns".into()));
         }
+        let notes = self.notes_for(id, &dataset).await?;
         let rows = dataset.row_count();
         let result = self
             .engine
             .run_sql(summarize_sql(id), CAPTURE_LIMIT)
             .await?;
-        let columns = parse_summarize(&result, rows).map_err(ServiceError::InvalidInput)?;
+        let mut columns = parse_summarize(&result, rows).map_err(ServiceError::InvalidInput)?;
+        for column in &mut columns {
+            column.description = notes
+                .columns
+                .iter()
+                .find(|note| note.name == column.name)
+                .map(|note| note.description.clone())
+                .unwrap_or_default();
+        }
         Ok(DatasetProfile {
             dataset_id: id.to_string(),
             title: dataset.title().to_string(),
+            description: notes.description,
             rows,
             columns,
             error: None,
@@ -549,6 +655,13 @@ impl QueryService {
             .find(|candidate| candidate.name == column)
             .cloned()
             .ok_or_else(|| ServiceError::InvalidInput(format!("unknown column: {column}")))?;
+        let notes = self.notes_for(id, &dataset).await?;
+        let description = notes
+            .columns
+            .iter()
+            .find(|note| note.name == spec.name)
+            .map(|note| note.description.clone())
+            .unwrap_or_default();
         let counts = self
             .engine
             .run_sql(null_count_sql(id, &spec.name)?, CAPTURE_LIMIT)
@@ -582,6 +695,7 @@ impl QueryService {
             dataset_id: id.to_string(),
             column: spec.name,
             duck_type: spec.duck_type,
+            description,
             rows,
             non_null,
             nulls: rows.saturating_sub(non_null),

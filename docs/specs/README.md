@@ -7,9 +7,9 @@
 | Выполнение и отмену SQL, черновики, типы результата или экспорт результата | [SQL-консоль](sql-console.md) | [SQL-консоль](../../crates/ui/src/app.rs), [движок](../../crates/engine/src/actor.rs), [CSV из снимка](../../crates/ui/src/delimited.rs) |
 | Подсветку редактора, каталог схемы, предложения, кавычки или вставку подсказки | [SQL-автокомплит](sql-completion.md) | [Планировщик подсказок](../../crates/ui/src/sql_completion.rs), [SQL-консоль](../../crates/ui/src/app.rs), [каталог движка](../../crates/engine/src/actor.rs) |
 | Библиотеку, восстановление вкладок, хранение состояния, язык, тему или плотность | [Рабочая область](workspace.md) | [Библиотека](../../crates/ui/src/app/library.rs), [сессия](../../crates/ui/src/session.rs), [настройки](../../crates/ui/src/settings.rs) |
-| Переименование таблиц в датасеты, MCP-сервер, IPC, инструменты, настройки подключения или skills | [MCP-сервер и датасеты](mcp.md) — v0.2–v0.4 | [Рабочая область](../../crates/ui/src/app.rs), [настройки](../../crates/ui/src/settings.rs), [движок](../../crates/engine/src/lib.rs) |
-| Группировку и агрегаты, профиль колонок, предпросмотр графика или формат именованных представлений | [Аналитика](analytics.md) — v0.3 | [Панель анализа](../../crates/ui/src/virtual_table/analysis.rs), [профиль](../../crates/ui/src/virtual_table/profile.rs), [модель запроса](../../crates/engine/src/analytics.rs) |
-| Дашборды, SQL-виджеты, сетку виджетов, общий фильтр, MCP-инструменты или `dashboards.json` | [Дашборды](dashboards.md) — v0.4 | [Рабочая область](../../crates/ui/src/app.rs), [аналитика](../../crates/ui/src/virtual_table/analysis.rs), [сервис](../../crates/service/src/dashboard.rs), [MCP-сервер](../../crates/mcp/src/server.rs) |
+| Переименование таблиц в датасеты, MCP-сервер, IPC, инструменты, настройки подключения или skills | [MCP-сервер и датасеты](mcp.md) — v0.2–v0.4.1 | [Рабочая область](../../crates/ui/src/app.rs), [настройки](../../crates/ui/src/settings.rs), [движок](../../crates/engine/src/lib.rs) |
+| Группировку и агрегаты, профиль колонок, описания, предпросмотр графика или формат именованных представлений | [Аналитика](analytics.md) — v0.3–v0.4.1 | [Панель анализа](../../crates/ui/src/virtual_table/analysis.rs), [профиль](../../crates/ui/src/virtual_table/profile.rs), [модель запроса](../../crates/engine/src/analytics.rs) |
+| Дашборды, SQL-виджеты, сетку и перетаскивание виджетов, общий фильтр, MCP-инструменты или `dashboards.json` | [Дашборды](dashboards.md) — v0.4–v0.4.1 | [Рабочая область](../../crates/ui/src/app.rs), [аналитика](../../crates/ui/src/virtual_table/analysis.rs), [сервис](../../crates/service/src/dashboard.rs), [MCP-сервер](../../crates/mcp/src/server.rs) |
 
 Спеки описывают текущее поведение, ограничения и способы проверки.
 [mcp.md](mcp.md) покрывает датасеты, `csvx-ipc`, Query Service, IPC-сервер,
@@ -23,4 +23,7 @@ MCP на `rmcp`, настройки и SEP-2640 skills, включая инст�
 [dashboards.md](dashboards.md) фиксирует контракт v0.4: сетку метрик и графиков
 по датасету, SQL-виджеты, общий фильтр, обновление, полноэкранное представление
 и хранение в `dashboards.json`. В v0.4 входят чтение и запись дашбордов через
-MCP; реализовано в v0.4.
+MCP; реализовано в v0.4. В v0.4.1 добавлены перетаскивание и изменение размера
+карточек с сохранением раскладки, изменяемая ширина панели графика в «Анализе»,
+описания датасетов и колонок в «Сведениях» и переименование датасетов в
+библиотеке. MCP отдаёт описания и актуальные названия датасетов.

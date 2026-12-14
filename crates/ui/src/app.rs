@@ -313,6 +313,7 @@ pub struct Workspace {
     dashboard_tabs: Vec<dashboards_ui::DashboardTab>,
     pin_target: Option<EntityId>,
     rename_dashboard: Option<dashboards_ui::RenameDashboardDialog>,
+    rename_dataset: Option<library::RenameDatasetDialog>,
     new_sql_widget: Option<dashboards_ui::NewSqlWidgetDialog>,
     edit_widget: Option<dashboards_ui::EditWidgetDialog>,
     dashboard_notice: Option<String>,
@@ -553,6 +554,7 @@ impl Workspace {
             dashboard_tabs: Vec::new(),
             pin_target: None,
             rename_dashboard: None,
+            rename_dataset: None,
             new_sql_widget: None,
             edit_widget: None,
             dashboard_notice: None,
@@ -735,6 +737,7 @@ impl Workspace {
             filter_column: String::new(),
             filter_value: String::new(),
             widths,
+            chart_width: 340.0,
             analytics: None,
         };
         let index = self.add_table(tab, rows, Some(table), window, cx);
@@ -961,6 +964,7 @@ impl Workspace {
                                         &snapshot.info.columns,
                                         &result.rows,
                                     ),
+                                    chart_width: 340.0,
                                     analytics: None,
                                 };
                                 let grid = cx.new(|cx| {
@@ -2101,6 +2105,11 @@ impl Render for Workspace {
         } else {
             self.render_rename_dashboard(cx)
         };
+        let rename_dataset = if presenting {
+            None
+        } else {
+            self.render_rename_dataset(cx)
+        };
         let new_sql_widget = if presenting {
             None
         } else {
@@ -2148,6 +2157,7 @@ impl Render for Workspace {
             .when_some(new_sql_widget, |this, bar| this.child(bar))
             .when_some(self.render_pin_target(cx), |this, bar| this.child(bar))
             .when_some(rename_dashboard, |this, bar| this.child(bar))
+            .when_some(rename_dataset, |this, bar| this.child(bar))
             .when_some(edit_widget, |this, bar| this.child(bar))
             .when_some(dashboard_notice, |this, notice| this.child(notice))
             .when_some(self.render_save_view(cx), |this, bar| this.child(bar))
@@ -2347,6 +2357,13 @@ mod tests {
             "profile.unique_short",
             "profile.distinct",
             "profile.histogram",
+            "profile.dataset_description",
+            "profile.dataset_note_hint",
+            "profile.column_description",
+            "profile.column_note_hint",
+            "profile.save_note",
+            "profile.saving_note",
+            "profile.note_saved",
             "dashboards.filters_ignored",
             "library.title",
             "library.datasets",
@@ -2372,12 +2389,19 @@ mod tests {
             "library.delete_sql",
             "library.confirm_delete_sql",
             "library.delete_sql_detail",
+            "library.rename",
+            "library.rename_name",
+            "library.rename_hint",
+            "library.rename_save",
+            "library.rename_required",
+            "library.rename_too_long",
             "views.title",
             "views.save",
             "views.columns_hint",
             "dashboards.title",
             "dashboards.new",
             "dashboards.add_widget",
+            "dashboards.grid",
             "dashboards.filter_column",
             "dashboards.error.query_failed",
             "dashboards.op.contains",

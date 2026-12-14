@@ -45,6 +45,177 @@ fn inspect_import_page_and_sql() {
 }
 
 #[test]
+fn saved_table_and_column_descriptions_persist_as_comments() {
+    pollster::block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("workspace.duckdb");
+        let engine = EngineHandle::open(&database).expect("engine");
+        let inspection = engine.inspect(fixture("basic.csv")).await.expect("inspect");
+        engine
+            .import(inspection.spec, "ds_notes_123".into())
+            .await
+            .expect("import");
+
+        let description = "Заказы клиентов\nс 2026 года";
+        engine
+            .set_table_description("ds_notes_123".into(), description.into())
+            .await
+            .expect("table description");
+        engine
+            .set_column_description(
+                "ds_notes_123".into(),
+                "amount".into(),
+                "Сумма заказа".into(),
+            )
+            .await
+            .expect("column description");
+        assert!(
+            engine
+                .set_column_description("ds_notes_123".into(), "missing".into(), "x".into())
+                .await
+                .is_err()
+        );
+
+        engine
+            .run_sql(
+                "CREATE TABLE \"Отчёт 2026\" AS SELECT 1 AS \"Сумма заказа\"",
+                1,
+            )
+            .await
+            .expect("quoted table");
+        engine
+            .set_table_description("Отчёт 2026".into(), "Квартальный отчёт".into())
+            .await
+            .expect("quoted table description");
+        engine
+            .set_column_description(
+                "Отчёт 2026".into(),
+                "Сумма заказа".into(),
+                "Итог за квартал".into(),
+            )
+            .await
+            .expect("quoted column description");
+        let quoted = engine
+            .saved_table_notes("Отчёт 2026".into())
+            .await
+            .expect("quoted notes");
+        assert_eq!(quoted.description, "Квартальный отчёт");
+        assert_eq!(quoted.columns[0].description, "Итог за квартал");
+
+        let notes = engine
+            .saved_table_notes("ds_notes_123".into())
+            .await
+            .expect("notes");
+        assert_eq!(notes.description, description);
+        assert_eq!(
+            notes
+                .columns
+                .iter()
+                .find(|column| column.name == "amount")
+                .map(|column| column.description.as_str()),
+            Some("Сумма заказа")
+        );
+        let saved = engine.saved_tables().await.expect("saved tables");
+        assert_eq!(
+            saved
+                .iter()
+                .find(|table| table.name == "ds_notes_123")
+                .map(|table| table.description.as_str()),
+            Some(description)
+        );
+
+        drop(engine);
+        let reopened = EngineHandle::open(&database).expect("reopen");
+        assert_eq!(
+            reopened
+                .saved_table_notes("ds_notes_123".into())
+                .await
+                .expect("reopened notes"),
+            notes
+        );
+        reopened
+            .set_table_description("ds_notes_123".into(), " ".into())
+            .await
+            .expect("clear table description");
+        reopened
+            .set_column_description("ds_notes_123".into(), "amount".into(), "".into())
+            .await
+            .expect("clear column description");
+        let cleared = reopened
+            .saved_table_notes("ds_notes_123".into())
+            .await
+            .expect("cleared notes");
+        assert_eq!(cleared.description, "");
+        assert_eq!(
+            cleared
+                .columns
+                .iter()
+                .find(|column| column.name == "amount")
+                .map(|column| column.description.as_str()),
+            Some("")
+        );
+    });
+}
+
+#[test]
+fn renaming_a_saved_table_changes_the_title_not_the_name() {
+    pollster::block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("workspace.duckdb");
+        {
+            let engine = EngineHandle::open(&database).expect("engine");
+            let inspection = engine.inspect(fixture("basic.csv")).await.expect("inspect");
+            engine
+                .import(inspection.spec, "ds_rename_123".into())
+                .await
+                .expect("import");
+            engine
+                .rename_saved_table("ds_rename_123".into(), "Продажи за квартал".into())
+                .await
+                .expect("rename");
+            assert!(
+                engine
+                    .rename_saved_table("ds_rename_123".into(), "  ".into())
+                    .await
+                    .is_err()
+            );
+            let tables = engine.saved_tables().await.expect("tables");
+            let renamed = tables
+                .iter()
+                .find(|table| table.name == "ds_rename_123")
+                .expect("renamed table");
+            assert_eq!(renamed.title, "Продажи за квартал");
+            let info = engine
+                .saved_table_info("ds_rename_123".into())
+                .await
+                .expect("info");
+            assert_eq!(info.name, "ds_rename_123");
+            assert_eq!(info.rows, 3);
+        }
+        let reopened = EngineHandle::open(&database).expect("reopen");
+        let tables = reopened.saved_tables().await.expect("reopened tables");
+        assert_eq!(tables[0].title, "Продажи за квартал");
+
+        reopened
+            .run_sql("CREATE TABLE ds_sql_77 AS SELECT 1 AS id", 1)
+            .await
+            .expect("create table");
+        reopened
+            .rename_saved_table("ds_sql_77".into(), "SQL dataset".into())
+            .await
+            .expect("rename sql table");
+        let tables = reopened.saved_tables().await.expect("tables");
+        assert_eq!(
+            tables
+                .iter()
+                .find(|table| table.name == "ds_sql_77")
+                .map(|table| table.title.as_str()),
+            Some("SQL dataset")
+        );
+    });
+}
+
+#[test]
 fn catalog_lists_tables_views_and_temp_tables() {
     let engine = EngineHandle::open_in_memory().expect("engine");
     let inspection = pollster::block_on(engine.inspect(fixture("basic.csv"))).expect("inspect");

@@ -12,7 +12,9 @@ description: Explore a CSV Explorer dataset or profile a column when asked about
    `dataset_id`; never guess or construct one.
 2. Use `describe_dataset` for the overall schema, row count, and summary
    statistics such as null percentages, approximate distinct counts, and ranges.
-   Set `include_stats: false` when you only need column names and types.
+   Set `include_stats: false` when you only need column names and types. Read the
+   dataset and per-column `description` fields written by the user and use them
+   when interpreting ambiguous names; mention when a description is absent.
 3. Use `profile_column` with the dataset ID and exact column name when the user
    needs an exact missing-value count, frequent values, or a numeric histogram.
    The profile covers the entire dataset or the rows retained in the named

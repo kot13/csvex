@@ -87,6 +87,7 @@ pub(crate) fn parse_summarize(
             duck_type: cell(row, &index, "column_type")
                 .unwrap_or("VARCHAR")
                 .to_string(),
+            description: String::new(),
             rows,
             non_null,
             nulls,

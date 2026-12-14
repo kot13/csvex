@@ -28,13 +28,17 @@ If macOS blocks an ad-hoc-signed build on first launch, use
 - Search, filter, sort, and copy cells from large datasets. Export the current view to CSV.
 - Run SQL in an editor with schema-aware autocomplete and export full query results.
 - Group and aggregate a dataset in the Analysis section without writing SQL,
-  preview the first aggregate as a chart, and open the result in its own tab.
+  preview the first aggregate as a resizable chart, and open the result in its
+  own tab.
 - Profile columns in the Details section: missing values, frequent values,
-  ranges, quartiles, and histograms for numeric columns.
+  ranges, quartiles, and histograms for numeric columns. Add dataset and column
+  descriptions that MCP clients can read.
+- Rename saved datasets in the Library without changing their storage name.
 - Save reusable dataset views and named SQL queries in the library, with their
   filters, sorting, visible columns, and analysis definition.
 - Search Library tabs for datasets, views, SQL queries, and dashboards.
-  Pin an analysis or add a read-only SQL widget to a dashboard.
+  Pin an analysis or add a read-only SQL widget to a dashboard, then arrange
+  cards by dragging and resizing them.
 - Connect Codex, Claude Code, or DSH to the running app through a local MCP
   server with 23 tools for datasets, dashboards, the active tab, previews, column
   profiles, structured analysis, saved views, SQL, result tabs, and CSV export
