@@ -1,0 +1,1054 @@
+//! Saved dashboard configuration and bounded widget execution.
+//!
+//! Dashboards describe one saved dataset and a small grid of metric cards and
+//! horizontal bar charts. Widgets pin an analysis, link to a saved view, or run
+//! their own read-only SQL; execution reuses the same filter, column and
+//! analysis rules as the UI and never registers results in the shared Result
+//! Store.
+
+use std::collections::HashMap;
+
+use csvx_engine::analytics::{AnalyticsQuery, analytics_sql};
+use csvx_engine::sql::numeric_type;
+use csvx_engine::{ColumnSpec, Filter, GridQuery};
+use serde::{Deserialize, Serialize};
+
+use crate::query::{first_keyword, has_multiple_statements};
+use crate::views::{
+    SavedViewDetails, analysis_source, apply_columns, prune_analytics, prune_query,
+};
+use crate::{QueryService, ServiceError};
+
+/// Maximum widgets in one dashboard. The grid and refresh cost stay bounded.
+pub const MAX_DASHBOARD_WIDGETS: usize = 12;
+/// A chart shows at most 12 bars; one extra row tells the UI more groups exist.
+pub const MAX_DASHBOARD_CHART_POINTS: u32 = 13;
+/// SQL widgets materialize at most this many rows before reading a card.
+pub const MAX_WIDGET_SQL_ROWS: u64 = 1_000;
+
+fn default_columns() -> u8 {
+    2
+}
+
+/// Stored dashboard configuration in `dashboards.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dashboard {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub dataset: String,
+    #[serde(default = "default_columns")]
+    pub columns: u8,
+    #[serde(default)]
+    pub filters: Vec<Filter>,
+    #[serde(default)]
+    pub widgets: Vec<DashboardWidget>,
+}
+
+impl Dashboard {
+    pub fn effective_columns(&self) -> u8 {
+        self.columns.clamp(1, 3)
+    }
+
+    pub fn details(&self) -> DashboardDetails {
+        DashboardDetails {
+            dashboard_id: self.id.clone(),
+            title: self.title.clone(),
+            dataset_id: self.dataset.clone(),
+            columns: self.effective_columns(),
+            filters: self.filters.clone(),
+            widgets: self
+                .widgets
+                .iter()
+                .map(|widget| DashboardWidgetDetails {
+                    widget_id: widget.id.clone(),
+                    kind: widget.kind,
+                    title: widget.title.clone(),
+                    view_id: widget.view.clone(),
+                    analytics: widget.analytics.clone(),
+                    measure: widget.measure.clone(),
+                    sql: widget.sql.clone(),
+                    column: widget.column.clone(),
+                    label: widget.label.clone(),
+                    value: widget.value.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardWidget {
+    pub id: String,
+    pub kind: DashboardWidgetKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub view: String,
+    /// Executed definition including its own filters. Mutually exclusive with a saved view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytics: Option<Box<AnalyticsQuery>>,
+    #[serde(default)]
+    pub measure: String,
+    /// Arbitrary read-only SQL for this widget. Mutually exclusive with a view
+    /// and a pinned analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+    /// Metric value column for a SQL widget.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub column: String,
+    /// Chart label column for a SQL widget.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Chart value column for a SQL widget.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardWidgetKind {
+    Metric,
+    Chart,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardDetails {
+    pub dashboard_id: String,
+    pub title: String,
+    pub dataset_id: String,
+    pub columns: u8,
+    pub filters: Vec<Filter>,
+    pub widgets: Vec<DashboardWidgetDetails>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardWidgetDetails {
+    pub widget_id: String,
+    pub kind: DashboardWidgetKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub view_id: String,
+    /// Executed definition including its own filters. Mutually exclusive with a saved view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytics: Option<Box<AnalyticsQuery>>,
+    #[serde(default)]
+    pub measure: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub column: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardSummary {
+    pub dashboard_id: String,
+    pub title: String,
+    pub dataset_id: String,
+    pub widget_count: usize,
+    pub filter_count: usize,
+    pub sources: Vec<String>,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardPage {
+    pub dashboards: Vec<DashboardSummary>,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DashboardWidgetInput {
+    #[serde(default)]
+    pub widget_id: Option<String>,
+    pub kind: DashboardWidgetKind,
+    pub title: String,
+    #[serde(default)]
+    pub view_id: Option<String>,
+    #[serde(default)]
+    pub measure: Option<String>,
+    #[serde(default)]
+    pub analytics: Option<Box<AnalyticsQuery>>,
+    #[serde(default)]
+    pub sql: Option<String>,
+    #[serde(default)]
+    pub column: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+impl DashboardWidgetInput {
+    pub fn into_widget(self, id: String) -> DashboardWidget {
+        DashboardWidget {
+            id,
+            kind: self.kind,
+            title: self.title,
+            view: self.view_id.unwrap_or_default(),
+            analytics: self.analytics,
+            measure: self.measure.unwrap_or_default(),
+            sql: self
+                .sql
+                .map(|sql| sql.trim().to_string())
+                .filter(|sql| !sql.is_empty()),
+            column: self.column.unwrap_or_default(),
+            label: self.label.unwrap_or_default(),
+            value: self.value.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDashboardParams {
+    pub title: String,
+    #[serde(default)]
+    pub dataset_id: Option<String>,
+    #[serde(default)]
+    pub columns: Option<u8>,
+    #[serde(default)]
+    pub filters: Vec<Filter>,
+    #[serde(default)]
+    pub widgets: Vec<DashboardWidgetInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateDashboardParams {
+    pub dashboard_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub columns: Option<u8>,
+    #[serde(default)]
+    pub filters: Option<Vec<Filter>>,
+    #[serde(default)]
+    pub widgets: Option<Vec<DashboardWidgetInput>>,
+    #[serde(default)]
+    pub add_widgets: Vec<DashboardWidgetInput>,
+    #[serde(default)]
+    pub update_widgets: Vec<crate::dashboard_edit::WidgetPatch>,
+    #[serde(default)]
+    pub remove_widget_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeleteDashboardParams {
+    pub dashboard_id: String,
+}
+
+/// Configuration plus the resolved source views needed for one execution.
+#[derive(Debug, Clone)]
+pub struct DashboardExecution {
+    pub dashboard: DashboardDetails,
+    pub views: HashMap<String, SavedViewDetails>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardData {
+    pub dashboard_id: String,
+    pub title: String,
+    pub dataset_id: String,
+    pub filters: Vec<Filter>,
+    pub refreshed_at_ms: u64,
+    pub widgets: Vec<DashboardWidgetData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DashboardWidgetData {
+    Metric {
+        widget_id: String,
+        #[serde(flatten)]
+        filters: WidgetFilters,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        view_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        measure: String,
+        value: Option<String>,
+        is_null: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<DashboardWidgetError>,
+    },
+    Chart {
+        widget_id: String,
+        #[serde(flatten)]
+        filters: WidgetFilters,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        view_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        measure: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        points: Vec<DashboardPoint>,
+        shown: usize,
+        truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<DashboardWidgetError>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardPoint {
+    /// Short label drawn on the band axis.
+    pub label: String,
+    /// Full grouping value used by the tooltip.
+    pub full: String,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardWidgetError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WidgetFilters {
+    #[serde(default)]
+    pub applied_filters: Vec<Filter>,
+    #[serde(default)]
+    pub ignored_filters: Vec<Filter>,
+}
+
+impl WidgetFilters {
+    fn resolve(filters: &[Filter], columns: &[ColumnSpec]) -> Self {
+        let (applied_filters, ignored_filters) = filters.iter().cloned().partition(|filter| {
+            filter.column.is_empty()
+                || columns
+                    .iter()
+                    .any(|column| column.name.eq_ignore_ascii_case(&filter.column))
+        });
+        Self {
+            applied_filters,
+            ignored_filters,
+        }
+    }
+}
+
+impl DashboardWidgetData {
+    pub fn filters(&self) -> &WidgetFilters {
+        match self {
+            Self::Metric { filters, .. } | Self::Chart { filters, .. } => filters,
+        }
+    }
+
+    pub fn error(&self) -> Option<&DashboardWidgetError> {
+        match self {
+            Self::Metric { error, .. } | Self::Chart { error, .. } => error.as_ref(),
+        }
+    }
+
+    pub fn widget_id(&self) -> &str {
+        match self {
+            Self::Metric { widget_id, .. } | Self::Chart { widget_id, .. } => widget_id,
+        }
+    }
+}
+
+impl QueryService {
+    /// Runs every widget of a dashboard through the shared Query Service.
+    ///
+    /// The dataset is resolved once; a missing dataset is a top-level error.
+    /// Missing or stale widgets become per-widget errors so the rest still
+    /// produce data.
+    pub async fn run_dashboard(
+        &self,
+        execution: &DashboardExecution,
+    ) -> Result<DashboardData, ServiceError> {
+        self.execute_dashboard(execution, false).await
+    }
+
+    pub(crate) async fn execute_dashboard(
+        &self,
+        execution: &DashboardExecution,
+        validate: bool,
+    ) -> Result<DashboardData, ServiceError> {
+        let dashboard = &execution.dashboard;
+        if dashboard.widgets.len() > MAX_DASHBOARD_WIDGETS {
+            return Err(ServiceError::InvalidInput(format!(
+                "at most {MAX_DASHBOARD_WIDGETS} widgets"
+            )));
+        }
+        let dataset = self.resolve(&dashboard.dataset_id).await?;
+        if validate {
+            if !matches!(dataset, crate::query::DatasetRef::Saved { .. }) {
+                return Err(ServiceError::InvalidInput(
+                    "Choose a saved dataset from list_datasets".into(),
+                ));
+            }
+            crate::dashboard_edit::check_filters(dashboard, dataset.columns())?;
+        }
+        let columns = dataset.columns().to_vec();
+        let mut widgets = Vec::with_capacity(dashboard.widgets.len());
+        for widget in &dashboard.widgets {
+            widgets.push(self.run_dashboard_widget(&columns, execution, widget).await);
+        }
+        Ok(DashboardData {
+            dashboard_id: dashboard.dashboard_id.clone(),
+            title: dashboard.title.clone(),
+            dataset_id: dashboard.dataset_id.clone(),
+            filters: dashboard.filters.clone(),
+            refreshed_at_ms: crate::results::now_ms(),
+            widgets,
+        })
+    }
+
+    /// Reads the columns of a widget SQL without keeping its result.
+    pub async fn widget_sql_schema(&self, sql: &str) -> Result<Vec<ColumnSpec>, ServiceError> {
+        let sql = normalize_widget_sql(sql)?;
+        let wrapped = format!("SELECT * FROM ({sql}) AS csvx_widget_schema LIMIT 1");
+        let table = self.engine().materialize_sql(wrapped, 1).await?;
+        Ok(table.info.columns.clone())
+    }
+
+    async fn sql_widget_data(
+        &self,
+        dashboard: &DashboardDetails,
+        widget: &DashboardWidgetDetails,
+    ) -> Result<DashboardWidgetData, WidgetFailure> {
+        let sql = widget
+            .sql
+            .as_deref()
+            .ok_or_else(|| WidgetFailure::new("invalid_source", "The SQL widget has no query."))?;
+        let sql = normalize_widget_sql(sql).map_err(WidgetFailure::from_service)?;
+        let direct = !widget.column.trim().is_empty()
+            || !widget.label.trim().is_empty()
+            || !widget.value.trim().is_empty();
+        if widget.analytics.is_some() || !widget.view_id.is_empty() || !direct {
+            return Err(WidgetFailure::new(
+                "invalid_source",
+                "A SQL widget needs a column or label/value and cannot also use a view or analysis.",
+            ));
+        }
+        let bounded =
+            format!("SELECT * FROM ({sql}) AS csvx_widget_source LIMIT {MAX_WIDGET_SQL_ROWS}");
+        let table = self
+            .engine()
+            .materialize_sql(bounded, MAX_WIDGET_SQL_ROWS)
+            .await
+            .map_err(|error| WidgetFailure::from_service(error.into()))?;
+        let info = table.info.clone();
+        let filters = WidgetFilters::resolve(&dashboard.filters, &info.columns);
+        let source = GridQuery {
+            filters: filters.applied_filters.clone(),
+            ..GridQuery::default()
+        };
+        let missing = |name: &str| {
+            WidgetFailure::new(
+                "invalid_source",
+                format!(
+                    "SQL column {name} not found. Available columns: {}",
+                    info.columns
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+        };
+        let result = match widget.kind {
+            DashboardWidgetKind::Metric => {
+                let column = widget.column.trim();
+                if column.is_empty() {
+                    return Err(WidgetFailure::new(
+                        "measure_not_found",
+                        "The SQL metric has no column.",
+                    ));
+                }
+                let index = info
+                    .columns
+                    .iter()
+                    .position(|entry| entry.name.eq_ignore_ascii_case(column))
+                    .ok_or_else(|| missing(column))?;
+                let page = self
+                    .engine()
+                    .page_query(info.name.clone(), info.columns.clone(), source, 0, 1)
+                    .await
+                    .map_err(|error| WidgetFailure::from_service(error.into()))?;
+                let value = page
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(index).cloned())
+                    .flatten();
+                let is_null = value.is_none();
+                Ok(DashboardWidgetData::Metric {
+                    widget_id: widget.widget_id.clone(),
+                    filters,
+                    title: widget.title.clone(),
+                    view_id: String::new(),
+                    measure: widget.measure.clone(),
+                    value,
+                    is_null,
+                    error: None,
+                })
+            }
+            DashboardWidgetKind::Chart => {
+                let label = widget.label.trim();
+                let value = widget.value.trim();
+                if label.is_empty() || value.is_empty() {
+                    return Err(WidgetFailure::new(
+                        "measure_not_found",
+                        "The SQL chart needs label and value columns.",
+                    ));
+                }
+                let label_index = info
+                    .columns
+                    .iter()
+                    .position(|entry| entry.name.eq_ignore_ascii_case(label))
+                    .ok_or_else(|| missing(label))?;
+                let value_index = info
+                    .columns
+                    .iter()
+                    .position(|entry| entry.name.eq_ignore_ascii_case(value))
+                    .ok_or_else(|| missing(value))?;
+                if !numeric_type(&info.columns[value_index].duck_type) {
+                    return Err(WidgetFailure::new(
+                        "invalid_source",
+                        "The SQL chart value column is not numeric.",
+                    ));
+                }
+                let page = self
+                    .engine()
+                    .page_query(
+                        info.name.clone(),
+                        info.columns.clone(),
+                        source,
+                        0,
+                        MAX_DASHBOARD_CHART_POINTS,
+                    )
+                    .await
+                    .map_err(|error| WidgetFailure::from_service(error.into()))?;
+                let points = direct_chart_points(&page.rows, label_index, value_index, 12);
+                let truncated = page.rows.len() > 12;
+                Ok(DashboardWidgetData::Chart {
+                    widget_id: widget.widget_id.clone(),
+                    filters,
+                    title: widget.title.clone(),
+                    view_id: String::new(),
+                    measure: widget.measure.clone(),
+                    shown: points.len(),
+                    points,
+                    truncated,
+                    error: None,
+                })
+            }
+        };
+        drop(table);
+        result
+    }
+
+    /// Runs one widget against a dataset schema already loaded by the caller.
+    ///
+    /// The UI uses this to paint cards as they finish. All failures, including
+    /// a missing source view, are reported inside the returned widget.
+    pub async fn run_dashboard_widget(
+        &self,
+        dataset_columns: &[ColumnSpec],
+        execution: &DashboardExecution,
+        widget: &DashboardWidgetDetails,
+    ) -> DashboardWidgetData {
+        let result = if widget
+            .sql
+            .as_deref()
+            .is_some_and(|sql| !sql.trim().is_empty())
+        {
+            self.sql_widget_data(&execution.dashboard, widget).await
+        } else {
+            self.dashboard_widget_data(dataset_columns, execution, widget)
+                .await
+        };
+        match result {
+            Ok(data) => data,
+            Err(failure) => error_widget(widget, failure),
+        }
+    }
+
+    async fn dashboard_widget_data(
+        &self,
+        dataset_columns: &[ColumnSpec],
+        execution: &DashboardExecution,
+        widget: &DashboardWidgetDetails,
+    ) -> Result<DashboardWidgetData, WidgetFailure> {
+        let dashboard = &execution.dashboard;
+        if widget
+            .sql
+            .as_deref()
+            .is_some_and(|sql| !sql.trim().is_empty())
+        {
+            return Err(WidgetFailure::new(
+                "invalid_source",
+                "A SQL widget must be executed as SQL.",
+            ));
+        }
+        let (mut source, effective) = if let Some(analysis) = widget.analytics.as_deref() {
+            if !widget.view_id.is_empty() {
+                return Err(WidgetFailure::new(
+                    "invalid_source",
+                    "Ambiguous widget source.",
+                ));
+            }
+            // Never silently broaden a pinned analysis by dropping missing filters or groups.
+            (analysis.source.clone(), Some(analysis.clone()))
+        } else {
+            let view = execution.views.get(&widget.view_id).ok_or_else(|| {
+                WidgetFailure::new(
+                    "view_not_found",
+                    format!("Saved view {} is missing.", widget.view_id),
+                )
+            })?;
+            let SavedViewDetails::Dataset {
+                dataset_id,
+                columns,
+                query,
+                analytics,
+                ..
+            } = view
+            else {
+                return Err(WidgetFailure::new(
+                    "invalid_source",
+                    "The dashboard widget source is not a dataset view.",
+                ));
+            };
+            if !dataset_id.eq_ignore_ascii_case(&dashboard.dataset_id) {
+                return Err(WidgetFailure::new(
+                    "invalid_source",
+                    "The source view belongs to another dataset.",
+                ));
+            }
+
+            let selected = apply_columns(dataset_columns, columns);
+            let effective = analytics
+                .as_deref()
+                .and_then(|a| prune_analytics(a, &selected));
+            if analytics.is_some() && effective.is_none() {
+                return Err(WidgetFailure::new(
+                    "invalid_source",
+                    "The saved analysis no longer has usable columns.",
+                ));
+            }
+            (prune_query(query, &selected), effective)
+        };
+        let filters = WidgetFilters::resolve(&dashboard.filters, dataset_columns);
+        source.filters.extend(filters.applied_filters.clone());
+        match widget.kind {
+            DashboardWidgetKind::Metric => {
+                if widget.measure.trim().is_empty() {
+                    if effective.is_some() {
+                        return Err(WidgetFailure::new(
+                            "measure_not_found",
+                            "The metric has no selected measure.",
+                        ));
+                    }
+                    let count = self
+                        .count_query(
+                            dashboard.dataset_id.clone(),
+                            dataset_columns.to_vec(),
+                            source,
+                        )
+                        .await
+                        .map_err(WidgetFailure::from_service)?;
+                    return Ok(DashboardWidgetData::Metric {
+                        widget_id: widget.widget_id.clone(),
+                        filters,
+                        title: widget.title.clone(),
+                        view_id: widget.view_id.clone(),
+                        measure: String::new(),
+                        value: Some(count.to_string()),
+                        is_null: false,
+                        error: None,
+                    });
+                }
+                let Some(analytics) = effective else {
+                    return Err(WidgetFailure::new(
+                        "measure_not_found",
+                        "The source view has no saved analysis for this measure.",
+                    ));
+                };
+                if !analytics.group_by.is_empty() {
+                    return Err(WidgetFailure::new(
+                        "invalid_source",
+                        "A metric needs a global aggregate without grouping.",
+                    ));
+                }
+                let measure_index = measure_index(&analytics, &widget.measure)?;
+                let mut analytics = analytics;
+                analytics.source = analysis_source(&source);
+                analytics.limit = Some(1);
+                let (_columns, rows) = self
+                    .materialize_rows(&dashboard.dataset_id, dataset_columns, &analytics, 1)
+                    .await
+                    .map_err(WidgetFailure::from_service)?;
+                let value = rows
+                    .first()
+                    .and_then(|row| row.get(measure_index).cloned())
+                    .flatten();
+                let is_null = value.is_none();
+                Ok(DashboardWidgetData::Metric {
+                    widget_id: widget.widget_id.clone(),
+                    filters,
+                    title: widget.title.clone(),
+                    view_id: widget.view_id.clone(),
+                    measure: widget.measure.clone(),
+                    value,
+                    is_null,
+                    error: None,
+                })
+            }
+            DashboardWidgetKind::Chart => {
+                let Some(analytics) = effective else {
+                    return Err(WidgetFailure::new(
+                        "invalid_source",
+                        "The source view has no usable analysis for a chart.",
+                    ));
+                };
+                if analytics.group_by.is_empty() {
+                    return Err(WidgetFailure::new(
+                        "invalid_source",
+                        "A chart needs a grouped analysis.",
+                    ));
+                }
+                if widget.measure.trim().is_empty() {
+                    return Err(WidgetFailure::new(
+                        "measure_not_found",
+                        "The chart has no selected measure.",
+                    ));
+                }
+                let aggregate_index = measure_index(&analytics, &widget.measure)?;
+                let group_count = analytics.group_by.len();
+                let value_index = group_count + aggregate_index;
+                let mut analytics = analytics;
+                analytics.source = analysis_source(&source);
+                let limit = analytics.limit().min(MAX_DASHBOARD_CHART_POINTS);
+                analytics.limit = Some(limit);
+                let (columns, rows) = self
+                    .materialize_rows(&dashboard.dataset_id, dataset_columns, &analytics, limit)
+                    .await
+                    .map_err(WidgetFailure::from_service)?;
+                if !columns
+                    .get(value_index)
+                    .is_some_and(|column| numeric_type(&column.duck_type))
+                {
+                    return Err(WidgetFailure::new(
+                        "invalid_source",
+                        "The chart measure is not numeric.",
+                    ));
+                }
+                let points = chart_points(&columns, &rows, group_count, value_index, 12);
+                let truncated = rows.len() > 12;
+                Ok(DashboardWidgetData::Chart {
+                    widget_id: widget.widget_id.clone(),
+                    filters,
+                    title: widget.title.clone(),
+                    view_id: widget.view_id.clone(),
+                    measure: widget.measure.clone(),
+                    shown: points.len(),
+                    points,
+                    truncated,
+                    error: None,
+                })
+            }
+        }
+    }
+
+    async fn materialize_rows(
+        &self,
+        dataset_id: &str,
+        dataset_columns: &[ColumnSpec],
+        analytics: &AnalyticsQuery,
+        max_rows: u32,
+    ) -> Result<(Vec<ColumnSpec>, Vec<Vec<Option<String>>>), ServiceError> {
+        let sql = analytics_sql(dataset_id, dataset_columns, analytics)?;
+        let table = self
+            .engine()
+            .materialize_sql(sql, u64::from(max_rows))
+            .await?;
+        let info = table.info.clone();
+        let page = self
+            .engine()
+            .page_query(
+                info.name.clone(),
+                info.columns.clone(),
+                GridQuery::default(),
+                0,
+                max_rows,
+            )
+            .await?;
+        Ok((info.columns, page.rows))
+    }
+}
+
+#[derive(Debug)]
+struct WidgetFailure {
+    code: &'static str,
+    message: String,
+}
+
+impl WidgetFailure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn from_service(error: ServiceError) -> Self {
+        let code = match &error {
+            ServiceError::Engine(csvx_engine::EngineError::Cancelled) => "query_cancelled",
+            _ => "query_failed",
+        };
+        Self {
+            code,
+            message: error.to_string(),
+        }
+    }
+}
+
+fn error_widget(widget: &DashboardWidgetDetails, failure: WidgetFailure) -> DashboardWidgetData {
+    let error = Some(DashboardWidgetError {
+        code: failure.code.to_string(),
+        message: failure.message,
+    });
+    match widget.kind {
+        DashboardWidgetKind::Metric => DashboardWidgetData::Metric {
+            widget_id: widget.widget_id.clone(),
+            filters: WidgetFilters::default(),
+            title: widget.title.clone(),
+            view_id: widget.view_id.clone(),
+            measure: widget.measure.clone(),
+            value: None,
+            is_null: false,
+            error,
+        },
+        DashboardWidgetKind::Chart => DashboardWidgetData::Chart {
+            widget_id: widget.widget_id.clone(),
+            filters: WidgetFilters::default(),
+            title: widget.title.clone(),
+            view_id: widget.view_id.clone(),
+            measure: widget.measure.clone(),
+            points: Vec::new(),
+            shown: 0,
+            truncated: false,
+            error,
+        },
+    }
+}
+
+fn normalize_widget_sql(sql: &str) -> Result<String, ServiceError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err(ServiceError::InvalidInput("widget SQL is empty".into()));
+    }
+    if !matches!(first_keyword(trimmed).as_deref(), Some("SELECT" | "WITH")) {
+        return Err(ServiceError::InvalidInput(
+            "widget SQL must be a SELECT or WITH statement".into(),
+        ));
+    }
+    if has_multiple_statements(trimmed) {
+        return Err(ServiceError::InvalidInput(
+            "multiple SQL statements are not supported".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn direct_chart_points(
+    rows: &[Vec<Option<String>>],
+    label_index: usize,
+    value_index: usize,
+    max_points: usize,
+) -> Vec<DashboardPoint> {
+    let mut points = rows
+        .iter()
+        .filter_map(|row| {
+            let value = row.get(value_index)?.as_deref()?.parse::<f64>().ok()?;
+            if !value.is_finite() {
+                return None;
+            }
+            let full = match row.get(label_index).and_then(Option::as_deref) {
+                Some("") => String::new(),
+                Some(value) => value.to_string(),
+                None => "NULL".to_string(),
+            };
+            let label = shortened_label(&full);
+            Some(DashboardPoint { label, full, value })
+        })
+        .take(max_points)
+        .collect::<Vec<_>>();
+    make_labels_unique(&mut points);
+    points
+}
+
+fn shortened_label(full: &str) -> String {
+    if full.chars().count() > 24 {
+        format!("{}…", full.chars().take(23).collect::<String>())
+    } else {
+        full.to_string()
+    }
+}
+
+fn make_labels_unique(points: &mut [DashboardPoint]) {
+    let mut seen = std::collections::HashSet::new();
+    for (index, point) in points.iter_mut().enumerate() {
+        if !seen.insert(point.label.clone()) {
+            point.label = format!("{} #{}", point.label, index + 1);
+        }
+    }
+}
+
+fn measure_index(analytics: &AnalyticsQuery, measure: &str) -> Result<usize, WidgetFailure> {
+    analytics
+        .aggregates
+        .iter()
+        .position(|aggregate| aggregate.alias.eq_ignore_ascii_case(measure))
+        .ok_or_else(|| {
+            WidgetFailure::new(
+                "measure_not_found",
+                format!("Aggregate {measure} is not in the saved analysis."),
+            )
+        })
+}
+
+/// Builds bounded chart points from already materialized rows.
+///
+/// Labels are joined with `·`, `NULL` and empty text stay visible, long labels
+/// are shortened and duplicate shortened labels get a suffix. Non-numeric
+/// values are skipped. The extra 13th row only sets `truncated` in the caller.
+pub fn chart_points(
+    columns: &[ColumnSpec],
+    rows: &[Vec<Option<String>>],
+    group_count: usize,
+    value_index: usize,
+    max_points: usize,
+) -> Vec<DashboardPoint> {
+    if rows.is_empty() || group_count == 0 || value_index >= columns.len() {
+        return Vec::new();
+    }
+    let mut points = rows
+        .iter()
+        .filter_map(|row| {
+            let value = row.get(value_index)?.as_deref()?.parse::<f64>().ok()?;
+            if !value.is_finite() {
+                return None;
+            }
+            let full = (0..group_count)
+                .map(|index| match row.get(index).and_then(Option::as_deref) {
+                    Some("") => String::new(),
+                    Some(value) => value.to_string(),
+                    None => "NULL".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let label = if full.chars().count() > 24 {
+                format!("{}…", full.chars().take(23).collect::<String>())
+            } else {
+                full.clone()
+            };
+            Some(DashboardPoint { label, full, value })
+        })
+        .take(max_points)
+        .collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    for (index, point) in points.iter_mut().enumerate() {
+        if !seen.insert(point.label.clone()) {
+            point.label = format!("{} #{}", point.label, index + 1);
+        }
+    }
+    points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csvx_engine::analytics::{Aggregate, AggregateFn};
+
+    fn column(name: &str, duck_type: &str) -> ColumnSpec {
+        ColumnSpec {
+            name: name.into(),
+            duck_type: duck_type.into(),
+        }
+    }
+
+    #[test]
+    fn config_maps_to_details_and_clamps_columns() {
+        let dashboard = Dashboard {
+            id: "dash_1".into(),
+            title: "Sales".into(),
+            dataset: "ds_sales".into(),
+            columns: 9,
+            filters: vec![Filter {
+                column: "amount".into(),
+                op: csvx_engine::FilterOp::Gte,
+                value: "1000".into(),
+            }],
+            widgets: vec![DashboardWidget {
+                id: "widget_1".into(),
+                analytics: None,
+                kind: DashboardWidgetKind::Metric,
+                title: "Revenue".into(),
+                view: "view_1".into(),
+                measure: "sum_amount".into(),
+                sql: None,
+                column: String::new(),
+                label: String::new(),
+                value: String::new(),
+            }],
+        };
+        let details = dashboard.details();
+        assert_eq!(details.columns, 3);
+        assert_eq!(details.widgets[0].widget_id, "widget_1");
+        assert_eq!(details.widgets[0].view_id, "view_1");
+        let text = serde_json::to_string(&dashboard).expect("json");
+        let parsed: Dashboard = serde_json::from_str(&text).expect("parse");
+        assert_eq!(parsed, dashboard);
+    }
+
+    #[test]
+    fn chart_points_shorten_labels_keep_duplicates_and_skip_bad_values() {
+        let columns = vec![column("name", "VARCHAR"), column("total", "DOUBLE")];
+        let rows = vec![
+            vec![
+                Some("A very long category name here".into()),
+                Some("2".into()),
+            ],
+            vec![
+                Some("A very long category name here".into()),
+                Some("3".into()),
+            ],
+            vec![None, Some("not a number".into())],
+            vec![None, Some("4".into())],
+        ];
+        let points = chart_points(&columns, &rows, 1, 1, 12);
+        assert_eq!(points.len(), 3);
+        assert!(points[0].label.ends_with('…'));
+        assert_eq!(points[0].full, "A very long category name here");
+        assert_ne!(points[0].label, points[1].label);
+        assert_eq!(points[2].full, "NULL");
+        assert_eq!(points[2].value, 4.0);
+    }
+
+    #[test]
+    fn measure_must_exist_in_the_saved_analysis() {
+        let analytics = AnalyticsQuery {
+            aggregates: vec![Aggregate {
+                function: AggregateFn::Sum,
+                column: "amount".into(),
+                alias: "total".into(),
+            }],
+            ..AnalyticsQuery::default()
+        };
+        assert_eq!(measure_index(&analytics, "total").expect("measure"), 0);
+        assert!(matches!(
+            measure_index(&analytics, "missing")
+                .expect_err("missing")
+                .code,
+            "measure_not_found"
+        ));
+    }
+}

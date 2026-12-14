@@ -3,6 +3,7 @@ const _: &str = include_str!("../locales/ui.yml");
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod app;
+mod dashboards;
 mod delimited;
 mod desktop;
 mod i18n;

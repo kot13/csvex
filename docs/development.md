@@ -30,6 +30,28 @@ the returned `analytics` definition as `run_analysis.query`. Use the result id
 with `open_result_tab`. Save a view and a SQL query in the app, then check both
 definitions with `list_saved_views` and `get_saved_view`.
 
+In **Library**, verify the four tab counts, case-insensitive search, links
+from a dataset to its views and dashboards, the source picker, and the row
+menu. Switch languages and restart to check the selected section and search.
+Use the menu of a saved SQL query to prefill a dashboard widget.
+
+To check dashboards, run a grouped analysis in a saved dataset and click
+**Add to dashboard**. Check the chart in the Dashboard section, add a row
+count, then open the same dashboard from the library. Verify that shared
+filters and layout changes carry over. Check pinned `analytics` and linked
+`view_id` sources with `get_dashboard` and values with `get_dashboard_data`.
+Add a SQL widget from **Add widget** → **From SQL…**, check the query, then bind
+a metric and chart and compare them with the query. With **Allow MCP to create
+and edit dashboards** enabled, exercise `create_dashboard`,
+`update_dashboard`, and `delete_dashboard`, including a widget-level `sql`;
+disable it and check `dashboard_write_not_allowed`. After import, create a
+dashboard without opening Library. Preview a patch via `validate_dashboard`,
+then use `add_widgets`, `update_widgets` and `remove_widget_ids` and verify the
+unchanged IDs. Check that bad SQL bindings and invalid filters leave the saved
+definition unchanged. Compare `applied_filters` and `ignored_filters` for a
+dataset aggregate and a SQL widget with no matching output column. Verify
+`open_dashboard`, `get_active_dashboard`, and `duplicate_dashboard` in the app.
+
 To smoke-test the GUI import flow without the file picker, open a fixture on
 startup and confirm the import automatically.
 
@@ -128,7 +150,7 @@ build profile. Measure database and DMG sizes from the resulting files.
 | [`crates/ipc`](../crates/ipc) | Local Unix-socket contract, NDJSON framing, data directory, and MCP connection commands |
 | [`crates/service`](../crates/service) | Query Service, dataset catalog, result store, profiling, analysis, saved-view bridge, IPC server, description, preview, and export |
 | [`crates/mcp`](../crates/mcp) | MCP stdio server on `rmcp`, IPC client, and SEP-2640 skills |
-| [`crates/ui`](../crates/ui) | GPUI Kit workspace, virtualized grid, Table/Details/Analysis sections, saved views, SQL console, settings, and session state |
+| [`crates/ui`](../crates/ui) | GPUI Kit workspace, virtualized grid, Table/Details/Analysis/Dashboard sections, saved views, SQL console, settings, and session state |
 | [`crates/app`](../crates/app) | Application entry point |
 | [`xtask`](../xtask) | Fixture generation and packaging |
 

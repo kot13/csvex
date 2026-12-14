@@ -67,7 +67,7 @@ pub(super) struct AnalysisResult {
     pub sql: String,
     pub rows: u64,
     pub elapsed_ms: u128,
-    pub source: GridQuery,
+    pub query: csvx_engine::AnalyticsQuery,
 }
 
 pub(super) struct AnalysisState {
@@ -439,8 +439,12 @@ impl VirtualTable {
                                 .map_or(&[][..], |sample| sample.rows.as_slice()),
                             group_count,
                         );
-                        let chart_value =
-                            query.aggregates.first().map(expression).unwrap_or_default();
+                        let chart_value = query
+                            .aggregates
+                            .iter()
+                            .find(|a| crate::dashboards::aggregate_is_numeric(a, &this.columns))
+                            .map(expression)
+                            .unwrap_or_default();
                         let chart_group = query.group_by.join(" · ");
                         let tab = SessionTab {
                             title: result_title.clone(),
@@ -471,7 +475,7 @@ impl VirtualTable {
                             sql: outcome.sql,
                             rows: outcome.row_count,
                             elapsed_ms: outcome.elapsed_ms,
-                            source: query.source,
+                            query,
                         });
                     }
                     Err(ServiceError::Engine(csvx_engine::EngineError::Cancelled)) => {
@@ -524,6 +528,21 @@ impl VirtualTable {
         self.analysis.sort_column = analytics.sort.as_ref().map(|sort| sort.column.clone());
         self.analysis.sort_descending = analytics.sort.as_ref().is_none_or(|sort| sort.descending);
         self.sync_analysis_sort(window, cx);
+    }
+
+    /// Pin exactly what was executed, even if the draft controls have since changed.
+    pub(crate) fn dashboard_analysis(&self) -> Option<crate::dashboards::WidgetOption> {
+        let result = self.analysis.result.as_ref()?;
+        if self.result_table.is_some()
+            || self.embedded
+            || analysis_filters_changed(
+                &result.query.source,
+                &self.shared.lock().expect("grid state").query,
+            )
+        {
+            return None;
+        }
+        crate::dashboards::pinned_options(&result.query, &self.columns).next()
     }
 
     pub fn analysis_result(&self) -> Option<(Arc<ResultTable>, String)> {
@@ -862,7 +881,7 @@ impl VirtualTable {
             }
             panel = panel
                 .when(
-                    analysis_filters_changed(&result.source, &current_source),
+                    analysis_filters_changed(&result.query.source, &current_source),
                     |this| {
                         this.child(
                             div()
@@ -896,6 +915,35 @@ impl VirtualTable {
                             .to_string(),
                         )
                         .child(div().flex_1())
+                        .when(self.result_table.is_none() && !self.embedded, |row| {
+                            let available =
+                                result.query.aggregates.iter().any(|a| {
+                                    crate::dashboards::aggregate_is_numeric(a, &self.columns)
+                                });
+                            let stale =
+                                analysis_filters_changed(&result.query.source, &current_source);
+                            row.child(
+                                Button::new("analysis-pin")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::Plus)
+                                    .label(t!("dashboards.pin").to_string())
+                                    .disabled(stale || !available)
+                                    .tooltip(
+                                        if stale {
+                                            t!("analysis.stale_filters")
+                                        } else if available {
+                                            t!("dashboards.pin_hint")
+                                        } else {
+                                            t!("dashboards.numeric_required")
+                                        }
+                                        .to_string(),
+                                    )
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(TableChanged::PinAnalysis)
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("analysis-toggle-sql")
                                 .xsmall()

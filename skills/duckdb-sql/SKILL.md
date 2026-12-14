@@ -1,6 +1,6 @@
 ---
 name: duckdb-sql
-description: Group or aggregate CSV Explorer data, find or rerun a saved view or named query, or write and debug DuckDB SQL for joins, windows, calculated columns, and custom queries.
+description: Group or aggregate CSV Explorer data, find or rerun a saved view or named query, inspect a saved dashboard, or write and debug DuckDB SQL for joins, windows, calculated columns, and custom queries.
 ---
 
 # Analyze data and run queries in CSV Explorer
@@ -17,6 +17,24 @@ description: Group or aggregate CSV Explorer data, find or rerun a saved view or
   to `run_analysis`. For a dataset view with no saved analysis, use its
   `query.filters` and `query.search` as the source for any requested grouping.
   For `kind: "sql"`, pass the saved `sql` to `execute_sql` as requested.
+- For a saved dashboard, call `list_dashboards` and follow `next_offset` as
+  needed. Call `get_dashboard` to read its dataset, shared filters, layout and
+  widgets. Use `get_dashboard_data` to reproduce the current metric values and
+  chart points. If the user asks for a different filter or breakdown, use the
+  widget's pinned `analytics` or resolve its `view_id` with `get_saved_view`.
+  Run the adjusted query with `run_analysis`, including applicable shared
+  filters. A widget with its own `sql` can be changed through
+  `update_dashboard` using `update_widgets` with its `widget_id` and changed
+  fields. Use `add_widgets` to append and `remove_widget_ids` for removals.
+  Only send `widgets` to intentionally replace every card. For SQL widgets
+  use `column` for a metric or `label` and `value` for a chart. Shared filters
+  apply to matching output columns after SQL runs. Check each widget's
+  `applied_filters` and `ignored_filters` before comparing values.
+- Use `get_active_dashboard` for the current dashboard. Preview create or edit
+  arguments with `validate_dashboard` before writing. Use `open_dashboard`
+  to show a saved dashboard. To copy it use `duplicate_dashboard` with a
+  unique title. Creation, duplication, edits and deletion require dashboard
+  writes in Settings → MCP.
 - For another imported dataset or temporary result, find its ID with
   `list_datasets`. Use `describe_dataset` with `include_stats: false` when you
   only need the schema.

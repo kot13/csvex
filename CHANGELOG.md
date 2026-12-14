@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
+### Added
+
+- Searchable Library tabs for datasets, views, SQL queries and dashboards,
+  dataset links, source filters and restored library state.
+- MCP dashboard preview (`validate_dashboard`), active dashboard, open and
+  duplicate tools, incremental widget edits and filter diagnostics on individual
+  cards — 23 tools in total.
+- Dashboards over one saved dataset: a versioned `dashboards.json`, a library
+  section, dashboard tabs, metric cards and horizontal bar charts, shared
+  filters, manual refresh, and an in-window presentation mode. Pin a result directly
+  from Analysis or add a row count in the dataset's Dashboard section.
+  The first widget saves the dashboard. Linked saved views remain supported.
+- MCP tools `list_dashboards`, `get_dashboard`, and `get_dashboard_data` with
+  the `dashboards/list|get|data` IPC methods and the `dashboard_not_found` error
+  code. Dashboard execution reuses `QueryService` and does not add results to
+  the shared Result Store.
+- MCP tools `create_dashboard`, `update_dashboard`, and `delete_dashboard`,
+  gated by a new `mcp_allow_write_dashboards` setting, with the
+  `dashboards/create|update|delete` IPC methods and the
+  `dashboard_write_not_allowed` error code.
+- SQL widgets on dashboards. Each widget can run its own read-only
+  `SELECT`/`WITH` query and bind a metric `column` or chart `label`/`value` from
+  the result, up to 1000 rows per refresh. Add or edit them from the dashboard
+  panel; MCP accepts `sql` inside a widget. SQL is validated before it is saved.
+  Dashboards themselves remain dataset-scoped and cannot be created from SQL.
+
+### Changed
+
+- Saving a named view under the same title keeps its id, so dashboard widgets
+  keep their source.
+- Removed the "Cell value" toolbar button from standalone table tabs; the value
+  panel opens on a cell double-click. Dataset sections keep the "Details"
+  button.
+- The grid supports drag selection across cells, full-row selection by row
+  number, and copying the selected range with Cmd+C or Ctrl+C. Every cell in
+  the range, including the last, uses the active-cell highlight without shifting
+  cell content, and the previous single-cell selection is cleared.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

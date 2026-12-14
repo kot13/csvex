@@ -1,3 +1,4 @@
+mod dashboards_ui;
 mod import;
 mod library;
 mod views_ui;
@@ -10,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use csvx_engine::{EngineError, EngineHandle, GridQuery, ProgressEvent, QueryResult, ResultTable};
 use csvx_service::{
-    ActiveDatasetContext, McpController, McpStatus, QueryService, ResultSource, SavedViewDetails,
-    SavedViewPage, ServiceError, TabHost, TabInfo,
+    ActiveDatasetContext, DashboardCommit, DashboardDetails, DashboardExecution, DashboardPage,
+    McpController, McpStatus, QueryService, ResultSource, SavedViewDetails, SavedViewPage,
+    ServiceError, TabHost, TabInfo,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -23,6 +25,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 
+use crate::dashboards::DashboardStore;
 use crate::desktop;
 use crate::settings::{Density, LocaleSetting, Settings, ThemeSetting};
 use crate::sql_completion::SqlCompletionProvider;
@@ -38,6 +41,7 @@ enum Screen {
     Import(usize),
     Table(usize),
     Sql,
+    Dashboard(usize),
 }
 
 struct SqlRun {
@@ -109,6 +113,40 @@ enum UiCommand {
         view_id: String,
         reply: async_channel::Sender<Result<SavedViewDetails, ServiceError>>,
     },
+    ListDashboards {
+        offset: usize,
+        limit: usize,
+        reply: async_channel::Sender<Result<DashboardPage, ServiceError>>,
+    },
+    GetDashboard {
+        dashboard_id: String,
+        reply: async_channel::Sender<Result<DashboardDetails, ServiceError>>,
+    },
+    DashboardExecution {
+        dashboard_id: String,
+        reply: async_channel::Sender<Result<DashboardExecution, ServiceError>>,
+    },
+    CheckDashboard {
+        title: String,
+        except: Option<String>,
+        write: bool,
+        reply: async_channel::Sender<Result<(), ServiceError>>,
+    },
+    CommitDashboard {
+        edit: Box<DashboardCommit>,
+        reply: async_channel::Sender<Result<DashboardDetails, ServiceError>>,
+    },
+    ActiveDashboard {
+        reply: async_channel::Sender<Result<Option<DashboardDetails>, ServiceError>>,
+    },
+    OpenDashboard {
+        dashboard_id: String,
+        reply: async_channel::Sender<Result<DashboardDetails, ServiceError>>,
+    },
+    DeleteDashboard {
+        dashboard_id: String,
+        reply: async_channel::Sender<Result<(), ServiceError>>,
+    },
 }
 
 struct WorkspaceTabHost {
@@ -178,6 +216,63 @@ impl TabHost for WorkspaceTabHost {
             reply,
         })
     }
+
+    fn list_dashboards(&self, offset: usize, limit: usize) -> Result<DashboardPage, ServiceError> {
+        self.request(|reply| UiCommand::ListDashboards {
+            offset,
+            limit,
+            reply,
+        })
+    }
+
+    fn get_dashboard(&self, dashboard_id: &str) -> Result<DashboardDetails, ServiceError> {
+        self.request(|reply| UiCommand::GetDashboard {
+            dashboard_id: dashboard_id.to_owned(),
+            reply,
+        })
+    }
+
+    fn dashboard_execution(&self, dashboard_id: &str) -> Result<DashboardExecution, ServiceError> {
+        self.request(|reply| UiCommand::DashboardExecution {
+            dashboard_id: dashboard_id.to_owned(),
+            reply,
+        })
+    }
+
+    fn check_dashboard(
+        &self,
+        title: &str,
+        except: Option<&str>,
+        write: bool,
+    ) -> Result<(), ServiceError> {
+        self.request(|reply| UiCommand::CheckDashboard {
+            title: title.into(),
+            except: except.map(String::from),
+            write,
+            reply,
+        })
+    }
+    fn commit_dashboard(&self, edit: DashboardCommit) -> Result<DashboardDetails, ServiceError> {
+        self.request(|reply| UiCommand::CommitDashboard {
+            edit: Box::new(edit),
+            reply,
+        })
+    }
+    fn active_dashboard(&self) -> Result<Option<DashboardDetails>, ServiceError> {
+        self.request(|reply| UiCommand::ActiveDashboard { reply })
+    }
+    fn open_dashboard(&self, dashboard_id: &str) -> Result<DashboardDetails, ServiceError> {
+        self.request(|reply| UiCommand::OpenDashboard {
+            dashboard_id: dashboard_id.into(),
+            reply,
+        })
+    }
+    fn delete_dashboard(&self, dashboard_id: &str) -> Result<(), ServiceError> {
+        self.request(|reply| UiCommand::DeleteDashboard {
+            dashboard_id: dashboard_id.to_owned(),
+            reply,
+        })
+    }
 }
 
 pub struct Workspace {
@@ -214,6 +309,13 @@ pub struct Workspace {
     mcp_copied_generation: u64,
     settings_section: SettingsSection,
     views: ViewStore,
+    dashboards: DashboardStore,
+    dashboard_tabs: Vec<dashboards_ui::DashboardTab>,
+    pin_target: Option<EntityId>,
+    rename_dashboard: Option<dashboards_ui::RenameDashboardDialog>,
+    new_sql_widget: Option<dashboards_ui::NewSqlWidgetDialog>,
+    edit_widget: Option<dashboards_ui::EditWidgetDialog>,
+    dashboard_notice: Option<String>,
     save_view: Option<views_ui::SaveViewDialog>,
     view_notice: Option<String>,
 }
@@ -265,6 +367,102 @@ impl Workspace {
                             .ok_or(ServiceError::ViewNotFound(view_id));
                         let _ = reply.send_blocking(view);
                     }
+                    UiCommand::ListDashboards {
+                        offset,
+                        limit,
+                        reply,
+                    } => {
+                        let mut page = this.dashboards.list(offset, limit);
+                        for d in &mut page.dashboards {
+                            if let Some(board) = this.dashboards.get(&d.dashboard_id) {
+                                d.available = this.dashboard_views_available(board);
+                            }
+                        }
+                        let _ = reply.send_blocking(Ok(page));
+                    }
+                    UiCommand::GetDashboard {
+                        dashboard_id,
+                        reply,
+                    } => {
+                        let dashboard = this
+                            .dashboards
+                            .details(&dashboard_id)
+                            .ok_or(ServiceError::DashboardNotFound(dashboard_id));
+                        let _ = reply.send_blocking(dashboard);
+                    }
+                    UiCommand::DashboardExecution {
+                        dashboard_id,
+                        reply,
+                    } => {
+                        let execution = (|| {
+                            let dashboard = this
+                                .dashboards
+                                .details(&dashboard_id)
+                                .ok_or(ServiceError::DashboardNotFound(dashboard_id.clone()))?;
+                            let mut views = HashMap::new();
+                            for widget in &dashboard.widgets {
+                                if widget.analytics.is_none()
+                                    && let Some(view) = this.views.details(&widget.view_id)
+                                {
+                                    views.insert(widget.view_id.clone(), view);
+                                }
+                            }
+                            Ok(DashboardExecution { dashboard, views })
+                        })();
+                        let _ = reply.send_blocking(execution);
+                    }
+                    UiCommand::CheckDashboard {
+                        title,
+                        except,
+                        write,
+                        reply,
+                    } => {
+                        let _ = reply.send_blocking(this.check_dashboard_title(
+                            &title,
+                            except.as_deref(),
+                            write,
+                        ));
+                    }
+                    UiCommand::CommitDashboard { edit, reply } => {
+                        if !reply.is_closed() {
+                            let _ =
+                                reply.send_blocking(this.save_dashboard_edit(*edit, window, cx));
+                            cx.notify();
+                        }
+                    }
+                    UiCommand::ActiveDashboard { reply } => {
+                        let active = this
+                            .active_dashboard(cx)
+                            .filter(|_| !this.settings_open)
+                            .and_then(|tab| this.dashboards.details(&tab.dashboard.id));
+                        let _ = reply.send_blocking(Ok(active));
+                    }
+                    UiCommand::OpenDashboard {
+                        dashboard_id,
+                        reply,
+                    } => {
+                        let result = this
+                            .dashboards
+                            .details(&dashboard_id)
+                            .ok_or_else(|| ServiceError::DashboardNotFound(dashboard_id.clone()));
+                        if result.is_ok() {
+                            this.settings_open = false;
+                            this.open_dashboard_by_id(&dashboard_id, window, cx);
+                        }
+                        let _ = reply.send_blocking(result);
+                    }
+                    UiCommand::DeleteDashboard {
+                        dashboard_id,
+                        reply,
+                    } => {
+                        let result = if this.settings.mcp_allow_write_dashboards {
+                            this.remove_saved_dashboard(&dashboard_id, window, cx)
+                        } else {
+                            Err(ServiceError::DashboardWriteNotAllowed)
+                        };
+                        cx.notify();
+                        let _ = reply.send_blocking(result);
+                    }
                 });
             }
         })
@@ -308,6 +506,15 @@ impl Workspace {
         })
         .detach();
 
+        let session = (!temporary_workspace).then(Session::load).flatten();
+        let library = library::Library::new(
+            session
+                .as_ref()
+                .map(|s| s.library.clone())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
         let mut workspace = Self {
             engine,
             query,
@@ -321,7 +528,7 @@ impl Workspace {
             error: None,
             settings_open: false,
             picker_open: false,
-            library: library::Library::default(),
+            library,
             import_progress: None,
             sql_input,
             sql_completion,
@@ -342,6 +549,13 @@ impl Workspace {
             mcp_copied_generation: 0,
             settings_section: SettingsSection::General,
             views: ViewStore::load(),
+            dashboards: DashboardStore::load(),
+            dashboard_tabs: Vec::new(),
+            pin_target: None,
+            rename_dashboard: None,
+            new_sql_widget: None,
+            edit_widget: None,
+            dashboard_notice: None,
             save_view: None,
             view_notice: None,
         };
@@ -349,8 +563,7 @@ impl Workspace {
         workspace.show_library(window, cx);
         if let Ok(path) = std::env::var("CSVX_OPEN_FILE") {
             workspace.inspect_path(PathBuf::from(path), window, cx);
-        } else if !temporary_workspace
-            && let Some(session) = Session::load()
+        } else if let Some(session) = session
             && !session.tabs.is_empty()
         {
             workspace.restore_session(session, window, cx);
@@ -430,6 +643,7 @@ impl Workspace {
             tabs.push(table.session_tab(cx));
         }
         Session {
+            library: self.library.state.clone(),
             version: 1,
             tabs,
             active,
@@ -560,20 +774,16 @@ impl Workspace {
                 if grid.read(cx).result_table.is_some() {
                     return;
                 }
-                let tab = grid.read(cx).session_tab(cx);
-                let kind = SavedViewKind::Dataset {
-                    dataset: tab.table.clone(),
-                    columns: tab
-                        .columns
-                        .iter()
-                        .map(|column| column.name.clone())
-                        .collect(),
-                    query: tab.query.clone(),
-                    analytics: tab.analytics.clone().map(Box::new),
-                };
-                let title = tab.title.clone();
-                this.open_save_view(kind, title, window, cx);
+                this.save_grid_view(grid, false, window, cx);
             }
+            TableChanged::Section => {
+                this.pin_target = None;
+                if grid.read(cx).showing_dashboard() {
+                    this.ensure_dataset_dashboard(grid, window, cx);
+                }
+                cx.notify();
+            }
+            TableChanged::PinAnalysis => this.pin_analysis(grid, window, cx),
             TableChanged::OpenAnalysis => {
                 if let Some((table, title)) = grid.read(cx).analysis_result() {
                     let result_id = table.info.name.clone();
@@ -1063,6 +1273,13 @@ impl Workspace {
         cx.notify();
     }
 
+    fn set_mcp_allow_write_dashboards(&mut self, allow: bool, cx: &mut Context<Self>) {
+        self.settings.mcp_allow_write_dashboards = allow;
+        self.settings.save();
+        self.mcp_copied = None;
+        cx.notify();
+    }
+
     fn set_mcp_client(&mut self, client: McpClient, cx: &mut Context<Self>) {
         self.mcp_client = client;
         self.mcp_copied = None;
@@ -1164,6 +1381,13 @@ impl Workspace {
             .on_click(cx.listener(|this, checked, _, cx| {
                 this.set_mcp_allow_write(*checked, cx);
             }));
+        let allow_write_dashboards_switch = Switch::new("settings-mcp-allow-write-dashboards")
+            .checked(self.settings.mcp_allow_write_dashboards)
+            .disabled(!self.settings.mcp_enabled)
+            .accessibility_label(t!("settings.mcp.allow_write_dashboards").to_string())
+            .on_click(cx.listener(|this, checked, _, cx| {
+                this.set_mcp_allow_write_dashboards(*checked, cx);
+            }));
 
         let clients = div()
             .flex()
@@ -1222,6 +1446,12 @@ impl Workspace {
                 t!("settings.mcp.allow_write").to_string(),
                 t!("settings.mcp.allow_write_hint").to_string(),
                 allow_write_switch,
+                cx,
+            ))
+            .child(self.settings_row(
+                t!("settings.mcp.allow_write_dashboards").to_string(),
+                t!("settings.mcp.allow_write_dashboards_hint").to_string(),
+                allow_write_dashboards_switch,
                 cx,
             ))
             .child(self.settings_row(
@@ -1313,6 +1543,7 @@ impl Workspace {
         };
         let dataset_id = self.tables[index].read(cx).database_name().to_string();
         self.tables.remove(index);
+        self.release_dataset_dashboards(&dataset_id, cx);
         drop(self.subscriptions.remove(index));
         if !dataset_id.is_empty() {
             self.query.mark_closed(&dataset_id);
@@ -1375,6 +1606,50 @@ impl Workspace {
                             .tooltip(t!("app.close").to_string())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.close_tab(index, window, cx)
+                            })),
+                    ),
+            );
+        }
+        for (index, tab) in self
+            .dashboard_tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.standalone)
+        {
+            let active = matches!(self.screen, Screen::Dashboard(current) if current == index);
+            let title = tab.dashboard.title.clone();
+            tabs = tabs.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .rounded_md()
+                    .when(active, |this| this.bg(cx.theme().table_active))
+                    .child(
+                        Button::new(format!("dashboard-tab-{index}"))
+                            .small()
+                            .ghost()
+                            .icon(IconName::ChartColumn)
+                            .max_w(px(204.))
+                            .label(title.clone())
+                            .tooltip(title)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.dashboard_tabs[index].focus.focus(window, cx);
+                                this.screen = Screen::Dashboard(index);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("dashboard-tab-close-{index}"))
+                            .small()
+                            .ghost()
+                            .icon(IconName::X)
+                            .accessibility_label(
+                                t!("app.close_tab", file = tab.dashboard.title).to_string(),
+                            )
+                            .tooltip(t!("app.close").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_dashboard_tab(index, cx)
                             })),
                     ),
             );
@@ -1657,13 +1932,16 @@ impl Workspace {
         } else {
             button.outline()
         };
-        button.on_click(cx.listener(move |this, _, _, cx| {
+        button.on_click(cx.listener(move |this, _, window, cx| {
             match choice {
                 SettingsChoice::Locale(value) => this.settings.locale = value,
                 SettingsChoice::Theme(value) => this.settings.theme = value,
                 SettingsChoice::Density(value) => this.settings.density = value,
             }
             this.apply_settings(cx);
+            this.library.search.update(cx, |input, cx| {
+                input.set_placeholder(t!("library.search").to_string(), window, cx)
+            });
         }))
     }
 
@@ -1785,11 +2063,58 @@ impl Render for Workspace {
                     if std::env::var_os("CSVX_DEBUG_GRID").is_some() {
                         eprintln!("workspace render Table({index})");
                     }
-                    table.clone().into_any_element()
+                    if let Some(board) = self.embedded_dashboard(table, cx) {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .when(!self.dashboard_tabs[board].presenting, |root| {
+                                root.child(div().flex_shrink_0().child(table.clone()))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(self.render_dashboard(board, window, cx)),
+                            )
+                            .into_any_element()
+                    } else {
+                        table.clone().into_any_element()
+                    }
                 }
                 None => self.render_library(cx).into_any_element(),
             },
             Screen::Sql => self.render_sql(cx).into_any_element(),
+            Screen::Dashboard(index) => self.render_dashboard(*index, window, cx),
+        };
+        let presenting = self.active_dashboard(cx).is_some_and(|tab| tab.presenting);
+        let tabs: Option<AnyElement> = if presenting {
+            None
+        } else {
+            Some(
+                self.render_tabs(window.is_fullscreen(), cx)
+                    .into_any_element(),
+            )
+        };
+        let rename_dashboard = if presenting {
+            None
+        } else {
+            self.render_rename_dashboard(cx)
+        };
+        let new_sql_widget = if presenting {
+            None
+        } else {
+            self.render_new_sql_widget(cx)
+        };
+        let edit_widget = if presenting {
+            None
+        } else {
+            self.render_edit_widget(cx)
+        };
+        let dashboard_notice = if presenting {
+            None
+        } else {
+            self.render_dashboard_notice(cx)
         };
 
         div()
@@ -1806,17 +2131,25 @@ impl Render for Workspace {
                 {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "f" if let Screen::Table(index) = this.screen => {
-                        if let Some(table) = this.tables.get(index) {
-                            table.update(cx, |table, cx| table.focus_filter(window, cx));
-                            cx.stop_propagation();
-                        }
+                if event.keystroke.key == "f" {
+                    if let Some(tab) = this.active_dashboard(cx) {
+                        let id = tab.dashboard.id.clone();
+                        this.focus_dashboard_filter(&id, window, cx);
+                        cx.stop_propagation();
+                    } else if let Screen::Table(index) = this.screen
+                        && let Some(table) = this.tables.get(index)
+                    {
+                        table.update(cx, |table, cx| table.focus_filter(window, cx));
+                        cx.stop_propagation();
                     }
-                    _ => {}
                 }
             }))
-            .child(self.render_tabs(window.is_fullscreen(), cx))
+            .when_some(tabs, |this, tabs| this.child(tabs))
+            .when_some(new_sql_widget, |this, bar| this.child(bar))
+            .when_some(self.render_pin_target(cx), |this, bar| this.child(bar))
+            .when_some(rename_dashboard, |this, bar| this.child(bar))
+            .when_some(edit_widget, |this, bar| this.child(bar))
+            .when_some(dashboard_notice, |this, notice| this.child(notice))
             .when_some(self.render_save_view(cx), |this, bar| this.child(bar))
             .when_some(self.render_view_notice(cx), |this, notice| {
                 this.child(notice)
@@ -1994,6 +2327,7 @@ mod tests {
             "table.section_table",
             "table.details",
             "table.cell",
+            "table.copy_hint",
             "table.filter_starts_with",
             "table.filter_ends_with",
             "analysis.title",
@@ -2013,9 +2347,52 @@ mod tests {
             "profile.unique_short",
             "profile.distinct",
             "profile.histogram",
+            "dashboards.filters_ignored",
+            "library.title",
+            "library.datasets",
+            "library.views",
+            "library.sql",
+            "library.refresh",
+            "library.search",
+            "library.all_sources",
+            "library.open_source",
+            "library.import",
+            "library.new_view",
+            "library.console",
+            "library.actions",
+            "library.rows",
+            "library.group",
+            "library.unavailable",
+            "library.widget_error",
+            "library.partial_filters",
+            "library.empty_views",
+            "library.empty_sql",
+            "library.empty_boards",
+            "library.no_results",
+            "library.delete_sql",
+            "library.confirm_delete_sql",
+            "library.delete_sql_detail",
             "views.title",
             "views.save",
             "views.columns_hint",
+            "dashboards.title",
+            "dashboards.new",
+            "dashboards.add_widget",
+            "dashboards.filter_column",
+            "dashboards.error.query_failed",
+            "dashboards.op.contains",
+            "dashboards.updated_at",
+            "dashboards.from_sql",
+            "dashboards.new_sql_widget",
+            "dashboards.edit_sql_widget",
+            "dashboards.widget_name",
+            "dashboards.sql_check",
+            "dashboards.sql_check_hint",
+            "dashboards.sql_check_required",
+            "dashboards.sql_widget_no_columns",
+            "dashboards.sql_metric",
+            "dashboards.sql_chart",
+            "settings.mcp.allow_write_dashboards",
         ] {
             let en = t!(key, locale = "en");
             let ru = t!(key, locale = "ru");

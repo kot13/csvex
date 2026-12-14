@@ -29,6 +29,16 @@ pub mod methods {
     pub const ANALYSIS_RUN: &str = "analysis/run";
     pub const VIEWS_LIST: &str = "views/list";
     pub const VIEWS_GET: &str = "views/get";
+    pub const DASHBOARDS_LIST: &str = "dashboards/list";
+    pub const DASHBOARDS_GET: &str = "dashboards/get";
+    pub const DASHBOARDS_DATA: &str = "dashboards/data";
+    pub const DASHBOARDS_VALIDATE: &str = "dashboards/validate";
+    pub const DASHBOARDS_OPEN: &str = "dashboards/open";
+    pub const DASHBOARDS_ACTIVE: &str = "dashboards/active";
+    pub const DASHBOARDS_DUPLICATE: &str = "dashboards/duplicate";
+    pub const DASHBOARDS_CREATE: &str = "dashboards/create";
+    pub const DASHBOARDS_UPDATE: &str = "dashboards/update";
+    pub const DASHBOARDS_DELETE: &str = "dashboards/delete";
     pub const SQL_EXECUTE: &str = "sql/execute";
     pub const RESULTS_GET: &str = "results/get";
     pub const RESULTS_OPEN_TAB: &str = "results/open_tab";
@@ -59,6 +69,8 @@ pub mod codes {
     pub const RESULT_IN_USE: i32 = -32013;
     pub const EXPORT_FAILED: i32 = -32014;
     pub const VIEW_NOT_FOUND: i32 = -32015;
+    pub const DASHBOARD_NOT_FOUND: i32 = -32016;
+    pub const DASHBOARD_WRITE_NOT_ALLOWED: i32 = -32017;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,6 +484,19 @@ pub struct ListDatasetsParams {
     pub limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListDashboardsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetDashboardParams {
+    pub dashboard_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

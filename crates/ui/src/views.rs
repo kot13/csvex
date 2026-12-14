@@ -7,13 +7,14 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use csvx_engine::GridQuery;
 use csvx_engine::analytics::AnalyticsQuery;
-use csvx_engine::{ColumnSpec, GridQuery};
 use csvx_service::{SavedViewDetails, SavedViewKind as ViewKind, SavedViewPage, SavedViewSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Settings;
-use crate::virtual_table::analysis_source;
+
+pub use csvx_service::{analysis_source, apply_columns, prune_analytics, prune_query};
 
 pub const VIEWS_VERSION: u32 = 1;
 
@@ -40,11 +41,10 @@ impl SavedViewKind {
         matches!(self, Self::Sql { .. })
     }
 
-    pub fn label_key(&self) -> &'static str {
-        if self.is_sql() {
-            "views.sql_kind"
-        } else {
-            "views.dataset_kind"
+    pub fn dataset(&self) -> Option<&str> {
+        match self {
+            Self::Dataset { dataset, .. } => Some(dataset),
+            Self::Sql { .. } => None,
         }
     }
 }
@@ -185,13 +185,18 @@ impl ViewStore {
     }
 
     /// Adds a view, replacing an earlier view with the same title.
+    ///
+    /// The earlier id is kept so dashboards that point at this view keep
+    /// working after the user saves it again.
     pub fn upsert(&mut self, view: SavedView) {
         if let Some(existing) = self
             .views
             .iter_mut()
             .find(|existing| existing.title.eq_ignore_ascii_case(&view.title))
         {
+            let id = existing.id.clone();
             *existing = view;
+            existing.id = id;
         } else {
             self.views.push(view);
         }
@@ -224,94 +229,11 @@ pub fn new_id(existing: &[SavedView]) -> String {
     format!("view_{stamp}_x")
 }
 
-/// Dataset columns selected by a saved view, in saved order.
-///
-/// Empty `saved` means all columns. Missing or hidden columns are skipped; a
-/// view whose columns all disappeared yields the full dataset so the tab still
-/// opens.
-pub fn apply_columns(all: &[ColumnSpec], saved: &[String]) -> Vec<ColumnSpec> {
-    if saved.is_empty() {
-        return all.to_vec();
-    }
-    let columns = saved
-        .iter()
-        .filter_map(|name| {
-            all.iter()
-                .find(|column| column.name.eq_ignore_ascii_case(name))
-                .cloned()
-        })
-        .collect::<Vec<_>>();
-    if columns.is_empty() {
-        all.to_vec()
-    } else {
-        columns
-    }
-}
-
-/// Drops grid filters and sorting that refer to columns the view hides.
-pub fn prune_query(query: &GridQuery, columns: &[ColumnSpec]) -> GridQuery {
-    let has = |name: &str| {
-        name.is_empty()
-            || columns
-                .iter()
-                .any(|column| column.name.eq_ignore_ascii_case(name))
-    };
-    GridQuery {
-        filters: query
-            .filters
-            .iter()
-            .filter(|filter| has(&filter.column))
-            .cloned()
-            .collect(),
-        search: query.search.clone(),
-        sort: query.sort.clone().filter(|sort| has(&sort.column)),
-    }
-}
-
-/// Drops analysis parts that refer to hidden columns.
-///
-/// Returns `None` when nothing meaningful is left.
-pub fn prune_analytics(
-    analytics: &AnalyticsQuery,
-    columns: &[ColumnSpec],
-) -> Option<AnalyticsQuery> {
-    let has = |name: &str| {
-        columns
-            .iter()
-            .any(|column| column.name.eq_ignore_ascii_case(name))
-    };
-    let group_by = analytics
-        .group_by
-        .iter()
-        .filter(|name| has(name))
-        .cloned()
-        .collect::<Vec<_>>();
-    let aggregates = analytics
-        .aggregates
-        .iter()
-        .filter(|aggregate| aggregate.column.is_empty() || has(&aggregate.column))
-        .cloned()
-        .collect::<Vec<_>>();
-    let sort = analytics
-        .sort
-        .clone()
-        .filter(|sort| has(&sort.column) || aggregates.iter().any(|a| a.alias == sort.column));
-    if group_by.is_empty() && aggregates.is_empty() {
-        return None;
-    }
-    let mut pruned = analytics.clone();
-    pruned.group_by = group_by;
-    pruned.aggregates = aggregates;
-    pruned.sort = sort;
-    pruned.limit = analytics.limit;
-    Some(pruned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use csvx_engine::analytics::{Aggregate, AggregateFn, AnalyticsSort};
-    use csvx_engine::{Filter, FilterOp, SortKey};
+    use csvx_engine::{ColumnSpec, Filter, FilterOp, SortKey};
 
     fn column(name: &str) -> ColumnSpec {
         ColumnSpec {
@@ -395,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn same_title_replaces_the_earlier_view() {
+    fn same_title_replaces_content_and_keeps_the_id() {
         let mut store = ViewStore::default();
         let first = SavedView {
             id: "a".into(),
@@ -413,8 +335,9 @@ mod tests {
             },
         });
         assert_eq!(store.views.len(), 1);
-        assert_eq!(store.views[0].id, "b");
-        assert!(store.remove("b"));
+        assert_eq!(store.views[0].id, "a");
+        assert!(matches!(&store.views[0].kind, SavedViewKind::Sql { sql } if sql == "SELECT 2"));
+        assert!(store.remove("a"));
         assert!(store.views.is_empty());
     }
 

@@ -5,6 +5,9 @@
 //! opens DuckDB itself.
 
 mod controller;
+mod dashboard;
+mod dashboard_edit;
+pub use dashboard_edit::{DashboardCommit, WidgetPatch, new_widget_id};
 mod dataset;
 mod ipc;
 mod profile;
@@ -16,6 +19,13 @@ use csvx_engine::EngineError;
 use thiserror::Error;
 
 pub use controller::{McpController, McpStatus};
+pub use dashboard::{
+    CreateDashboardParams, Dashboard, DashboardData, DashboardDetails, DashboardExecution,
+    DashboardPage, DashboardPoint, DashboardSummary, DashboardWidget, DashboardWidgetData,
+    DashboardWidgetDetails, DashboardWidgetError, DashboardWidgetInput, DashboardWidgetKind,
+    DeleteDashboardParams, MAX_DASHBOARD_CHART_POINTS, MAX_DASHBOARD_WIDGETS, MAX_WIDGET_SQL_ROWS,
+    UpdateDashboardParams, WidgetFilters, chart_points,
+};
 pub use dataset::{
     ActiveDatasetContext, ColumnDescription, ColumnDetail, ColumnProfile, DatasetDescription,
     DatasetId, DatasetKind, DatasetPage, DatasetProfile, DatasetSummary, ExportInfo, HistogramBin,
@@ -24,7 +34,10 @@ pub use dataset::{
 };
 pub use ipc::{IpcServer, IpcStartError, TabHost, TabInfo};
 pub use query::{MAX_RESULT_ROWS, QueryService};
-pub use views::{SavedViewDetails, SavedViewKind, SavedViewPage, SavedViewSummary};
+pub use views::{
+    SavedViewDetails, SavedViewKind, SavedViewPage, SavedViewSummary, analysis_source,
+    apply_columns, prune_analytics, prune_query,
+};
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -36,6 +49,12 @@ pub enum ServiceError {
 
     #[error("saved view not found: {0}")]
     ViewNotFound(String),
+
+    #[error("dashboard not found: {0}")]
+    DashboardNotFound(String),
+
+    #[error("dashboard writes are disabled in settings")]
+    DashboardWriteNotAllowed,
 
     #[error("result too large: {rows} rows (max {max_rows})")]
     ResultTooLarge { rows: u64, max_rows: u64 },

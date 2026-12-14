@@ -64,11 +64,77 @@ app:
 
 library:
   title:
-    en: Datasets
-    ru: Датасеты
+    en: "Library"
+    ru: "Библиотека"
+  datasets:
+    en: "Datasets"
+    ru: "Датасеты"
+  views:
+    en: "Views"
+    ru: "Представления"
+  sql:
+    en: "SQL queries"
+    ru: "SQL-запросы"
   refresh:
-    en: Refresh dataset list
-    ru: Обновить список датасетов
+    en: "Refresh library"
+    ru: "Обновить библиотеку"
+  search:
+    en: "Search by name or source"
+    ru: "Поиск по названию или источнику"
+  all_sources:
+    en: "All datasets"
+    ru: "Все датасеты"
+  open_source:
+    en: "Open source dataset"
+    ru: "Открыть исходный датасет"
+  import:
+    en: "Import CSV…"
+    ru: "Импорт CSV…"
+  new_view:
+    en: "New view"
+    ru: "Новое представление"
+  console:
+    en: "Open SQL console"
+    ru: "Открыть SQL-консоль"
+  actions:
+    en: "Actions for «%{title}»"
+    ru: "Действия с «%{title}»"
+  rows:
+    en: "Rows · %{count}"
+    ru: "Строк · %{count}"
+  group:
+    en: "Grouped by %{columns}"
+    ru: "Группировка по %{columns}"
+  unavailable:
+    en: "Source unavailable"
+    ru: "Источник недоступен"
+  widget_error:
+    en: "Widget error"
+    ru: "Ошибка виджета"
+  partial_filters:
+    en: "Some filters were skipped"
+    ru: "Часть фильтров не применяется"
+  empty_views:
+    en: "No saved views. Choose a dataset to save its current settings."
+    ru: "Нет представлений. Выберите датасет, чтобы сохранить его настройки."
+  empty_sql:
+    en: "Save a query from the SQL console."
+    ru: "Сохраните запрос из SQL-консоли."
+  empty_boards:
+    en: "Create a dashboard or pin a result from Analysis."
+    ru: "Создайте дашборд или закрепите результат из раздела «Анализ»."
+  no_results:
+    en: "No matches. Check search and dataset selection."
+    ru: "Ничего не найдено. Проверьте поиск и выбранный датасет."
+  delete_sql:
+    en: "Delete query"
+    ru: "Удалить запрос"
+  confirm_delete_sql:
+    en: "Delete query «%{title}»?"
+    ru: "Удалить запрос «%{title}»?"
+  delete_sql_detail:
+    en: "Only the saved SQL text will be removed."
+    ru: "Удалится только сохранённый текст SQL."
   open:
     en: Open
     ru: Открыть
@@ -257,8 +323,8 @@ table:
     en: Copying…
     ru: Копируем…
   copy_hint:
-    en: "Copy the selection (⌘C). Hold Shift and click or use an arrow key to extend it."
-    ru: "Копировать выделение (⌘C). Расширить его можно через Shift и клик или клавишу со стрелкой."
+    en: "Copy the selection (⌘C / Ctrl+C). Drag across cells, or hold Shift and click or use an arrow key to extend it."
+    ru: "Копировать выделение (⌘C / Ctrl+C). Выделяйте протягиванием, а расширять можно через Shift и клик или клавишу со стрелкой."
   copied:
     en: "Cells copied: %{cells}"
     ru: "Скопировано ячеек: %{cells}"
@@ -547,6 +613,12 @@ settings:
     allow_write_hint:
       en: When off, agents can run only read-only SQL. This is a guard, not a security sandbox.
       ru: Когда выключено, агенты могут выполнять только читающие SQL-запросы. Это защита, а не песочница.
+    allow_write_dashboards:
+      en: Allow MCP to create and edit dashboards
+      ru: Разрешить MCP создавать и изменять дашборды
+    allow_write_dashboards_hint:
+      en: When off, dashboard tools only read. This is a guard, not a security sandbox.
+      ru: Когда выключено, инструменты дашбордов только читают. Это защита, а не песочница.
     warning:
       en: Connected agents can read all datasets and export files. Enable MCP only for clients you trust.
       ru: Подключённые агенты видят все датасеты и могут экспортировать файлы. Включайте MCP только для доверенных клиентов.
@@ -725,3 +797,295 @@ sql:
     keyword:
       en: keyword
       ru: ключевое слово
+
+dashboards:
+  filters_ignored:
+    en: "Shared filters skipped · %{filters}"
+    ru: "Общие фильтры не применены · %{filters}"
+  section:
+    en: Dashboard
+    ru: Дашборд
+  pin:
+    en: Add to dashboard
+    ru: На дашборд
+  pin_hint:
+    en: Pin the first numeric measure with the filters used for this result.
+    ru: Закрепить первый числовой показатель с фильтрами этого результата.
+  pin_target:
+    en: Choose a dashboard
+    ru: Куда добавить?
+  numeric_required:
+    en: Run an analysis with a numeric measure.
+    ru: Выполните анализ с числовым показателем.
+  row_count:
+    en: Row count
+    ru: Число строк
+  create_chart:
+    en: Create chart
+    ru: Создать график
+  current:
+    en: Add current analysis
+    ru: Добавить текущий анализ
+  from_view:
+    en: From saved view
+    ru: Из сохранённого представления
+  from_sql:
+    en: From SQL…
+    ru: Из SQL…
+  new_sql_widget:
+    en: Widget from SQL
+    ru: Виджет из SQL
+  edit_sql_widget:
+    en: Edit SQL widget
+    ru: Изменить SQL-виджет
+  sql_required:
+    en: Enter a SQL query.
+    ru: Введите SQL-запрос.
+  checking:
+    en: Checking…
+    ru: Проверяем…
+  widget_name:
+    en: Widget title
+    ru: Название виджета
+  sql_check:
+    en: Check query
+    ru: Проверить запрос
+  sql_check_hint:
+    en: Check the query to choose a metric or chart.
+    ru: Проверьте запрос, чтобы выбрать метрику или график.
+  sql_check_required:
+    en: Check the current query before adding.
+    ru: Проверьте текущий запрос перед добавлением.
+  sql_widget_no_columns:
+    en: The query has no numeric columns.
+    ru: В запросе нет числовых колонок.
+  sql_metric:
+    en: "Metric: {column}"
+    ru: "Метрика: {column}"
+  sql_chart:
+    en: "Chart: {label} → {value}"
+    ru: "График: {label} → {value}"
+  more:
+    en: Dashboard actions
+    ru: Действия с дашбордом
+  filters:
+    en: Filters
+    ru: Фильтры
+  columns:
+    en: Grid columns
+    ru: Колонки сетки
+  title:
+    en: Dashboards
+    ru: Дашборды
+  new:
+    en: New dashboard
+    ru: Новый дашборд
+  create:
+    en: Create
+    ru: Создать
+  save:
+    en: Save
+    ru: Сохранить
+  name:
+    en: Name
+    ru: Название
+  name_hint:
+    en: Dashboard name
+    ru: Название дашборда
+  name_required:
+    en: Enter a name.
+    ru: Введите название.
+  name_too_long:
+    en: The name is too long.
+    ru: Название слишком длинное.
+  name_taken:
+    en: A dashboard with this name already exists.
+    ru: Дашборд с таким названием уже есть.
+  dataset:
+    en: Dataset
+    ru: Датасет
+  find_dataset:
+    en: Find a dataset…
+    ru: Найти датасет…
+  dataset_required:
+    en: Choose a dataset.
+    ru: Выберите датасет.
+  add_widget:
+    en: Add widget
+    ru: Добавить виджет
+  remove_widget:
+    en: Remove widget
+    ru: Удалить виджет
+  move_left:
+    en: Move left
+    ru: Переместить влево
+  move_right:
+    en: Move right
+    ru: Переместить вправо
+  open_source:
+    en: Open saved view
+    ru: Открыть представление
+  refresh:
+    en: Refresh
+    ru: Обновить
+  refreshing:
+    en: Refreshing…
+    ru: Обновляем…
+  retry:
+    en: Try again
+    ru: Повторить
+  loading:
+    en: Loading dashboard…
+    ru: Загружаем дашборд…
+  loading_widget:
+    en: Loading…
+    ru: Загрузка…
+  empty:
+    en: What would you like to show on the dashboard?
+    ru: Что показать на дашборде?
+  no_sources:
+    en: No saved views with a numeric aggregate for this dataset.
+    ru: Нет сохранённых представлений с числовым агрегатом для этого датасета.
+  rows:
+    en: Rows
+    ru: Строк
+  no_data:
+    en: No data
+    ru: Нет данных
+  chart_truncated:
+    en: Showing the first 12 groups
+    ru: Показаны первые 12 групп
+  updated_at:
+    en: "Updated at %{time}"
+    ru: "Обновлено в %{time}"
+  not_updated:
+    en: Not updated yet
+    ru: Ещё не обновлялся
+  present:
+    en: Present
+    ru: Во весь экран
+  exit_present:
+    en: Exit presentation
+    ru: Выйти
+  rename:
+    en: Rename
+    ru: Переименовать
+  delete:
+    en: Delete dashboard
+    ru: Удалить дашборд
+  delete_named:
+    en: "Delete dashboard «%{title}»"
+    ru: "Удалить дашборд «%{title}»"
+  confirm_delete:
+    en: "Delete dashboard «%{title}»?"
+    ru: "Удалить дашборд «%{title}»?"
+  delete_detail:
+    en: The dataset and saved views are not changed.
+    ru: Датасет и сохранённые представления не изменятся.
+  deleted:
+    en: "Deleted «%{title}»"
+    ru: "Удалено «%{title}»"
+  not_found:
+    en: Dashboard not found.
+    ru: Дашборд не найден.
+  save_failed:
+    en: "Could not save dashboards: %{message}"
+    ru: "Не удалось сохранить дашборды: %{message}"
+  widget_count:
+    en: "Widgets: %{count}"
+    ru: "Виджетов: %{count}"
+  widget_limit:
+    en: At most 12 widgets.
+    ru: Не больше 12 виджетов.
+  filter_hint:
+    en: Filter value
+    ru: Значение фильтра
+  filter_column:
+    en: Filter column
+    ru: Колонка фильтра
+  filter_op:
+    en: Filter operator
+    ru: Оператор фильтра
+  filter_value:
+    en: Filter value
+    ru: Значение фильтра
+  filter_add:
+    en: Add filter
+    ru: Добавить фильтр
+  filter_clear:
+    en: Reset filters
+    ru: Сбросить фильтры
+  filter_remove:
+    en: "Remove filter %{filter}"
+    ru: "Удалить фильтр %{filter}"
+  filter_all_contains:
+    en: The all-column filter supports only "contains".
+    ru: Фильтр по всем колонкам поддерживает только «содержит».
+  filter_value_required:
+    en: Enter a filter value.
+    ru: Введите значение фильтра.
+  op:
+    contains:
+      en: contains
+      ru: содержит
+    eq:
+      en: equals
+      ru: равно
+    not_eq:
+      en: not equal
+      ru: не равно
+    gt:
+      en: greater than
+      ru: больше
+    gte:
+      en: greater or equal
+      ru: больше или равно
+    lt:
+      en: less than
+      ru: меньше
+    lte:
+      en: less or equal
+      ru: меньше или равно
+    starts_with:
+      en: starts with
+      ru: начинается с
+    ends_with:
+      en: ends with
+      ru: заканчивается на
+    is_null:
+      en: is NULL
+      ru: "NULL"
+    is_not_null:
+      en: is not NULL
+      ru: не NULL
+  edit_widget:
+    en: Edit widget
+    ru: Изменить виджет
+  measure:
+    en: Measure
+    ru: Показатель
+  widget_name_taken:
+    en: A widget with this name already exists.
+    ru: Виджет с таким названием уже есть.
+  measure_required:
+    en: Choose a measure.
+    ru: Выберите показатель.
+  filter_column_missing:
+    en: "Filter columns were not found in the dataset: %{columns}"
+    ru: "Колонки фильтра не найдены в датасете: %{columns}"
+  error:
+    view_not_found:
+      en: The source view was deleted.
+      ru: Исходное представление удалено.
+    invalid_source:
+      en: The source view is not usable for this widget.
+      ru: Представление не подходит для этого виджета.
+    measure_not_found:
+      en: The selected measure is missing.
+      ru: Выбранный показатель отсутствует.
+    query_failed:
+      en: The query failed.
+      ru: Запрос не выполнен.
+    query_cancelled:
+      en: The query was cancelled.
+      ru: Запрос отменён.

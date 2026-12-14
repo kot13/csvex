@@ -28,6 +28,8 @@ use rust_i18n::t;
 
 use crate::{delimited, session::SessionTab, settings::Density};
 use analysis::{AnalysisState, Choice};
+
+pub(crate) use csvx_service::analysis_source;
 use profile::ProfileState;
 
 const PAGE_SIZE: usize = 500;
@@ -36,7 +38,7 @@ const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 static TABULAR_FIGURES: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CellRange {
     anchor: (usize, usize),
     end: (usize, usize),
@@ -117,6 +119,8 @@ pub enum TableChanged {
     OpenTab,
     /// Open the analysis preview result in a full tab.
     OpenAnalysis,
+    PinAnalysis,
+    Section,
     /// Save the current filters, sorting, columns and analysis as a named view.
     SaveView,
 }
@@ -136,6 +140,10 @@ struct Shared {
     summaries_requested: bool,
     error: Option<String>,
     selection: Option<CellRange>,
+    drag_anchor: Option<(usize, usize)>,
+    drag_active: bool,
+    drag_moved: bool,
+    suppress_select: bool,
 }
 
 impl Shared {
@@ -153,6 +161,50 @@ impl Shared {
             .row_numbers
             .get(row % PAGE_SIZE)
             .copied()
+    }
+
+    fn drag_end(row: usize, column: usize, data_columns: usize) -> (usize, usize) {
+        if column == 0 {
+            (row, data_columns)
+        } else {
+            (row, column)
+        }
+    }
+
+    fn begin_drag(&mut self, row: usize, column: usize, extend: bool, data_columns: usize) {
+        let end = Self::drag_end(row, column, data_columns);
+        let anchor = if extend {
+            self.selection.map_or(end, |range| range.anchor)
+        } else if column == 0 {
+            (row, 0)
+        } else {
+            end
+        };
+        self.selection = Some(CellRange { anchor, end });
+        self.drag_anchor = Some(anchor);
+        self.drag_active = true;
+        self.drag_moved = false;
+        self.suppress_select = false;
+    }
+
+    fn extend_drag(&mut self, row: usize, column: usize, data_columns: usize) {
+        let Some(anchor) = self.drag_anchor else {
+            return;
+        };
+        self.selection = Some(CellRange {
+            anchor,
+            end: Self::drag_end(row, column, data_columns),
+        });
+        self.drag_moved = true;
+    }
+
+    fn finish_drag(&mut self) {
+        if self.drag_active && self.drag_moved {
+            self.suppress_select = true;
+        }
+        self.drag_active = false;
+        self.drag_anchor = None;
+        self.drag_moved = false;
     }
 }
 
@@ -336,6 +388,10 @@ impl GridDelegate {
             shared.summaries_requested = false;
             shared.error = None;
             shared.selection = None;
+            shared.drag_active = false;
+            shared.drag_anchor = None;
+            shared.drag_moved = false;
+            shared.suppress_select = false;
             shared.stats = Stats::default();
             shared.filtered_rows =
                 if shared.query.filters.is_empty() && shared.query.search.is_empty() {
@@ -460,7 +516,6 @@ impl TableDelegate for GridDelegate {
                     !range.is_single()
                         && range.rows().contains(&row_ix)
                         && range.columns().contains(&col_ix)
-                        && range.end != (row_ix, col_ix)
                 }),
             )
         };
@@ -474,13 +529,83 @@ impl TableDelegate for GridDelegate {
             (_, Some(None)) => ("NULL".into(), true),
             (_, None) => ("…".into(), true),
         };
+        let data_columns = self.columns.len();
+        let padding = match cx.global::<Density>() {
+            Density::Compact => Size::XSmall,
+            Density::Comfortable => Size::Medium,
+        }
+        .table_cell_padding();
+        let view = self.view.clone();
+        let view_move = self.view.clone();
+        let view_up = self.view.clone();
         div()
+            .relative()
             .w_full()
-            .truncate()
+            .h_full()
             .font_features(TABULAR_FIGURES.clone())
             .when(muted, |this| this.text_color(cx.theme().muted_foreground))
-            .when(selected, |this| this.bg(cx.theme().table_active))
-            .child(label)
+            .when(selected, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(-padding.top)
+                        .bottom(-padding.bottom)
+                        .left(-padding.left)
+                        .right(-padding.right)
+                        .bg(cx.theme().tokens.table_active)
+                        .border_1()
+                        .border_color(cx.theme().table_active_border),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                    state.focus_handle(cx).focus(window, cx);
+                    let mut shared = state.delegate().shared.lock().expect("grid state");
+                    shared.begin_drag(row_ix, col_ix, event.modifiers.shift, data_columns);
+                    drop(shared);
+                    state.set_selected_cell(row_ix, col_ix, cx);
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |state, event: &MouseMoveEvent, _, cx| {
+                let changed = {
+                    let mut shared = state.delegate().shared.lock().expect("grid state");
+                    if event.dragging() && shared.drag_active {
+                        let before = shared.selection;
+                        shared.extend_drag(row_ix, col_ix, data_columns);
+                        before != shared.selection
+                    } else {
+                        if shared.drag_active && !event.dragging() {
+                            shared.drag_active = false;
+                            shared.drag_anchor = None;
+                            shared.drag_moved = false;
+                        }
+                        false
+                    }
+                };
+                if changed {
+                    let _ = view_move.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |state, _: &MouseUpEvent, _, cx| {
+                    let active = {
+                        let mut shared = state.delegate().shared.lock().expect("grid state");
+                        let active = shared.drag_active;
+                        shared.finish_drag();
+                        active
+                    };
+                    if active {
+                        let _ = view_up.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(div().relative().w_full().truncate().child(label))
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
@@ -553,16 +678,22 @@ enum DatasetSection {
     Table,
     Details,
     Analysis,
+    Dashboard,
 }
 
 impl DatasetSection {
-    const ALL: [Self; 3] = [Self::Table, Self::Details, Self::Analysis];
+    const ALL: [Self; 4] = [Self::Table, Self::Details, Self::Analysis, Self::Dashboard];
+
+    fn available(saved: bool) -> &'static [Self] {
+        if saved { &Self::ALL } else { &Self::ALL[..3] }
+    }
 
     fn label(self) -> &'static str {
         match self {
             Self::Table => "table.section_table",
             Self::Details => "table.details",
             Self::Analysis => "analysis.title",
+            Self::Dashboard => "dashboards.section",
         }
     }
 }
@@ -597,26 +728,6 @@ pub enum GridData {
     QueryResult(Arc<ResultTable>),
     AnalysisResult(Arc<ResultTable>),
     Preview(Vec<Vec<Option<String>>>),
-}
-
-pub(crate) fn analysis_source(query: &GridQuery) -> GridQuery {
-    let mut source = GridQuery {
-        sort: None,
-        ..query.clone()
-    };
-    // The grid displays quick search as an all-column filter. Promote one
-    // equivalent filter to search and preserve any additional search terms.
-    if source.search.is_empty()
-        && let Some(index) = source.filters.iter().position(|filter| {
-            filter.column.is_empty()
-                && filter.op == FilterOp::Contains
-                && !filter.value.is_empty()
-                && filter.value.trim() == filter.value
-        })
-    {
-        source.search = source.filters.remove(index).value;
-    }
-    source
 }
 
 impl VirtualTable {
@@ -974,6 +1085,25 @@ impl VirtualTable {
         self.filter_focus_handle(cx).focus(window, cx);
     }
 
+    pub(crate) fn showing_dashboard(&self) -> bool {
+        self.section == DatasetSection::Dashboard
+    }
+
+    pub(crate) fn show_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.result_table.is_none() && !self.embedded {
+            self.show_section(DatasetSection::Dashboard, window, cx);
+        }
+    }
+
+    pub(crate) fn show_analysis(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_section(DatasetSection::Analysis, window, cx);
+    }
+
+    pub(crate) fn dashboard_count(&self) -> crate::dashboards::WidgetOption {
+        let source = self.shared.lock().expect("grid state").query.clone();
+        crate::dashboards::row_count_option(analysis_source(&source))
+    }
+
     fn show_section(
         &mut self,
         section: DatasetSection,
@@ -986,6 +1116,7 @@ impl VirtualTable {
         // Keep the grid entity mounted only in Table. It owns the selection and
         // both scroll handles, so showing it again uses the same position.
         self.section = section;
+        cx.emit(TableChanged::Section);
         if section == DatasetSection::Details {
             if self.profile.profile.is_none() && self.profile.error.is_none() {
                 self.load_profile(window, cx);
@@ -1027,18 +1158,35 @@ impl VirtualTable {
             }
             TableEvent::SelectCell(row, column) => {
                 let mut shared = self.shared.lock().expect("grid state");
-                let end = (row, column);
-                let anchor = if window.modifiers().shift {
-                    shared.selection.map_or(end, |range| range.anchor)
-                } else {
-                    end
-                };
-                shared.selection = Some(CellRange { anchor, end });
+                let suppress = shared.suppress_select;
+                shared.suppress_select = false;
+                if !suppress {
+                    let end = if column == 0 {
+                        (row, self.columns.len())
+                    } else {
+                        (row, column)
+                    };
+                    let anchor = if window.modifiers().shift {
+                        shared.selection.map_or(end, |range| range.anchor)
+                    } else if column == 0 {
+                        (row, 0)
+                    } else {
+                        end
+                    };
+                    shared.selection = Some(CellRange { anchor, end });
+                }
                 self.notice = None;
             }
             TableEvent::DoubleClickedCell(..) if !self.preview => self.set_details(true, cx),
             TableEvent::ClearSelection => {
-                self.shared.lock().expect("grid state").selection = None;
+                {
+                    let mut shared = self.shared.lock().expect("grid state");
+                    shared.selection = None;
+                    shared.drag_active = false;
+                    shared.drag_anchor = None;
+                    shared.drag_moved = false;
+                    shared.suppress_select = false;
+                }
                 if self.details_open {
                     self.set_details(true, cx);
                 }
@@ -1055,7 +1203,12 @@ impl VirtualTable {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if key == "c" && modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt {
+        self.shared.lock().expect("grid state").suppress_select = false;
+        if key == "c"
+            && (modifiers.secondary(cx) || modifiers.control)
+            && !modifiers.shift
+            && !modifiers.alt
+        {
             cx.stop_propagation();
             self.copy_selection(window, cx);
             return;
@@ -1234,7 +1387,8 @@ impl EventEmitter<TableChanged> for VirtualTable {}
 
 impl VirtualTable {
     fn render_sections(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = DatasetSection::ALL
+        let sections = DatasetSection::available(self.result_table.is_none());
+        let selected = sections
             .iter()
             .position(|section| *section == self.section)
             .expect("dataset section");
@@ -1247,12 +1401,12 @@ impl VirtualTable {
             .border_color(cx.theme().border)
             .selected_index(selected)
             .children(
-                DatasetSection::ALL
-                    .into_iter()
+                sections
+                    .iter()
                     .map(|section| Tab::new().label(t!(section.label()).to_string())),
             )
-            .on_click(cx.listener(|this, index: &usize, window, cx| {
-                this.show_section(DatasetSection::ALL[*index], window, cx);
+            .on_click(cx.listener(move |this, index: &usize, window, cx| {
+                this.show_section(sections[*index], window, cx);
             }))
     }
 
@@ -1279,24 +1433,19 @@ impl VirtualTable {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
-                        Button::new("table-details")
-                            .small()
-                            .ghost()
-                            .icon(IconName::PanelRight)
-                            .label(
-                                if self.embedded {
-                                    t!("table.details")
-                                } else {
-                                    t!("table.cell")
-                                }
-                                .to_string(),
-                            )
-                            .selected(self.details_open)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_details(!this.details_open, cx)
-                            })),
-                    )
+                    .when(self.embedded, |this| {
+                        this.child(
+                            Button::new("table-details")
+                                .small()
+                                .ghost()
+                                .icon(IconName::PanelRight)
+                                .label(t!("table.details").to_string())
+                                .selected(self.details_open)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_details(!this.details_open, cx)
+                                })),
+                        )
+                    })
                     .when(!self.embedded, |this| {
                         this.child(
                             Button::new("table-sql")
@@ -1678,6 +1827,40 @@ impl VirtualTable {
                             .min_h_0()
                             .flex_1()
                             .capture_key_down(cx.listener(Self::grid_key_down))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _, _| {
+                                    this.shared.lock().expect("grid state").suppress_select = false;
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                    let active = {
+                                        let mut shared = this.shared.lock().expect("grid state");
+                                        let active = shared.drag_active;
+                                        shared.finish_drag();
+                                        active
+                                    };
+                                    if active {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                    let active = {
+                                        let mut shared = this.shared.lock().expect("grid state");
+                                        let active = shared.drag_active;
+                                        shared.finish_drag();
+                                        active
+                                    };
+                                    if active {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
                             .child(
                                 DataTable::new(&self.table)
                                     .accessibility_label(self.title.clone())
@@ -1736,6 +1919,8 @@ impl Render for VirtualTable {
             DatasetSection::Table => self.render_grid(window, cx).into_any_element(),
             DatasetSection::Details => self.render_profile(window, cx).into_any_element(),
             DatasetSection::Analysis => self.render_analysis(window, cx).into_any_element(),
+            // Workspace owns the shared dashboard body, this entity keeps the section bar.
+            DatasetSection::Dashboard => return self.render_sections(cx).into_any_element(),
         };
         div()
             .flex()
@@ -1743,6 +1928,7 @@ impl Render for VirtualTable {
             .size_full()
             .when(!self.embedded, |this| this.child(self.render_sections(cx)))
             .child(div().flex_1().min_h_0().min_w_0().child(content))
+            .into_any_element()
     }
 }
 
@@ -1811,6 +1997,48 @@ mod tests {
     use csvx_engine::{Filter, GridQuery, SortKey};
 
     use super::analysis_source;
+
+    #[test]
+    fn dashboard_section_is_exclusive_to_saved_datasets() {
+        assert!(super::DatasetSection::available(true).contains(&super::DatasetSection::Dashboard));
+        assert!(
+            !super::DatasetSection::available(false).contains(&super::DatasetSection::Dashboard)
+        );
+    }
+
+    #[test]
+    fn drag_selection_extends_and_suppresses_the_following_click() {
+        let mut shared = super::Shared::default();
+        shared.begin_drag(2, 1, false, 3);
+        assert_eq!(
+            shared.selection,
+            Some(super::CellRange {
+                anchor: (2, 1),
+                end: (2, 1),
+            })
+        );
+        shared.extend_drag(4, 2, 3);
+        assert_eq!(
+            shared.selection,
+            Some(super::CellRange {
+                anchor: (2, 1),
+                end: (4, 2),
+            })
+        );
+        shared.finish_drag();
+        assert!(shared.suppress_select);
+        assert!(!shared.drag_active);
+    }
+
+    #[test]
+    fn row_number_drag_selects_full_rows_without_copying_row_numbers() {
+        let mut shared = super::Shared::default();
+        shared.begin_drag(1, 0, false, 3);
+        shared.extend_drag(3, 0, 3);
+        let range = shared.selection.expect("selection");
+        assert_eq!(range.rows(), 1..=3);
+        assert_eq!(range.columns(), 1..=3);
+    }
 
     #[test]
     fn analysis_source_exposes_one_global_filter_as_search() {

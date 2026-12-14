@@ -36,7 +36,7 @@ struct CatalogCache {
 }
 
 #[derive(Clone)]
-struct ResultSnapshot {
+pub(crate) struct ResultSnapshot {
     table: Arc<ResultTable>,
     sql: String,
     title: String,
@@ -45,7 +45,7 @@ struct ResultSnapshot {
     truncated: bool,
 }
 
-enum DatasetRef {
+pub(crate) enum DatasetRef {
     Saved { info: TableInfo, title: String },
     Result(ResultSnapshot),
 }
@@ -65,7 +65,7 @@ impl DatasetRef {
         }
     }
 
-    fn columns(&self) -> &[ColumnSpec] {
+    pub(crate) fn columns(&self) -> &[ColumnSpec] {
         match self {
             Self::Saved { info, .. } => &info.columns,
             Self::Result(snapshot) => &snapshot.table.info.columns,
@@ -185,6 +185,14 @@ impl QueryService {
             .export_table_csv(table, columns, query, path.to_path_buf())
             .await
             .map_err(Into::into)
+    }
+
+    /// One catalog snapshot for the library, excluding temporary results.
+    pub async fn library_tables(
+        &self,
+    ) -> Result<(Vec<SavedTable>, HashMap<String, usize>), ServiceError> {
+        let cache = self.catalog_cache().await?;
+        Ok((cache.saved, cache.columns))
     }
 
     pub async fn list_datasets(
@@ -722,7 +730,7 @@ impl QueryService {
         self.results.lock().expect("results lock").unpin(id);
     }
 
-    async fn resolve(&self, id: &str) -> Result<DatasetRef, ServiceError> {
+    pub(crate) async fn resolve(&self, id: &str) -> Result<DatasetRef, ServiceError> {
         if let Some(snapshot) = self.result_snapshot(id) {
             return Ok(DatasetRef::Result(snapshot));
         }
@@ -901,7 +909,7 @@ fn truncate_stat(value: String) -> String {
     }
 }
 
-fn first_keyword(sql: &str) -> Option<String> {
+pub(crate) fn first_keyword(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
     let mut index = 0;
     loop {
@@ -932,7 +940,7 @@ fn first_keyword(sql: &str) -> Option<String> {
     (start < index).then(|| sql[start..index].to_ascii_uppercase())
 }
 
-fn has_multiple_statements(sql: &str) -> bool {
+pub(crate) fn has_multiple_statements(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut index = 0;
     let mut single_quote = false;

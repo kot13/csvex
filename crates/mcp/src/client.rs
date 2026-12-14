@@ -35,6 +35,8 @@ impl ClientError {
                 csvx_ipc::codes::DATASET_NOT_FOUND => "dataset_not_found",
                 csvx_ipc::codes::RESULT_NOT_FOUND => "result_not_found",
                 csvx_ipc::codes::VIEW_NOT_FOUND => "view_not_found",
+                csvx_ipc::codes::DASHBOARD_NOT_FOUND => "dashboard_not_found",
+                csvx_ipc::codes::DASHBOARD_WRITE_NOT_ALLOWED => "dashboard_write_not_allowed",
                 csvx_ipc::codes::RESULT_TOO_LARGE => "result_too_large",
                 csvx_ipc::codes::EXPORT_DENIED | csvx_ipc::codes::EXPORT_FAILED => "export_failed",
                 csvx_ipc::codes::QUERY_CANCELLED => "query_cancelled",
@@ -68,6 +70,14 @@ impl ClientError {
                 ..
             } => "Call list_saved_views and use a current view_id.",
             Self::Ipc {
+                code: csvx_ipc::codes::DASHBOARD_NOT_FOUND,
+                ..
+            } => "Call list_dashboards and use a current dashboard_id.",
+            Self::Ipc {
+                code: csvx_ipc::codes::DASHBOARD_WRITE_NOT_ALLOWED,
+                ..
+            } => "Enable dashboard writes in Settings → MCP.",
+            Self::Ipc {
                 code: csvx_ipc::codes::RESULT_TOO_LARGE,
                 ..
             } => "Aggregate or add LIMIT; the oversized result was discarded.",
@@ -83,6 +93,16 @@ impl ClientError {
                 code: csvx_ipc::codes::RESULT_STORE_FULL,
                 ..
             } => "Close a result tab or release an old result, then retry.",
+            Self::Ipc {
+                code: csvx_ipc::codes::INVALID_PARAMS,
+                ..
+            } => {
+                "Correct the indicated fields. Use describe_dataset for columns and validate_dashboard to preview dashboard changes."
+            }
+            Self::Ipc {
+                code: csvx_ipc::codes::QUERY_FAILED,
+                ..
+            } => "Check the query, column names and types against describe_dataset.",
             _ => "Retry the call; if it persists, check the CSV Explorer MCP status.",
         }
     }

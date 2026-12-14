@@ -10,17 +10,19 @@ use std::thread::{self, JoinHandle};
 
 use csvx_engine::{AnalyticsQuery, EngineError, ResultTable};
 use csvx_ipc::{
-    DescribeDatasetParams, ExecuteSqlParams, ExportCsvParams, GetResultParams, GetSavedViewParams,
-    HelloParams, HelloResult, IpcError, Limits, ListDatasetsParams, ListSavedViewsParams,
-    OpenResultTabParams, PROTOCOL_VERSION, PreviewRowsParams, ProfileColumnParams,
-    ReleaseResultParams, Request, Response, RunAnalysisParams, codes, methods,
+    DescribeDatasetParams, ExecuteSqlParams, ExportCsvParams, GetDashboardParams, GetResultParams,
+    GetSavedViewParams, HelloParams, HelloResult, IpcError, Limits, ListDashboardsParams,
+    ListDatasetsParams, ListSavedViewsParams, OpenResultTabParams, PROTOCOL_VERSION,
+    PreviewRowsParams, ProfileColumnParams, ReleaseResultParams, Request, Response,
+    RunAnalysisParams, codes, methods,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    ActiveDatasetContext, ColumnDetail, MAX_CELL_CHARS, QueryService, ResultSource,
-    SavedViewDetails, SavedViewPage, ServiceError, SqlOutcome,
+    ActiveDatasetContext, ColumnDetail, DashboardCommit, DashboardDetails, DashboardExecution,
+    DashboardPage, DeleteDashboardParams, MAX_CELL_CHARS, QueryService, ResultSource,
+    SavedViewDetails, SavedViewPage, ServiceError, SqlOutcome, UpdateDashboardParams,
 };
 
 const MAX_CONNECTIONS: usize = 8;
@@ -47,6 +49,24 @@ pub trait TabHost: Send + Sync {
     fn list_saved_views(&self, offset: usize, limit: usize) -> Result<SavedViewPage, ServiceError>;
 
     fn get_saved_view(&self, view_id: &str) -> Result<SavedViewDetails, ServiceError>;
+
+    fn list_dashboards(&self, offset: usize, limit: usize) -> Result<DashboardPage, ServiceError>;
+
+    fn get_dashboard(&self, dashboard_id: &str) -> Result<DashboardDetails, ServiceError>;
+
+    fn dashboard_execution(&self, dashboard_id: &str) -> Result<DashboardExecution, ServiceError>;
+
+    fn check_dashboard(
+        &self,
+        title: &str,
+        except: Option<&str>,
+        write: bool,
+    ) -> Result<(), ServiceError>;
+    fn commit_dashboard(&self, edit: DashboardCommit) -> Result<DashboardDetails, ServiceError>;
+    fn active_dashboard(&self) -> Result<Option<DashboardDetails>, ServiceError>;
+    fn open_dashboard(&self, dashboard_id: &str) -> Result<DashboardDetails, ServiceError>;
+
+    fn delete_dashboard(&self, dashboard_id: &str) -> Result<(), ServiceError>;
 }
 
 #[derive(Serialize)]
@@ -278,6 +298,7 @@ fn handle_request(query: &QueryService, host: &Arc<dyn TabHost>, request: Reques
                         "open_tab".into(),
                         "analytics".into(),
                         "saved_views".into(),
+                        "dashboards".into(),
                     ],
                     limits: Limits::default(),
                 },
@@ -372,6 +393,116 @@ fn handle_request(query: &QueryService, host: &Arc<dyn TabHost>, request: Reques
             };
             match host.get_saved_view(&params.view_id) {
                 Ok(view) => ok(id, &view),
+                Err(error) => service_error_response(id, error),
+            }
+        }
+        methods::DASHBOARDS_LIST => {
+            let params = match decode::<ListDashboardsParams>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            let limit = params.limit.unwrap_or(50).clamp(1, 200);
+            match host.list_dashboards(params.offset.unwrap_or(0), limit) {
+                Ok(mut page) => {
+                    let tables = match pollster::block_on(query.engine().saved_tables()) {
+                        Ok(tables) => tables,
+                        Err(error) => return service_error_response(id, error.into()),
+                    };
+                    for d in &mut page.dashboards {
+                        d.available &= tables.iter().any(|t| t.name == d.dataset_id);
+                    }
+                    ok(id, &page)
+                }
+                Err(error) => service_error_response(id, error),
+            }
+        }
+        methods::DASHBOARDS_ACTIVE => match host.active_dashboard() {
+            Ok(active) => ok(id, &json!({"active": active})),
+            Err(error) => service_error_response(id, error),
+        },
+        methods::DASHBOARDS_OPEN => {
+            let params = match decode::<GetDashboardParams>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            match host.open_dashboard(&params.dashboard_id) {
+                Ok(details) => ok(id, &details),
+                Err(error) => service_error_response(id, error),
+            }
+        }
+        methods::DASHBOARDS_GET => {
+            let params = match decode::<GetDashboardParams>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            match host.get_dashboard(&params.dashboard_id) {
+                Ok(dashboard) => ok(id, &dashboard),
+                Err(error) => service_error_response(id, error),
+            }
+        }
+        methods::DASHBOARDS_DATA => {
+            let params = match decode::<GetDashboardParams>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            let execution = match host.dashboard_execution(&params.dashboard_id) {
+                Ok(execution) => execution,
+                Err(error) => return service_error_response(id, error),
+            };
+            match pollster::block_on(query.run_dashboard(&execution)) {
+                Ok(data) => ok(id, &data),
+                Err(error) => service_error_response(id, error),
+            }
+        }
+        methods::DASHBOARDS_CREATE
+        | methods::DASHBOARDS_UPDATE
+        | methods::DASHBOARDS_VALIDATE
+        | methods::DASHBOARDS_DUPLICATE => {
+            let method = request.method.as_str();
+            let dry_run = method == methods::DASHBOARDS_VALIDATE;
+            let mut edit = if method == methods::DASHBOARDS_CREATE
+                || (dry_run && request.params.get("dashboard_id").is_none())
+            {
+                let params = match decode(id, request.params) {
+                    Ok(params) => params,
+                    Err(response) => return response,
+                };
+                DashboardCommit::new(params)
+            } else {
+                let params = match decode::<UpdateDashboardParams>(id, request.params) {
+                    Ok(params) => params,
+                    Err(response) => return response,
+                };
+                let original = match host.get_dashboard(&params.dashboard_id) {
+                    Ok(d) => d,
+                    Err(error) => return service_error_response(id, error),
+                };
+                let mut edit = match DashboardCommit::edit(original, params) {
+                    Ok(edit) => edit,
+                    Err(error) => return service_error_response(id, error),
+                };
+                if method == methods::DASHBOARDS_DUPLICATE {
+                    edit.previous = None;
+                    edit.dashboard.id.clear();
+                }
+                edit
+            };
+            match pollster::block_on(edit.validate(query, host.as_ref(), !dry_run)) {
+                Err(error) => service_error_response(id, error),
+                Ok(preview) if dry_run => ok(id, &json!({"valid":true,"preview":preview})),
+                Ok(_) => match host.commit_dashboard(edit) {
+                    Ok(dashboard) => ok(id, &dashboard),
+                    Err(error) => service_error_response(id, error),
+                },
+            }
+        }
+        methods::DASHBOARDS_DELETE => {
+            let params = match decode::<DeleteDashboardParams>(id, request.params) {
+                Ok(params) => params,
+                Err(response) => return response,
+            };
+            match host.delete_dashboard(&params.dashboard_id) {
+                Ok(()) => ok(id, &json!({ "deleted": true })),
                 Err(error) => service_error_response(id, error),
             }
         }
@@ -495,6 +626,14 @@ fn service_error_response(id: u64, error: ServiceError) -> Response {
         ServiceError::ViewNotFound(view) => (
             codes::VIEW_NOT_FOUND,
             format!("saved view not found: {view}"),
+        ),
+        ServiceError::DashboardNotFound(dashboard) => (
+            codes::DASHBOARD_NOT_FOUND,
+            format!("dashboard not found: {dashboard}"),
+        ),
+        ServiceError::DashboardWriteNotAllowed => (
+            codes::DASHBOARD_WRITE_NOT_ALLOWED,
+            "dashboard writes are disabled in settings".into(),
         ),
         ServiceError::ResultTooLarge { rows, max_rows } => (
             codes::RESULT_TOO_LARGE,

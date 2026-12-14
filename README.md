@@ -33,8 +33,10 @@ If macOS blocks an ad-hoc-signed build on first launch, use
   ranges, quartiles, and histograms for numeric columns.
 - Save reusable dataset views and named SQL queries in the library, with their
   filters, sorting, visible columns, and analysis definition.
+- Search Library tabs for datasets, views, SQL queries, and dashboards.
+  Pin an analysis or add a read-only SQL widget to a dashboard.
 - Connect Codex, Claude Code, or DSH to the running app through a local MCP
-  server with thirteen tools: datasets, the active tab, previews, column
+  server with 23 tools for datasets, dashboards, the active tab, previews, column
   profiles, structured analysis, saved views, SQL, result tabs, and CSV export
   without sending large results through the model.
 - Bundled MCP skills for dataset exploration, DuckDB SQL, CSV comparison,

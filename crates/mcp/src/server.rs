@@ -215,6 +215,157 @@ struct GetSavedViewArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ListDashboardsArgs {
+    /// Zero-based offset. Use next_offset from the previous page.
+    #[serde(default)]
+    offset: Option<usize>,
+    /// Dashboards per page (1–200). Defaults to 50.
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct GetDashboardArgs {
+    /// Dashboard id returned by list_dashboards.
+    dashboard_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum DashboardWidgetKindArgs {
+    Metric,
+    Chart,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DashboardWidgetArgs {
+    /// Preserve an existing widget id. Omit for a new widget.
+    #[serde(default)]
+    widget_id: Option<String>,
+    kind: DashboardWidgetKindArgs,
+    title: String,
+    /// Saved dataset view id. Mutually exclusive with sql and analytics.
+    #[serde(default)]
+    view_id: Option<String>,
+    /// Use the exact aggregate alias. Omit for a row count on a saved view without analytics.
+    #[serde(default)]
+    measure: Option<String>,
+    /// Pinned analysis over the dashboard dataset. Mutually exclusive with sql and view_id.
+    #[serde(default)]
+    analytics: Option<AnalysisQueryArgs>,
+    /// Arbitrary SELECT/WITH query for this widget. Mutually exclusive with view_id and analytics.
+    #[serde(default)]
+    sql: Option<String>,
+    /// SQL metric reads this column from the first matching output row. Aggregate in SQL for totals.
+    #[serde(default)]
+    column: Option<String>,
+    /// Chart label column for a SQL widget.
+    #[serde(default)]
+    label: Option<String>,
+    /// Chart value column for a SQL widget.
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateDashboardArgs {
+    title: String,
+    /// Use the dataset_id of a saved dataset from list_datasets. SQL belongs inside widgets.
+    dataset_id: String,
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 3))]
+    columns: Option<u8>,
+    #[serde(default)]
+    filters: Vec<AnalysisFilterArgs>,
+    #[serde(default)]
+    #[schemars(length(max = 12))]
+    widgets: Vec<DashboardWidgetArgs>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DashboardWidgetPatchArgs {
+    /// Existing widget id from get_dashboard. Omit fields to keep them.
+    widget_id: String,
+    title: Option<String>,
+    kind: Option<DashboardWidgetKindArgs>,
+    view_id: Option<String>,
+    measure: Option<String>,
+    analytics: Option<AnalysisQueryArgs>,
+    sql: Option<String>,
+    column: Option<String>,
+    label: Option<String>,
+    value: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DuplicateDashboardArgs {
+    dashboard_id: String,
+    /// Unique name for the new copy.
+    title: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateDashboardArgs {
+    dashboard_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 3))]
+    columns: Option<u8>,
+    #[serde(default)]
+    filters: Option<Vec<AnalysisFilterArgs>>,
+    /// Replaces ALL widgets, including any not listed. Do not mix with incremental operations.
+    #[serde(default)]
+    widgets: Option<Vec<DashboardWidgetArgs>>,
+    /// Append without resending the current widgets.
+    #[serde(default)]
+    #[schemars(length(max = 12))]
+    add_widgets: Vec<DashboardWidgetArgs>,
+    /// Change individual fields by widget_id, preserving other cards and their order.
+    #[serde(default)]
+    update_widgets: Vec<DashboardWidgetPatchArgs>,
+    /// Remove only these existing widget ids.
+    #[serde(default)]
+    remove_widget_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ValidateDashboardArgs {
+    /// For an edit, provide dashboard_id plus the desired changes. Omit when validating a new dashboard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dashboard_id: Option<String>,
+    /// Required for creation only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    columns: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filters: Option<Vec<AnalysisFilterArgs>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    widgets: Option<Vec<DashboardWidgetArgs>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 12))]
+    add_widgets: Vec<DashboardWidgetArgs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    update_widgets: Vec<DashboardWidgetPatchArgs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remove_widget_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeleteDashboardArgs {
+    dashboard_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct PreviewRowsArgs {
     /// Dataset id from list_datasets.
     dataset_id: String,
@@ -484,6 +635,250 @@ impl CsvExplorerMcp {
         };
         match self.call(csvx_ipc::methods::VIEWS_GET, &params).await {
             Ok(value) => Self::success(value, format!("Read saved view {}.", params.view_id)),
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "List saved dashboards in CSV Explorer. Returns ids, titles, datasets, widget and filter counts, source types and availability of the main dataset and linked views. Use get_dashboard for the definition and get_dashboard_data for current values.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_dashboards(
+        &self,
+        Parameters(args): Parameters<ListDashboardsArgs>,
+    ) -> CallToolResult {
+        let params = csvx_ipc::ListDashboardsParams {
+            offset: args.offset,
+            limit: args.limit,
+        };
+        match self.call(csvx_ipc::methods::DASHBOARDS_LIST, &params).await {
+            Ok(value) => {
+                let count = value["dashboards"].as_array().map_or(0, Vec::len);
+                let total = value["total"].as_u64().unwrap_or(count as u64);
+                Self::success(value, format!("Listed {count} of {total} dashboards."))
+            }
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Read a saved dashboard by id: dataset, shared filters, layout, and widgets with saved view ids, pinned analyses, or per-widget SQL. This tool only reads the definition; use get_dashboard_data to run it.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_dashboard(
+        &self,
+        Parameters(args): Parameters<GetDashboardArgs>,
+    ) -> CallToolResult {
+        let params = csvx_ipc::GetDashboardParams {
+            dashboard_id: args.dashboard_id,
+        };
+        match self.call(csvx_ipc::methods::DASHBOARDS_GET, &params).await {
+            Ok(value) => Self::success(value, format!("Read dashboard {}.", params.dashboard_id)),
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Run all widgets of a saved dashboard and return their current metric values or chart points using the dashboard's shared filters. Inspect applied_filters and ignored_filters on each widget. SQL filters apply only to matching output columns after SQL execution. Read-only and bounded: up to 12 widgets, 13 points per chart, and 1000 rows per SQL widget. It can run several queries and be slow on large datasets.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_dashboard_data(
+        &self,
+        Parameters(args): Parameters<GetDashboardArgs>,
+    ) -> CallToolResult {
+        let params = csvx_ipc::GetDashboardParams {
+            dashboard_id: args.dashboard_id,
+        };
+        match self.call(csvx_ipc::methods::DASHBOARDS_DATA, &params).await {
+            Ok(value) => {
+                let widgets = value["widgets"].as_array().cloned().unwrap_or_default();
+                let errors = widgets
+                    .iter()
+                    .filter(|widget| widget.get("error").is_some())
+                    .count();
+                let ignored = widgets
+                    .iter()
+                    .filter(|w| {
+                        w["ignored_filters"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                    })
+                    .count();
+                Self::success(
+                    value,
+                    format!(
+                        "Dashboard {}: {} widgets, {errors} with errors, {ignored} with ignored filters.",
+                        params.dashboard_id,
+                        widgets.len()
+                    ),
+                )
+            }
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Check a create or update payload and preview widget values without saving. For a new dashboard supply title and dataset_id. For an edit pass dashboard_id and changes. Inspect ignored_filters.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn validate_dashboard(
+        &self,
+        Parameters(args): Parameters<ValidateDashboardArgs>,
+    ) -> CallToolResult {
+        match self
+            .call(csvx_ipc::methods::DASHBOARDS_VALIDATE, &args)
+            .await
+        {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Return active saved dashboard definition in a dataset section or standalone tab. active is null for drafts or other screens.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_active_dashboard(&self) -> CallToolResult {
+        match self
+            .call(csvx_ipc::methods::DASHBOARDS_ACTIVE, &json!({}))
+            .await
+        {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Show a saved dashboard in the desktop app. Reuses an existing tab.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn open_dashboard(
+        &self,
+        Parameters(args): Parameters<GetDashboardArgs>,
+    ) -> CallToolResult {
+        match self.call(csvx_ipc::methods::DASHBOARDS_OPEN, &args).await {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Copy a saved dashboard with a new unique title. Requires dashboard writes in Settings → MCP.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn duplicate_dashboard(
+        &self,
+        Parameters(args): Parameters<DuplicateDashboardArgs>,
+    ) -> CallToolResult {
+        match self
+            .call(csvx_ipc::methods::DASHBOARDS_DUPLICATE, &args)
+            .await
+        {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Create a saved dashboard over a saved dataset. Widgets can reference a saved view, pin an analytics query, or run their own SELECT/WITH query with SQL result columns. Requires dashboard writes in Settings → MCP.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn create_dashboard(
+        &self,
+        Parameters(args): Parameters<CreateDashboardArgs>,
+    ) -> CallToolResult {
+        match self.call(csvx_ipc::methods::DASHBOARDS_CREATE, &args).await {
+            Ok(value) => {
+                let id = value["dashboard_id"]
+                    .as_str()
+                    .unwrap_or("dashboard")
+                    .to_string();
+                Self::success(value, format!("Created dashboard {id}."))
+            }
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Update a saved dashboard's title, filters, columns, or widgets. Use add_widgets, update_widgets or remove_widget_ids for incremental edits. widgets replaces the whole list. Omitted fields stay unchanged. Use get_dashboard first. Requires dashboard writes in Settings → MCP.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn update_dashboard(
+        &self,
+        Parameters(args): Parameters<UpdateDashboardArgs>,
+    ) -> CallToolResult {
+        match self.call(csvx_ipc::methods::DASHBOARDS_UPDATE, &args).await {
+            Ok(value) => {
+                let id = value["dashboard_id"]
+                    .as_str()
+                    .unwrap_or(&args.dashboard_id)
+                    .to_string();
+                Self::success(value, format!("Updated dashboard {id}."))
+            }
+            Err(error) => Self::failure(error),
+        }
+    }
+
+    #[tool(
+        description = "Delete a saved dashboard. This only removes its configuration; datasets and saved views are not changed. Requires dashboard writes in Settings → MCP.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn delete_dashboard(
+        &self,
+        Parameters(args): Parameters<DeleteDashboardArgs>,
+    ) -> CallToolResult {
+        match self.call(csvx_ipc::methods::DASHBOARDS_DELETE, &args).await {
+            Ok(value) => Self::success(value, format!("Deleted dashboard {}.", args.dashboard_id)),
             Err(error) => Self::failure(error),
         }
     }
@@ -771,7 +1166,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_thirteen_tools_and_resources() {
+    fn exposes_dashboard_tools_and_resources() {
         let server = CsvExplorerMcp::new(Arc::new(IpcClient::new()), None);
         let names = server
             .tool_router
@@ -787,6 +1182,16 @@ mod tests {
             "run_analysis",
             "list_saved_views",
             "get_saved_view",
+            "list_dashboards",
+            "get_dashboard",
+            "get_dashboard_data",
+            "validate_dashboard",
+            "get_active_dashboard",
+            "open_dashboard",
+            "duplicate_dashboard",
+            "create_dashboard",
+            "update_dashboard",
+            "delete_dashboard",
             "preview_rows",
             "execute_sql",
             "get_result",
@@ -799,7 +1204,7 @@ mod tests {
                 "missing {expected}"
             );
         }
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 23);
 
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());

@@ -1,15 +1,23 @@
 # MCP-сервер и датасеты
 
-> **Статус:** текущее поведение v0.3. База v0.2: переименование Tables в
+> **Статус:** текущее поведение v0.4. База v0.2: переименование Tables в
 > Datasets, `csvx-ipc`, Query Service с переводом грида,
 > материализация/экспорт результатов в движке, IPC-сервер, MCP-сервер на
 > `rmcp` и SEP-2640 skills. В v0.3 добавлены `profile_column`, `run_analysis`,
-> `list_saved_views` и `get_saved_view` — всего тринадцать инструментов, —
+> `list_saved_views` и `get_saved_view` — всего тринадцать инструментов v0.3, —
 > быстрый поиск и определение анализа в контексте активной вкладки, а также
 > навигация по навыкам в `instructions`. Аналитика описана в
 > [спеке аналитики](analytics.md), остальное поведение — в спеках
 > [импорта](import.md), [грида](table-view.md), [SQL-консоли](sql-console.md)
 > и [рабочей области](workspace.md).
+>
+> **v0.4:** поиск по вкладкам библиотеки; дашборды с SQL-виджетами;
+> инструменты `list_dashboards`, `get_dashboard`, `get_dashboard_data`,
+> `validate_dashboard`, `get_active_dashboard`, `open_dashboard`,
+> `duplicate_dashboard`, `create_dashboard`, `update_dashboard` и
+> `delete_dashboard` — всего 23 инструмента; методы `dashboards/*`; коды
+> `dashboard_not_found` и `dashboard_write_not_allowed`. Контракт — в
+> [спеке дашбордов](dashboards.md#mcp).
 
 ## Задача
 
@@ -65,8 +73,9 @@
 
 | Ключ | English | Русский |
 |---|---|---|
-| `library.title` | Datasets | Датасеты |
-| `library.refresh` | Refresh dataset list | Обновить список датасетов |
+| `library.title` | Library | Библиотека |
+| `library.datasets` | Datasets | Датасеты |
+| `library.refresh` | Refresh library | Обновить библиотеку |
 | `library.delete` | Delete dataset | Удалить датасет |
 | `library.delete_named` | Delete dataset «%{title}» | Удалить датасет «%{title}» |
 | `library.confirm_delete` | Permanently delete dataset «%{title}»? | Удалить датасет «%{title}» без возможности восстановления? |
@@ -443,7 +452,7 @@ NDJSON: один JSON-RPC 2.0 объект на строку, UTF-8. Макси�
 ```
 
 ```json
-{"jsonrpc":"2.0","id":0,"result":{"protocol":1,"app_version":"0.3.0","capabilities":["datasets","sql","results","export","open_tab","analytics","saved_views"],"limits":{"preview_rows":200,"cell_chars":2000,"max_sql_chars":100000,"max_result_rows":10000000}}}
+{"jsonrpc":"2.0","id":0,"result":{"protocol":1,"app_version":"0.4.0","capabilities":["datasets","sql","results","export","open_tab","analytics","saved_views","dashboards"],"limits":{"preview_rows":200,"cell_chars":2000,"max_sql_chars":100000,"max_result_rows":10000000}}}
 ```
 
 Несовпадение `protocol` — `protocol_mismatch` с текстом, какая версия
@@ -463,11 +472,26 @@ NDJSON: один JSON-RPC 2.0 объект на строку, UTF-8. Макси�
 | `analysis/run` | `dataset_id`, `query` | `SqlOutcome` с `limit` и `limit_reached` |
 | `views/list` | `offset`, `limit` | Страница сохранённых представлений и запросов |
 | `views/get` | `view_id` | Определение сохранённого представления или SQL |
+| `dashboards/list` | `offset`, `limit` | `DashboardPage` (v0.4) |
+| `dashboards/get` | `dashboard_id` | `DashboardDetails` (v0.4) |
+| `dashboards/data` | `dashboard_id` | `DashboardData` (v0.4) |
+| `dashboards/validate` | Параметры создания или изменения | `valid`, `preview` |
+| `dashboards/open` | `dashboard_id` | `DashboardDetails` |
+| `dashboards/active` | — | `active` с описанием или `null` |
+| `dashboards/duplicate` | `dashboard_id`, `title` | `DashboardDetails` |
+| `dashboards/create` | `title`, `dataset_id`, `columns`, `filters`, `widgets` | `DashboardDetails` (v0.4) |
+| `dashboards/update` | `dashboard_id` и необязательные поля | `DashboardDetails` (v0.4) |
+| `dashboards/delete` | `dashboard_id` | `{ "deleted": true }` (v0.4) |
 | `sql/execute` | `sql`, `max_rows` | `SqlOutcome` |
 | `results/get` | `result_id`, `offset`, `limit` | `ResultPage` |
 | `results/open_tab` | `result_id` | `TabInfo` |
 | `results/export` | `dataset_id`, `file_name` | `ExportInfo` |
 | `results/release` | `result_id` | `{ "released": true }` |
+
+Методы `dashboards/*` помечены v0.4. `ipc/hello` включает `dashboards` в
+`capabilities`, а ошибка отсутствующего дашборда —
+`-32016 dashboard_not_found`. Контракт — в
+[спеке дашбордов](dashboards.md#mcp).
 
 Ошибки — JSON-RPC `error` с кодом и структурированными данными:
 
@@ -498,6 +522,8 @@ NDJSON: один JSON-RPC 2.0 объект на строку, UTF-8. Макси�
 | `-32013` | `result_in_use` |
 | `-32014` | `export_failed` — ошибка записи CSV |
 | `-32015` | `view_not_found` — представление отсутствует в библиотеке |
+| `-32016` | `dashboard_not_found` — дашборд отсутствует (v0.4) |
+| `-32017` | `dashboard_write_not_allowed` — запись дашбордов выключена (v0.4) |
 
 ### Жизненный цикл
 
@@ -537,7 +563,7 @@ csv-explorer mcp
 
 - `rmcp 3.13`, фичи `transport-io` и `skills-fs`. SDK реализует MCP
   `2026-07-28` и договаривается о более старых версиях.
-- Имя сервера `csv-explorer`, версия `0.3.0`; `ipc/hello` возвращает версию
+- Имя сервера `csv-explorer`, версия `0.4.0`; `ipc/hello` возвращает версию
   запущенного приложения.
 - Возможности: `tools`, `resources`, расширение
   `io.modelcontextprotocol/skills` с `directoryRead: true`.
@@ -552,8 +578,20 @@ csv-explorer mcp
 
 ### Инструменты
 
-Тринадцать инструментов. К девяти инструментам v0.2 добавлены профиль колонки,
-структурированный анализ и чтение сохранённых представлений.
+В `get_dashboard` у виджета есть либо `analytics` с закреплённым запросом,
+либо `view_id` связанного представления, либо `column`/`label`/`value`
+SQL-результата. В `get_dashboard_data` поле `view_id` есть только у связанных
+карточек. Поля `applied_filters` и `ignored_filters` показывают, какие общие
+фильтры каждый виджет применил и пропустил. Для SQL фильтры применяются
+к совпадающим колонкам результата. Подробности и правила точечных правок
+описаны в [спеке дашбордов](dashboards.md#mcp).
+
+Тринадцать инструментов в v0.2–v0.3. К девяти инструментам v0.2 добавлены
+профиль колонки, структурированный анализ и чтение сохранённых представлений.
+В v0.4 добавлены инструменты дашбордов `list_dashboards`, `get_dashboard`,
+`get_dashboard_data`, `create_dashboard`, `update_dashboard`, `delete_dashboard`,
+`open_dashboard`, `get_active_dashboard`, `duplicate_dashboard` и
+`validate_dashboard`. Всего 23 инструмента.
 
 | Инструмент | Назначение | `readOnlyHint` | `destructiveHint` | `idempotentHint` |
 |---|---|---|---|---|
@@ -565,6 +603,16 @@ csv-explorer mcp
 | `run_analysis` | Группировка и агрегаты с временным результатом | нет | нет | нет |
 | `list_saved_views` | Страница сохранённых представлений и SQL-запросов | да | нет | да |
 | `get_saved_view` | Определение представления или текст SQL по id | да | нет | да |
+| `list_dashboards` | Страница сохранённых дашбордов (v0.4) | да | нет | да |
+| `get_dashboard` | Конфигурация дашборда по id (v0.4) | да | нет | да |
+| `get_dashboard_data` | Вычисленные значения и полосы виджетов (v0.4) | да | нет | да |
+| `get_active_dashboard` | Активный дашборд | да | нет | да |
+| `open_dashboard` | Показать дашборд в приложении | нет | нет | да |
+| `validate_dashboard` | Проверка и предпросмотр | да | нет | да |
+| `duplicate_dashboard` | Копирование дашборда | нет | нет | нет |
+| `create_dashboard` | Создание дашборда по датасету и SQL-виджетам (v0.4) | нет | нет | нет |
+| `update_dashboard` | Изменение конфигурации дашборда (v0.4) | нет | да | нет |
+| `delete_dashboard` | Удаление конфигурации дашборда (v0.4) | нет | да | да |
 | `execute_sql` | Аналитический SQL, материализация результата | нет | да | нет |
 | `get_result` | Метаданные и страница результата | да | нет | да |
 | `open_result_tab` | Показать результат во вкладке GUI | нет | нет | да |
@@ -585,6 +633,16 @@ csv-explorer mcp
 | `run_analysis` | `dataset_id`, `query` | `query.limit` 1000, максимум 100 000 |
 | `list_saved_views` | `offset` ≥ 0, `limit` 1–200 | 0, 50 |
 | `get_saved_view` | `view_id` | — |
+| `list_dashboards` | `offset` ≥ 0, `limit` 1–200 | 0, 50 |
+| `get_dashboard` | `dashboard_id` | — |
+| `get_dashboard_data` | `dashboard_id` | — |
+| `create_dashboard` | `title`, `dataset_id`, `columns`, `filters`, `widgets` | — |
+| `update_dashboard` | `dashboard_id` и изменяемые поля, включая `add_widgets`, `update_widgets`, `remove_widget_ids` либо полную замену `widgets` | — |
+| `get_active_dashboard` | — | — |
+| `open_dashboard` | `dashboard_id` | — |
+| `validate_dashboard` | как для создания или изменения | — |
+| `duplicate_dashboard` | `dashboard_id`, `title` | — |
+| `delete_dashboard` | `dashboard_id` | — |
 | `execute_sql` | `sql`, `max_rows` 1–10 000 000 | 10 000 000 |
 | `get_result` | `result_id`, `offset` ≥ 0, `limit` 1–200 | 0, 20 |
 | `open_result_tab` | `result_id` | — |
@@ -785,6 +843,10 @@ JSON `null`. Значения длиннее 2000 символов обреза�
 | Размер IPC-кадра | 16 МиБ |
 | Одновременных IPC-соединений | 8 |
 
+В v0.4 `get_dashboard_data` возвращает до 12 виджетов и до 13 строк на график;
+Каждый SQL-виджет материализует до 1000 строк; `list_dashboards` — до 200 записей на
+страницу.
+
 ## Большие результаты
 
 Сценарий: `SELECT * FROM ds_sales` возвращает 1 000 000 строк.
@@ -828,13 +890,17 @@ JSON `null`. Значения длиннее 2000 символов обреза�
 4. Переключатель «Разрешить MCP изменять данные» (`mcp_allow_write_sql`, по
    умолчанию выключен). Без него `execute_sql` принимает только читающие
    инструкции.
-5. Выбор клиента: `Codex`, `Claude Code`, `DSH`.
-6. Блок команды подключения или YAML с вертикальной прокруткой. Для Codex
+5. Переключатель «Разрешить MCP создавать и изменять дашборды»
+   (`mcp_allow_write_dashboards`, по умолчанию выключен). Без него
+   `create_dashboard`, `duplicate_dashboard`, `update_dashboard` и `delete_dashboard` возвращают
+   `dashboard_write_not_allowed`; чтение дашбордов остаётся доступным.
+6. Выбор клиента: `Codex`, `Claude Code`, `DSH`.
+7. Блок команды подключения или YAML с вертикальной прокруткой. Для Codex
    и Claude Code кнопка «Скопировать запрос» копирует локализованную просьбу
    о подключении вместе с командой для локального чата клиента. Для DSH
    кнопка «Скопировать YAML» копирует конфигурацию для `cordis.patch.yml`
    активного профиля. Затем нужно перезапустить DSH.
-7. Общая кнопка «Скопировать запрос для проверки» копирует просьбу вызвать
+8. Общая кнопка «Скопировать запрос для проверки» копирует просьбу вызвать
    `get_active_dataset` и назвать датасет, колонки и применённые фильтры.
    После подключения откройте вкладку датасета и отправьте запрос в клиенте.
    Каждая кнопка показывает «Скопировано» на 2 секунды после нажатия.
@@ -1154,6 +1220,10 @@ skills/
 | `ipc_server_rejects_foreign_uid` | Проверка UID (где тест возможен) |
 | `mcp_tools_list_and_call` | Имена, схемы, аннотации, вызовы через фейковый IPC |
 | `mcp_active_dataset` | `datasets/active`, `view_sql`, `null` без открытой вкладки |
+| `exposes_dashboard_tools_and_resources` | `tools/list` с чтением и записью дашбордов и их аннотациями |
+| `ipc_lists_reads_and_runs_dashboards` | `dashboards/list`, `get`, `data`, `create`, `update`, `delete`, коды и `capabilities` |
+| `dashboard_runs_widgets_with_filters_without_registering_results` | фильтр до агрегации, ошибки источников, отсутствие результатов в Result Store |
+| `dashboard_sql_widgets_read_result_columns_and_filters` | SQL-схема, прямые колонки, фильтр по результату, отсутствие результатов в Result Store |
 | `mcp_skills_list_and_get` | 5 навыков, frontmatter, полный манифест |
 | `mcp_skills_digests_match_files` | SHA-256 и размеры |
 | `mcp_skills_directory_read` | `references/` и `examples.sql` |
@@ -1226,8 +1296,8 @@ cargo fmt --all -- --check
   понадобится `stats_sample` в v0.2.x.
 - Поддержка Windows/Linux: там нужен named pipe или TCP-loopback с токеном;
   в v0.2 только macOS.
-- Публиковать ли датасеты как MCP-ресурсы (`csvx://datasets/...`) в v0.3,
-  когда появятся дашборды.
+- Датасеты и дашборды как MCP-ресурсы — после v0.4; чтение и запись
+  дашбордов через MCP входят в v0.4.
 - Локализация skills: в v0.2 английский, как язык инструментов и моделей.
 - Поведение `open_result_tab`, если окно приложения закрыто: сейчас
   `tab_unavailable`; возможно, стоит поднимать окно.
@@ -1237,5 +1307,5 @@ cargo fmt --all -- --check
 ## Связь с roadmap
 
 v0.2 — датасеты и MCP. Прежние планы сдвигаются: аналитика становится v0.3,
-дашборды — v0.4, локальная LLM — v0.5, Parquet — v0.6. См.
-[roadmap](../roadmap.md).
+дашборды — v0.4 (включая чтение и запись через MCP), локальная LLM — v0.5,
+Parquet — v0.6. См. [roadmap](../roadmap.md).

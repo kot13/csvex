@@ -21,8 +21,28 @@ pub struct SessionTab {
     pub analytics: Option<AnalyticsQuery>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySection {
+    #[default]
+    Datasets,
+    Views,
+    Sql,
+    Dashboards,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryState {
+    pub section: LibrarySection,
+    pub search: String,
+    pub source: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default)]
+    pub library: LibraryState,
     #[serde(default = "default_version")]
     pub version: u32,
     #[serde(default)]

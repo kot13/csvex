@@ -1,9 +1,13 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use csvx_engine::analytics::{Aggregate, AggregateFn, AnalyticsQuery, AnalyticsSort};
 use csvx_engine::{EngineHandle, Filter, FilterOp, GridQuery};
-use csvx_service::{QueryService, ResultSource, ServiceError};
+use csvx_service::{
+    DashboardDetails, DashboardExecution, DashboardWidgetData, DashboardWidgetDetails,
+    DashboardWidgetKind, QueryService, ResultSource, SavedViewDetails, ServiceError,
+};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -383,5 +387,329 @@ fn profile_summarizes_columns_and_loads_detail() {
             service.profile_column("ds_basic", "missing").await,
             Err(ServiceError::InvalidInput(_))
         ));
+    });
+}
+
+#[test]
+fn pinned_dashboard_combines_local_and_shared_filters_without_a_view() {
+    let service = imported();
+    let mut definition = AnalyticsQuery {
+        aggregates: vec![Aggregate {
+            function: AggregateFn::Count,
+            column: String::new(),
+            alias: "rows".into(),
+        }],
+        source: GridQuery {
+            filters: vec![Filter {
+                column: "id".into(),
+                op: FilterOp::Gte,
+                value: "2".into(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut widgets = Vec::new();
+    for kind in [DashboardWidgetKind::Metric, DashboardWidgetKind::Chart] {
+        if kind == DashboardWidgetKind::Chart {
+            definition.group_by.push("name".into());
+        }
+        widgets.push(DashboardWidgetDetails {
+            widget_id: format!("widget_{}", widgets.len()),
+            title: "Orders".into(),
+            view_id: String::new(),
+            measure: "rows".into(),
+            sql: None,
+            column: String::new(),
+            label: String::new(),
+            value: String::new(),
+            analytics: Some(Box::new(definition.clone())),
+            kind,
+        });
+    }
+    let execution = DashboardExecution {
+        dashboard: DashboardDetails {
+            dashboard_id: "dash_1".into(),
+            title: "Orders".into(),
+            dataset_id: "ds_basic".into(),
+            columns: 2,
+            filters: vec![Filter {
+                column: "amount".into(),
+                op: FilterOp::Gt,
+                value: "0".into(),
+            }],
+            widgets,
+        },
+        views: HashMap::new(),
+    };
+    let details = serde_json::to_value(&execution.dashboard).expect("definition");
+    assert!(details["widgets"][0].get("view_id").is_none());
+    assert_eq!(details["widgets"][1]["analytics"]["group_by"][0], "name");
+    let data = pollster::block_on(service.run_dashboard(&execution)).expect("dashboard");
+    assert!(
+        matches!(&data.widgets[0], DashboardWidgetData::Metric { value: Some(v), .. } if v == "1")
+    );
+    assert!(
+        matches!(&data.widgets[1], DashboardWidgetData::Chart { points, .. } if points.len() == 1 && points[0].full == "Beta LLC")
+    );
+}
+
+#[test]
+fn dashboard_runs_widgets_with_filters_without_registering_results() {
+    let service = imported();
+    let dashboard = DashboardDetails {
+        dashboard_id: "dash_1".into(),
+        title: "Sales".into(),
+        dataset_id: "ds_basic".into(),
+        columns: 2,
+        filters: vec![Filter {
+            column: "amount".into(),
+            op: FilterOp::Gte,
+            value: "1000".into(),
+        }],
+        widgets: vec![
+            DashboardWidgetDetails {
+                widget_id: "widget_total".into(),
+                analytics: None,
+                kind: DashboardWidgetKind::Metric,
+                title: "Total".into(),
+                view_id: "view_total".into(),
+                measure: "sum_amount".into(),
+                sql: None,
+                column: String::new(),
+                label: String::new(),
+                value: String::new(),
+            },
+            DashboardWidgetDetails {
+                widget_id: "widget_chart".into(),
+                analytics: None,
+                kind: DashboardWidgetKind::Chart,
+                title: "By name".into(),
+                view_id: "view_by_name".into(),
+                measure: "sum_amount".into(),
+                sql: None,
+                column: String::new(),
+                label: String::new(),
+                value: String::new(),
+            },
+            DashboardWidgetDetails {
+                widget_id: "widget_count".into(),
+                analytics: None,
+                kind: DashboardWidgetKind::Metric,
+                title: "Rows".into(),
+                view_id: "view_all".into(),
+                measure: String::new(),
+                sql: None,
+                column: String::new(),
+                label: String::new(),
+                value: String::new(),
+            },
+            DashboardWidgetDetails {
+                widget_id: "widget_missing".into(),
+                analytics: None,
+                kind: DashboardWidgetKind::Metric,
+                title: "Missing".into(),
+                view_id: "view_missing".into(),
+                measure: "sum_amount".into(),
+                sql: None,
+                column: String::new(),
+                label: String::new(),
+                value: String::new(),
+            },
+        ],
+    };
+    let total = SavedViewDetails::Dataset {
+        view_id: "view_total".into(),
+        title: "Total".into(),
+        dataset_id: "ds_basic".into(),
+        columns: Vec::new(),
+        query: GridQuery::default(),
+        analytics: Some(Box::new(AnalyticsQuery {
+            group_by: Vec::new(),
+            aggregates: vec![Aggregate {
+                function: AggregateFn::Sum,
+                column: "amount".into(),
+                alias: "sum_amount".into(),
+            }],
+            ..AnalyticsQuery::default()
+        })),
+    };
+    let by_name = SavedViewDetails::Dataset {
+        view_id: "view_by_name".into(),
+        title: "By name".into(),
+        dataset_id: "ds_basic".into(),
+        columns: Vec::new(),
+        query: GridQuery::default(),
+        analytics: Some(Box::new(AnalyticsQuery {
+            group_by: vec!["name".into()],
+            aggregates: vec![Aggregate {
+                function: AggregateFn::Sum,
+                column: "amount".into(),
+                alias: "sum_amount".into(),
+            }],
+            sort: Some(AnalyticsSort {
+                column: "sum_amount".into(),
+                descending: true,
+            }),
+            ..AnalyticsQuery::default()
+        })),
+    };
+    let all = SavedViewDetails::Dataset {
+        view_id: "view_all".into(),
+        title: "All".into(),
+        dataset_id: "ds_basic".into(),
+        columns: Vec::new(),
+        query: GridQuery::default(),
+        analytics: None,
+    };
+    let execution = DashboardExecution {
+        dashboard,
+        views: HashMap::from([
+            ("view_total".into(), total),
+            ("view_by_name".into(), by_name),
+            ("view_all".into(), all),
+        ]),
+    };
+
+    pollster::block_on(async {
+        let data = service.run_dashboard(&execution).await.expect("dashboard");
+        assert_eq!(data.widgets.len(), 4);
+
+        let DashboardWidgetData::Metric { value, is_null, .. } = &data.widgets[0] else {
+            panic!("expected total metric");
+        };
+        assert!(!is_null);
+        let total = value
+            .as_deref()
+            .expect("metric value")
+            .parse::<f64>()
+            .expect("number");
+        assert!((total - 1250.0).abs() < 0.001);
+
+        let DashboardWidgetData::Chart {
+            points, truncated, ..
+        } = &data.widgets[1]
+        else {
+            panic!("expected chart");
+        };
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].full, "ACME");
+        assert!((points[0].value - 1250.0).abs() < 0.001);
+        assert!(!truncated);
+
+        let DashboardWidgetData::Metric { value, .. } = &data.widgets[2] else {
+            panic!("expected count metric");
+        };
+        assert_eq!(value.as_deref(), Some("1"));
+
+        assert_eq!(
+            data.widgets[3].error().map(|error| error.code.as_str()),
+            Some("view_not_found")
+        );
+
+        let page = service.list_datasets(50, None).await.expect("datasets");
+        assert_eq!(page.total, 1);
+
+        let missing = DashboardExecution {
+            dashboard: DashboardDetails {
+                dashboard_id: "dash_missing".into(),
+                title: "Missing".into(),
+                dataset_id: "ds_missing".into(),
+                columns: 2,
+                filters: Vec::new(),
+                widgets: Vec::new(),
+            },
+            views: HashMap::new(),
+        };
+        assert!(matches!(
+            service.run_dashboard(&missing).await,
+            Err(ServiceError::DatasetNotFound(_))
+        ));
+    });
+}
+
+#[test]
+fn dashboard_sql_widgets_read_result_columns_and_filters() {
+    let service = imported();
+    let sql = "SELECT name AS label, amount FROM ds_basic ORDER BY amount DESC";
+    pollster::block_on(async {
+        let columns = service.widget_sql_schema(sql).await.expect("schema");
+        assert_eq!(
+            columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["label", "amount"]
+        );
+        assert!(matches!(
+            service.widget_sql_schema("DELETE FROM ds_basic").await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+
+        let execution = DashboardExecution {
+            dashboard: DashboardDetails {
+                dashboard_id: "dash_sql_widgets".into(),
+                title: "SQL widgets".into(),
+                dataset_id: "ds_basic".into(),
+                columns: 2,
+                filters: vec![Filter {
+                    column: "label".into(),
+                    op: FilterOp::Eq,
+                    value: "ACME".into(),
+                }],
+                widgets: vec![
+                    DashboardWidgetDetails {
+                        widget_id: "widget_value".into(),
+                        kind: DashboardWidgetKind::Metric,
+                        title: "Value".into(),
+                        view_id: String::new(),
+                        analytics: None,
+                        measure: String::new(),
+                        sql: Some(sql.into()),
+                        column: "amount".into(),
+                        label: String::new(),
+                        value: String::new(),
+                    },
+                    DashboardWidgetDetails {
+                        widget_id: "widget_chart".into(),
+                        kind: DashboardWidgetKind::Chart,
+                        title: "Chart".into(),
+                        view_id: String::new(),
+                        analytics: None,
+                        measure: String::new(),
+                        sql: Some(sql.into()),
+                        column: String::new(),
+                        label: "label".into(),
+                        value: "amount".into(),
+                    },
+                ],
+            },
+            views: HashMap::new(),
+        };
+        let data = service.run_dashboard(&execution).await.expect("dashboard");
+        let DashboardWidgetData::Metric { value, .. } = &data.widgets[0] else {
+            panic!("expected metric");
+        };
+        assert_eq!(
+            value
+                .as_deref()
+                .expect("value")
+                .parse::<f64>()
+                .expect("number"),
+            1250.0
+        );
+        let DashboardWidgetData::Chart { points, .. } = &data.widgets[1] else {
+            panic!("expected chart");
+        };
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].full, "ACME");
+        assert_eq!(
+            service
+                .list_datasets(50, None)
+                .await
+                .expect("datasets")
+                .total,
+            1
+        );
     });
 }

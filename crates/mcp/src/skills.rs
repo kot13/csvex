@@ -56,7 +56,12 @@ pub fn instructions(has_skills: bool) -> String {
     text.push_str(
         "CSV Explorer is a local CSV analytics app. When the user refers to the open tab, \
          call get_active_dataset first. Use list_datasets to find a dataset and list_saved_views \
-         to find a saved view or named query. Never guess ids. Use profile_column for a column's \
+         to find a saved view or named query. For a saved dashboard, use list_dashboards, \
+         get_active_dashboard, get_dashboard and get_dashboard_data. Inspect ignored_filters per widget. \
+         Use validate_dashboard to preview changes, add_widgets or update_widgets for incremental edits, \
+         and open_dashboard to show the result. create_dashboard, update_dashboard, duplicate_dashboard and \
+         delete_dashboard require dashboard writes in Settings → MCP. A dashboard widget \
+         may also carry its own read-only sql with column or label/value bindings. Never guess ids. Use profile_column for a column's \
          distribution and run_analysis for structured grouping and aggregates. Both run_analysis \
          and analytical execute_sql calls return a result_id, metadata, and a small sample. Use \
          get_result for pages and export_csv for a file. Write SQL only when the user enabled it \

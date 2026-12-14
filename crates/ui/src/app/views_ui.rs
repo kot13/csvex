@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
@@ -262,84 +262,31 @@ impl Workspace {
         )
     }
 
-    /// Saved views section for the library screen.
-    pub(super) fn render_library_views(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let border = theme.border;
-        let disabled = self.library.loading || self.library.operation || self.imports.busy();
-        let mut section = div().flex().flex_col().gap_2();
-        if self.views.views.is_empty() {
-            return section.into_any_element();
-        }
-        section = section.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(t!("views.title").to_string()),
-        );
-        for (index, view) in self.views.views.iter().enumerate() {
-            let open = view.clone();
-            let delete = view.clone();
-            section = section.child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(Icon::new(IconName::Bookmark).small().text_color(muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(view.title.clone()),
-                            )
-                            .child({
-                                let key = view.kind.label_key();
-                                div().text_xs().text_color(muted).child(t!(key).to_string())
-                            }),
-                    )
-                    .child(
-                        Button::new(("view-open", index))
-                            .small()
-                            .outline()
-                            .label(t!("library.open").to_string())
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_saved_view(open.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(("view-delete", index))
-                            .small()
-                            .ghost()
-                            .icon(IconName::Trash)
-                            .tooltip(t!("views.delete").to_string())
-                            .disabled(disabled)
-                            .accessibility_label(
-                                t!("views.delete_named", title = view.title).to_string(),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.delete_saved_view(delete.clone(), window, cx)
-                            })),
-                    ),
-            );
-        }
-        section.into_any_element()
+    pub(super) fn save_grid_view(
+        &mut self,
+        grid: &Entity<crate::virtual_table::VirtualTable>,
+        new_view: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = grid.read(cx).session_tab(cx);
+        let kind = SavedViewKind::Dataset {
+            dataset: tab.table,
+            columns: tab.columns.into_iter().map(|column| column.name).collect(),
+            query: tab.query,
+            analytics: tab.analytics.map(Box::new),
+        };
+        let title = if new_view {
+            crate::dashboards::unique_title(&tab.title, |name| {
+                self.views
+                    .views
+                    .iter()
+                    .any(|v| v.title.eq_ignore_ascii_case(name))
+            })
+        } else {
+            tab.title
+        };
+        self.open_save_view(kind, title, window, cx);
     }
 
     pub(super) fn open_saved_view(
@@ -450,11 +397,29 @@ impl Workspace {
     ) {
         let confirmation = window.prompt(
             PromptLevel::Warning,
-            &t!("views.confirm_delete", title = view.title),
-            Some(&t!("views.delete_detail")),
+            &t!(
+                if view.kind.is_sql() {
+                    "library.confirm_delete_sql"
+                } else {
+                    "views.confirm_delete"
+                },
+                title = view.title
+            ),
+            Some(&t!(if view.kind.is_sql() {
+                "library.delete_sql_detail"
+            } else {
+                "views.delete_detail"
+            })),
             &[
                 PromptButton::cancel(t!("app.cancel").to_string()),
-                PromptButton::new(t!("views.delete").to_string()),
+                PromptButton::new(
+                    t!(if view.kind.is_sql() {
+                        "library.delete_sql"
+                    } else {
+                        "views.delete"
+                    })
+                    .to_string(),
+                ),
             ],
             cx,
         );

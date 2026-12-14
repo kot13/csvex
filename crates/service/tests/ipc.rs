@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,8 +10,10 @@ use csvx_ipc::{
     OpenResultTabParams, Request, Response, codes, methods,
 };
 use csvx_service::{
-    ActiveDatasetContext, DatasetKind, IpcServer, QueryService, SavedViewDetails, SavedViewKind,
-    SavedViewPage, SavedViewSummary, ServiceError, TabHost, TabInfo,
+    ActiveDatasetContext, DashboardDetails, DashboardExecution, DashboardPage, DashboardSummary,
+    DashboardWidgetDetails, DashboardWidgetKind, DatasetKind, IpcServer, QueryService,
+    SavedViewDetails, SavedViewKind, SavedViewPage, SavedViewSummary, ServiceError, TabHost,
+    TabInfo,
 };
 use serde_json::json;
 
@@ -66,6 +69,13 @@ impl TabHost for FakeHost {
     }
 
     fn get_saved_view(&self, view_id: &str) -> Result<SavedViewDetails, ServiceError> {
+        if view_id == "view_total" {
+            return Ok(self
+                .dashboard_execution("dash_1")?
+                .views
+                .remove(view_id)
+                .unwrap());
+        }
         if view_id == "view_1" {
             Ok(SavedViewDetails::Sql {
                 view_id: view_id.into(),
@@ -75,6 +85,89 @@ impl TabHost for FakeHost {
         } else {
             Err(ServiceError::ViewNotFound(view_id.into()))
         }
+    }
+
+    fn list_dashboards(
+        &self,
+        _offset: usize,
+        _limit: usize,
+    ) -> Result<DashboardPage, ServiceError> {
+        Ok(DashboardPage {
+            dashboards: vec![DashboardSummary {
+                dashboard_id: "dash_1".into(),
+                title: "Sales".into(),
+                dataset_id: "ds_basic".into(),
+                widget_count: 2,
+                filter_count: 0,
+                sources: vec!["analytics".into(), "view".into()],
+                available: true,
+            }],
+            total: 1,
+            next_offset: None,
+        })
+    }
+
+    fn get_dashboard(&self, dashboard_id: &str) -> Result<DashboardDetails, ServiceError> {
+        if dashboard_id == "dash_1" {
+            Ok(dashboard_details())
+        } else {
+            Err(ServiceError::DashboardNotFound(dashboard_id.into()))
+        }
+    }
+
+    fn dashboard_execution(&self, dashboard_id: &str) -> Result<DashboardExecution, ServiceError> {
+        if dashboard_id != "dash_1" {
+            return Err(ServiceError::DashboardNotFound(dashboard_id.into()));
+        }
+        Ok(DashboardExecution {
+            dashboard: dashboard_details(),
+            views: HashMap::from([(
+                "view_total".into(),
+                SavedViewDetails::Dataset {
+                    view_id: "view_total".into(),
+                    title: "Total".into(),
+                    dataset_id: "ds_basic".into(),
+                    columns: Vec::new(),
+                    query: GridQuery::default(),
+                    analytics: Some(Box::new(AnalyticsQuery {
+                        group_by: Vec::new(),
+                        aggregates: vec![Aggregate {
+                            function: AggregateFn::Sum,
+                            column: "amount".into(),
+                            alias: "sum_amount".into(),
+                        }],
+                        ..AnalyticsQuery::default()
+                    })),
+                },
+            )]),
+        })
+    }
+
+    fn check_dashboard(
+        &self,
+        _title: &str,
+        _except: Option<&str>,
+        _write: bool,
+    ) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    fn commit_dashboard(
+        &self,
+        mut edit: csvx_service::DashboardCommit,
+    ) -> Result<DashboardDetails, ServiceError> {
+        if edit.dashboard.id.is_empty() {
+            edit.dashboard.id = "dash_1".into();
+        }
+        Ok(edit.dashboard.details())
+    }
+    fn active_dashboard(&self) -> Result<Option<DashboardDetails>, ServiceError> {
+        Ok(Some(dashboard_details()))
+    }
+    fn open_dashboard(&self, id: &str) -> Result<DashboardDetails, ServiceError> {
+        self.get_dashboard(id)
+    }
+    fn delete_dashboard(&self, _dashboard_id: &str) -> Result<(), ServiceError> {
+        Ok(())
     }
 
     fn open_result(
@@ -88,6 +181,49 @@ impl TabHost for FakeHost {
             opened: true,
             tab_title: title,
         })
+    }
+}
+
+fn dashboard_details() -> DashboardDetails {
+    DashboardDetails {
+        dashboard_id: "dash_1".into(),
+        title: "Sales".into(),
+        dataset_id: "ds_basic".into(),
+        columns: 2,
+        filters: Vec::new(),
+        widgets: vec![
+            DashboardWidgetDetails {
+                widget_id: "widget_total".into(),
+                analytics: None,
+                kind: DashboardWidgetKind::Metric,
+                title: "Total".into(),
+                view_id: "view_total".into(),
+                measure: "sum_amount".into(),
+                sql: None,
+                column: String::new(),
+                label: String::new(),
+                value: String::new(),
+            },
+            DashboardWidgetDetails {
+                widget_id: "widget_rows".into(),
+                kind: DashboardWidgetKind::Metric,
+                title: "Orders".into(),
+                view_id: String::new(),
+                measure: "rows".into(),
+                sql: None,
+                column: String::new(),
+                label: String::new(),
+                value: String::new(),
+                analytics: Some(Box::new(AnalyticsQuery {
+                    aggregates: vec![Aggregate {
+                        function: AggregateFn::Count,
+                        column: String::new(),
+                        alias: "rows".into(),
+                    }],
+                    ..Default::default()
+                })),
+            },
+        ],
     }
 }
 
@@ -343,6 +479,122 @@ fn ipc_profiles_runs_analysis_and_reads_saved_views() {
 }
 
 #[test]
+fn ipc_lists_reads_and_runs_dashboards() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let endpoint = dir.path().join("run/mcp.sock");
+    let _server =
+        IpcServer::start(service(), Arc::new(FakeHost), endpoint.clone()).expect("server");
+    let mut stream = std::os::unix::net::UnixStream::connect(&endpoint).expect("connect");
+
+    let hello = call(
+        &mut stream,
+        0,
+        methods::HELLO,
+        serde_json::to_value(HelloParams {
+            protocol: 1,
+            client: "test".into(),
+            pid: None,
+        })
+        .expect("hello"),
+    );
+    let hello: HelloResult =
+        serde_json::from_value(hello.result.expect("hello result")).expect("hello");
+    assert!(hello.capabilities.iter().any(|value| value == "dashboards"));
+
+    let list = call(
+        &mut stream,
+        1,
+        methods::DASHBOARDS_LIST,
+        json!({"limit": 1}),
+    )
+    .result
+    .expect("dashboards");
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["dashboards"][0]["dashboard_id"], "dash_1");
+
+    let details = call(
+        &mut stream,
+        2,
+        methods::DASHBOARDS_GET,
+        json!({"dashboard_id": "dash_1"}),
+    )
+    .result
+    .expect("dashboard");
+    assert_eq!(details["widgets"][0]["measure"], "sum_amount");
+    assert_eq!(
+        details["widgets"][1]["analytics"]["aggregates"][0]["function"],
+        "count"
+    );
+    assert!(details["widgets"][1].get("view_id").is_none());
+
+    let data = call(
+        &mut stream,
+        3,
+        methods::DASHBOARDS_DATA,
+        json!({"dashboard_id": "dash_1"}),
+    )
+    .result
+    .expect("dashboard data");
+    assert_eq!(data["widgets"][0]["kind"], "metric");
+    assert_eq!(data["widgets"][1]["value"], "3");
+    assert!(data["widgets"][1].get("view_id").is_none());
+    let value = data["widgets"][0]["value"]
+        .as_str()
+        .expect("metric value")
+        .parse::<f64>()
+        .expect("number");
+    assert!((value - 2230.5).abs() < 0.001);
+
+    let missing = call(
+        &mut stream,
+        4,
+        methods::DASHBOARDS_GET,
+        json!({"dashboard_id": "missing"}),
+    );
+    assert_eq!(
+        missing.error.expect("missing dashboard").code,
+        codes::DASHBOARD_NOT_FOUND
+    );
+
+    let bad_sql = call(
+        &mut stream,
+        5,
+        methods::DASHBOARDS_CREATE,
+        json!({"title": "Bad", "dataset_id": "ds_basic", "widgets": [
+            {"kind": "metric", "title": "Bad", "sql": "DELETE FROM ds_basic", "column": "amount"}
+        ]}),
+    );
+    assert_eq!(bad_sql.error.expect("bad SQL").code, codes::INVALID_PARAMS);
+    let created = call(
+        &mut stream,
+        6,
+        methods::DASHBOARDS_CREATE,
+        json!({"title": "Sales", "dataset_id": "ds_basic", "widgets": []}),
+    );
+    assert_eq!(
+        created.result.expect("created dashboard")["dashboard_id"],
+        "dash_1"
+    );
+    let updated = call(
+        &mut stream,
+        7,
+        methods::DASHBOARDS_UPDATE,
+        json!({"dashboard_id": "dash_1", "title": "Renamed"}),
+    );
+    assert_eq!(
+        updated.result.expect("updated dashboard")["dashboard_id"],
+        "dash_1"
+    );
+    let deleted = call(
+        &mut stream,
+        8,
+        methods::DASHBOARDS_DELETE,
+        json!({"dashboard_id": "dash_1"}),
+    );
+    assert_eq!(deleted.result.expect("deleted")["deleted"], true);
+}
+
+#[test]
 fn stale_socket_is_replaced() {
     let dir = tempfile::tempdir().expect("tempdir");
     let endpoint = dir.path().join("run/mcp.sock");
@@ -356,4 +608,102 @@ fn stale_socket_is_replaced() {
     let stream = std::os::unix::net::UnixStream::connect(&endpoint);
     assert!(stream.is_ok());
     server.stop();
+}
+
+#[test]
+fn dashboard_edits_preview_and_validate_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = dir.path().join("run/mcp.sock");
+    let _server = IpcServer::start(service(), Arc::new(FakeHost), endpoint.clone()).unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(&endpoint).unwrap();
+    let hello = HelloParams {
+        protocol: 1,
+        client: "test".into(),
+        pid: None,
+    };
+    call(
+        &mut stream,
+        0,
+        methods::HELLO,
+        serde_json::to_value(hello).unwrap(),
+    )
+    .result
+    .unwrap();
+    let patch = json!({
+        "dashboard_id":"dash_1",
+        "filters":[{"column":"amount","op":"gte","value":"1000"}],
+        "update_widgets":[{"widget_id":"widget_rows","title":"Filtered orders"}],
+        "add_widgets":[{"kind":"metric","title":"SQL","sql":"SELECT SUM(amount) AS total FROM ds_basic","column":"total"}]
+    });
+    let preview = call(&mut stream, 1, methods::DASHBOARDS_VALIDATE, patch.clone())
+        .result
+        .unwrap();
+    let widgets = &preview["preview"]["widgets"];
+    assert_eq!(widgets[0]["applied_filters"], patch["filters"]);
+    assert_eq!(widgets[0]["ignored_filters"], json!([]));
+    assert_eq!(widgets[1]["value"], "1");
+    assert_eq!(widgets[2]["ignored_filters"], patch["filters"]);
+    assert_eq!(widgets[2]["applied_filters"], json!([]));
+    assert_eq!(widgets[2]["value"], "2230.5");
+    let result = call(&mut stream, 2, methods::DASHBOARDS_UPDATE, patch)
+        .result
+        .unwrap();
+    assert_eq!(result["widgets"].as_array().unwrap().len(), 3);
+    assert_eq!(result["widgets"][0]["widget_id"], "widget_total");
+    assert_eq!(result["widgets"][1]["widget_id"], "widget_rows");
+    assert_eq!(result["widgets"][1]["title"], "Filtered orders");
+    assert_eq!(result["widgets"][1]["measure"], "rows");
+    let result = call(
+        &mut stream,
+        3,
+        methods::DASHBOARDS_UPDATE,
+        json!({"dashboard_id":"dash_1","remove_widget_ids":["widget_rows"]}),
+    )
+    .result
+    .unwrap();
+    assert_eq!(result["widgets"].as_array().unwrap().len(), 1);
+    assert_eq!(result["widgets"][0]["widget_id"], "widget_total");
+    for bad in [
+        json!({"columns":4}),
+        json!({"filters":[{"column":"gone","op":"eq","value":"1"}]}),
+        json!({"widgets":[],"remove_widget_ids":["widget_total"]}),
+        json!({"remove_widget_ids":["missing"]}),
+        json!({"remove_widget_ids":["widget_rows"],"update_widgets":[{"widget_id":"widget_rows","title":"test"}]}),
+        json!({"add_widgets":[{"title":"broken","kind":"metric","sql":"SELECT 1 AS correct","column":"wrong"}]}),
+        json!({"update_widgets":[{"widget_id":"widget_total","measure":"missing"}]}),
+        json!({"add_widgets":[{"title":"broken","kind":"chart","sql":"SELECT 1 AS n, 'x' AS label","label":"n","value":"label"}]}),
+    ] {
+        let mut payload = bad;
+        payload["dashboard_id"] = json!("dash_1");
+        assert_eq!(
+            call(&mut stream, 4, methods::DASHBOARDS_UPDATE, payload)
+                .error
+                .unwrap()
+                .code,
+            codes::INVALID_PARAMS
+        );
+    }
+    let copy = call(
+        &mut stream,
+        5,
+        methods::DASHBOARDS_DUPLICATE,
+        json!({"dashboard_id":"dash_1","title":"Copy"}),
+    )
+    .result
+    .unwrap();
+    assert_eq!(copy["title"], "Copy");
+    let opened = call(
+        &mut stream,
+        6,
+        methods::DASHBOARDS_OPEN,
+        json!({"dashboard_id":"dash_1"}),
+    )
+    .result
+    .unwrap();
+    assert_eq!(
+        call(&mut stream, 7, methods::DASHBOARDS_ACTIVE, json!({}))
+            .result
+            .unwrap()["active"],
+        opened
+    );
 }

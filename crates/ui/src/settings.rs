@@ -61,6 +61,8 @@ pub struct Settings {
     pub mcp_enabled: bool,
     #[serde(default)]
     pub mcp_allow_write_sql: bool,
+    #[serde(default)]
+    pub mcp_allow_write_dashboards: bool,
 }
 
 fn default_version() -> u32 {
@@ -86,6 +88,7 @@ impl Default for Settings {
             memory_limit_gb: 4,
             mcp_enabled: false,
             mcp_allow_write_sql: false,
+            mcp_allow_write_dashboards: false,
         }
     }
 }
@@ -167,5 +170,30 @@ impl Settings {
                 _ => ThemeMode::Light,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_default_dashboard_writes_off() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"version":2,"mcp_enabled":true,"mcp_allow_write_sql":true}"#)
+                .expect("old settings");
+        assert!(settings.mcp_allow_write_sql);
+        assert!(!settings.mcp_allow_write_dashboards);
+    }
+
+    #[test]
+    fn dashboard_write_setting_round_trips() {
+        let settings = Settings {
+            mcp_allow_write_dashboards: true,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).expect("json");
+        let parsed: Settings = serde_json::from_str(&text).expect("parse");
+        assert!(parsed.mcp_allow_write_dashboards);
     }
 }
