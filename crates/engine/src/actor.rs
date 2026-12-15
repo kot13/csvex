@@ -6,13 +6,13 @@ use std::time::Instant;
 use duckdb::arrow::array::Array;
 use duckdb::arrow::datatypes::DataType;
 use duckdb::arrow::util::display::array_value_to_string;
-use duckdb::{Connection, appender_params_from_iter, params, params_from_iter};
+use duckdb::{Connection, ProgressHandle, appender_params_from_iter, params, params_from_iter};
 
 use crate::Request;
 use crate::error::{EngineError, EngineResult};
 use crate::schema::{
     Catalog, CatalogTable, ColumnNote, ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page,
-    ProgressEvent, QueryResult, SavedTable, Stats, TableInfo, TableNotes,
+    ProgressEvent, QueryResult, SavedTable, Stats, TableInfo, TableNotes, check_import_format,
 };
 use crate::sql::{
     bounded_page_sql, copy_to_csv_sql, count_query_sql, count_sql, create_table_sql,
@@ -61,6 +61,9 @@ impl Actor {
             }
             Request::Import { spec, table, reply } => {
                 let _ = reply.send_blocking(self.import(&spec, &table));
+            }
+            Request::ReplaceImport { spec, table, reply } => {
+                let _ = reply.send_blocking(self.replace_import(&spec, &table));
             }
             Request::Page {
                 table,
@@ -308,35 +311,11 @@ impl Actor {
         let create = create_table_sql(table, spec)?;
         self.ensure_import_catalog()?;
         let progress = self.conn.progress_handle();
-        let transaction = self.conn.transaction()?;
-
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_monitor = stop.clone();
         let events = self.events.clone();
-        let monitor = std::thread::Builder::new()
-            .name("csvx-import-progress".into())
-            .spawn(move || {
-                while !stop_monitor.load(std::sync::atomic::Ordering::Relaxed) {
-                    let snapshot = progress.query_progress();
-                    if snapshot.is_available() {
-                        let _ = events.send_blocking(ProgressEvent {
-                            phase: "import".into(),
-                            pct: snapshot.percentage(),
-                            rows: snapshot.rows_processed(),
-                            total: snapshot.total_rows_to_process(),
-                        });
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            })
-            .map_err(|error| EngineError::Io(error.to_string()))?;
-
-        let result = transaction.execute_batch(&create);
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = monitor.join();
-        if let Err(error) = result {
-            return Err(map_query_error(error));
-        }
+        let transaction = self.conn.transaction()?;
+        run_with_import_progress(progress, events, || {
+            transaction.execute_batch(&create).map_err(map_query_error)
+        })?;
 
         let title = Path::new(&spec.path)
             .file_name()
@@ -350,6 +329,69 @@ impl Actor {
         transaction.commit()?;
         if !has_explicit_rowid(&spec.columns) {
             self.row_spans.insert(table.into(), Some(0..rows));
+        }
+        let _ = self.events.send_blocking(ProgressEvent {
+            phase: "import".into(),
+            pct: Some(100.0),
+            rows,
+            total: rows,
+        });
+        Ok(TableInfo {
+            name: table.to_string(),
+            columns: spec.columns.clone(),
+            rows,
+        })
+    }
+
+    fn replace_import(&mut self, spec: &CsvSpec, table: &str) -> EngineResult<TableInfo> {
+        if spec.columns.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "cannot import a CSV without columns".into(),
+            ));
+        }
+        let qualified = self.saved_table_name(table)?;
+        let existing = self.table_columns(&qualified)?;
+        let check = check_import_format(&existing, &spec.columns);
+        if !check.is_compatible() {
+            return Err(EngineError::InvalidInput(format!(
+                "CSV format does not match dataset {table}: {}",
+                check.problem_summary()
+            )));
+        }
+        let notes = self.saved_table_notes(table)?;
+        let create = create_table_sql(table, spec)?;
+        self.ensure_import_catalog()?;
+        let progress = self.conn.progress_handle();
+        let events = self.events.clone();
+        let transaction = self.conn.transaction()?;
+        run_with_import_progress(progress, events, || {
+            transaction
+                .execute_batch(&format!("DROP TABLE {qualified}"))
+                .map_err(map_query_error)?;
+            transaction
+                .execute_batch(&create)
+                .map_err(map_query_error)?;
+            let table_value = comment_value(&notes.description);
+            transaction
+                .execute_batch(&format!("COMMENT ON TABLE {qualified} IS {table_value}"))
+                .map_err(map_query_error)?;
+            for column in &notes.columns {
+                let value = comment_value(&column.description);
+                transaction
+                    .execute_batch(&format!(
+                        "COMMENT ON COLUMN {qualified}.{} IS {value}",
+                        quote_ident(&column.name)
+                    ))
+                    .map_err(map_query_error)?;
+            }
+            Ok(())
+        })?;
+        let rows = transaction.query_row(&count_sql(table)?, [], |row| row.get::<_, u64>(0))?;
+        transaction.commit()?;
+        if !has_explicit_rowid(&spec.columns) {
+            self.row_spans.insert(table.into(), Some(0..rows));
+        } else {
+            self.row_spans.remove(table);
         }
         let _ = self.events.send_blocking(ProgressEvent {
             phase: "import".into(),
@@ -504,6 +546,20 @@ impl Actor {
 
     fn saved_table_info(&self, table: &str) -> EngineResult<TableInfo> {
         let qualified = self.saved_table_name(table)?;
+        let columns = self.table_columns(&qualified)?;
+        let rows =
+            self.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {qualified}"), [], |row| {
+                    row.get(0)
+                })?;
+        Ok(TableInfo {
+            name: table.into(),
+            columns,
+            rows,
+        })
+    }
+
+    fn table_columns(&self, qualified: &str) -> EngineResult<Vec<ColumnSpec>> {
         let mut statement = self
             .conn
             .prepare(&format!("DESCRIBE SELECT * FROM {qualified}"))?;
@@ -515,16 +571,7 @@ impl Actor {
                 })
             })?
             .collect::<Result<_, _>>()?;
-        let rows =
-            self.conn
-                .query_row(&format!("SELECT COUNT(*) FROM {qualified}"), [], |row| {
-                    row.get(0)
-                })?;
-        Ok(TableInfo {
-            name: table.into(),
-            columns,
-            rows,
-        })
+        Ok(columns)
     }
 
     fn saved_table_notes(&self, table: &str) -> EngineResult<TableNotes> {
@@ -989,6 +1036,36 @@ fn snapshot_type(data_type: &DataType) -> String {
         | Decimal256(precision, scale) => decimal_type(*precision, *scale),
         _ => "VARCHAR".into(),
     }
+}
+
+fn run_with_import_progress<T>(
+    progress: ProgressHandle,
+    events: async_channel::Sender<ProgressEvent>,
+    run: impl FnOnce() -> EngineResult<T>,
+) -> EngineResult<T> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_monitor = stop.clone();
+    let monitor = std::thread::Builder::new()
+        .name("csvx-import-progress".into())
+        .spawn(move || {
+            while !stop_monitor.load(std::sync::atomic::Ordering::Relaxed) {
+                let snapshot = progress.query_progress();
+                if snapshot.is_available() {
+                    let _ = events.send_blocking(ProgressEvent {
+                        phase: "import".into(),
+                        pct: snapshot.percentage(),
+                        rows: snapshot.rows_processed(),
+                        total: snapshot.total_rows_to_process(),
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        })
+        .map_err(|error| EngineError::Io(error.to_string()))?;
+    let result = run();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = monitor.join();
+    result
 }
 
 fn decimal_type(precision: u8, scale: i8) -> String {

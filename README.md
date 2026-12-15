@@ -34,11 +34,17 @@ If macOS blocks an ad-hoc-signed build on first launch, use
   ranges, quartiles, and histograms for numeric columns. Add dataset and column
   descriptions that MCP clients can read.
 - Rename saved datasets in the Library without changing their storage name.
+- Update a saved dataset from a new CSV with a schema compatibility report,
+  keeping its name, descriptions, saved views, and dashboards.
 - Save reusable dataset views and named SQL queries in the library, with their
   filters, sorting, visible columns, and analysis definition.
 - Search Library tabs for datasets, views, SQL queries, and dashboards.
   Pin an analysis or add a read-only SQL widget to a dashboard, then arrange
-  cards by dragging and resizing them.
+  cards by dragging and resizing them. Chart cards support horizontal bars,
+  columns, 100% stacked columns, lines, and pies, with configurable category
+  limits and extra numeric series.
+- Run one app instance per workspace; a second launch exits instead of falling
+  back to a temporary copy of the database.
 - Connect Codex, Claude Code, or DSH to the running app through a local MCP
   server with 23 tools for datasets, dashboards, the active tab, previews, column
   profiles, structured analysis, saved views, SQL, result tabs, and CSV export

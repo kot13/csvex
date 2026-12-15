@@ -20,11 +20,17 @@ use thiserror::Error;
 
 pub use controller::{McpController, McpStatus};
 pub use dashboard::{
-    CreateDashboardParams, Dashboard, DashboardData, DashboardDetails, DashboardExecution,
-    DashboardPage, DashboardPoint, DashboardSummary, DashboardWidget, DashboardWidgetData,
-    DashboardWidgetDetails, DashboardWidgetError, DashboardWidgetInput, DashboardWidgetKind,
-    DashboardWidgetLayout, DeleteDashboardParams, MAX_DASHBOARD_CHART_POINTS,
-    MAX_DASHBOARD_WIDGETS, MAX_WIDGET_SQL_ROWS, UpdateDashboardParams, WidgetFilters, chart_points,
+    CreateDashboardParams, DEFAULT_DASHBOARD_CHART_POINTS, Dashboard, DashboardChart,
+    DashboardChartKind, DashboardData, DashboardDetails, DashboardExecution, DashboardPage,
+    DashboardPoint, DashboardSeriesData, DashboardSeriesPoint, DashboardSummary, DashboardWidget,
+    DashboardWidgetData, DashboardWidgetDetails, DashboardWidgetError, DashboardWidgetInput,
+    DashboardWidgetKind, DashboardWidgetLayout, DeleteDashboardParams, MAX_DASHBOARD_CHART_POINTS,
+    MAX_DASHBOARD_CHART_SERIES, MAX_DASHBOARD_WIDGETS, MAX_WIDGET_SQL_ROWS, UpdateDashboardParams,
+    WidgetFilters, chart_points,
+};
+pub use dashboard::{
+    DashboardSeriesData as DashboardLineData, DashboardSeriesPoint as DashboardLinePoint,
+    MAX_DASHBOARD_CHART_SERIES as MAX_DASHBOARD_LINE_SERIES,
 };
 pub use dataset::{
     ActiveDatasetContext, ColumnDescription, ColumnDetail, ColumnProfile, DatasetDescription,

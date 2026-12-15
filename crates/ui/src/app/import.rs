@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use csvx_engine::{CsvSpec, GridQuery, Inspection, ProgressEvent};
+use csvx_engine::{
+    ColumnSpec, CsvSpec, GridQuery, ImportFormatCheck, Inspection, ProgressEvent,
+    check_import_format,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
@@ -13,11 +16,19 @@ use super::{Screen, Workspace, delimiter_label, format_bytes, format_number, tab
 use crate::session::SessionTab;
 use crate::virtual_table::{GridData, VirtualTable, fit_column_widths};
 
+#[derive(Clone)]
+struct UpdateTarget {
+    table: String,
+    title: String,
+}
+
 struct Preview {
     title: String,
     spec: CsvSpec,
     file_size: u64,
     grid: Entity<VirtualTable>,
+    update: Option<UpdateTarget>,
+    format: Option<ImportFormatCheck>,
 }
 
 #[derive(Default)]
@@ -88,17 +99,62 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn open_update_file(
+        &mut self,
+        table: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.imports.busy() || self.picker_open {
+            return;
+        }
+        self.picker_open = true;
+        cx.notify();
+        let dialog_title = t!("preview.update_picker").to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let file = rfd::AsyncFileDialog::new()
+                .add_filter("CSV / TSV", &["csv", "tsv"])
+                .set_title(dialog_title)
+                .pick_file()
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.picker_open = false;
+                if let Some(file) = file {
+                    this.inspect_path_with_target(
+                        file.path().to_path_buf(),
+                        Some(UpdateTarget { table, title }),
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn inspect_path(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.inspect_path_with_target(path, None, window, cx);
+    }
+
+    fn inspect_path_with_target(
+        &mut self,
+        path: PathBuf,
+        update: Option<UpdateTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.imports.busy() {
             return;
         }
-        let id = match self.screen {
-            Screen::Import(id) if matches!(self.imports.tabs.get(&id), Some(None)) => id,
+        let id = match (&update, &self.screen) {
+            (None, Screen::Import(id)) if matches!(self.imports.tabs.get(id), Some(None)) => *id,
             _ => self.new_import_tab(cx),
         };
         let engine = self.engine.clone();
@@ -107,21 +163,41 @@ impl Workspace {
             .unwrap_or(path.as_os_str())
             .to_string_lossy()
             .into_owned();
+        let is_update = update.is_some();
+        let update_for_task = update;
         self.imports.pending = Some(id);
         self.error = None;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let result = engine.inspect(path).await;
+            let result = match engine.inspect(path).await {
+                Ok(inspection) => match &update_for_task {
+                    Some(target) => {
+                        engine
+                            .saved_table_info(target.table.clone())
+                            .await
+                            .map(|info| {
+                                let format =
+                                    check_import_format(&info.columns, &inspection.spec.columns);
+                                (inspection, Some(format))
+                            })
+                    }
+                    None => Ok((inspection, None)),
+                },
+                Err(error) => Err(error),
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.imports.pending = None;
                 match result {
-                    Ok(Inspection {
-                        spec,
-                        preview,
-                        file_size,
-                        ..
-                    }) => {
+                    Ok((
+                        Inspection {
+                            spec,
+                            preview,
+                            file_size,
+                            ..
+                        },
+                        format,
+                    )) => {
                         let tab = SessionTab {
                             title: title.clone(),
                             table: String::new(),
@@ -149,9 +225,12 @@ impl Workspace {
                                 spec,
                                 file_size,
                                 grid,
+                                update: update_for_task,
+                                format,
                             }),
                         );
-                        if matches!(this.screen, Screen::Import(active) if active == id)
+                        if !is_update
+                            && matches!(this.screen, Screen::Import(active) if active == id)
                             && std::env::var_os("CSVX_AUTO_IMPORT").is_some()
                         {
                             this.import_preview(id, window, cx);
@@ -174,8 +253,16 @@ impl Workspace {
         };
         let spec = preview.spec.clone();
         let widths = preview.grid.read(cx).column_widths(cx);
-        let table = table_name(Path::new(&spec.path));
-        let title = preview.title.clone();
+        let update = preview.update.clone();
+        let table = update
+            .as_ref()
+            .map(|target| target.table.clone())
+            .unwrap_or_else(|| table_name(Path::new(&spec.path)));
+        let title = update
+            .as_ref()
+            .map(|target| target.title.clone())
+            .unwrap_or_else(|| preview.title.clone());
+        let is_update = update.is_some();
         let engine = self.engine.clone();
         self.imports.pending = Some(id);
         self.error = None;
@@ -188,38 +275,102 @@ impl Workspace {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let result = engine.import(spec, table).await;
+            let result = match update.clone() {
+                Some(target) => engine.replace_import(spec, target.table).await,
+                None => engine.import(spec, table).await,
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.imports.pending = None;
                 this.import_progress = None;
                 match result {
                     Ok(info) => {
                         this.imports.tabs.remove(&id);
-                        let tab = SessionTab {
-                            title,
-                            table: info.name,
-                            columns: info.columns,
-                            query: GridQuery::default(),
-                            filter_column: String::new(),
-                            filter_value: String::new(),
-                            widths,
-                            chart_width: 340.0,
-                            analytics: None,
+                        let index = if let Some(target) = update {
+                            this.apply_dataset_update(
+                                &target.table,
+                                &info.columns,
+                                info.rows,
+                                &title,
+                                window,
+                                cx,
+                            )
+                        } else {
+                            let tab = SessionTab {
+                                title,
+                                table: info.name,
+                                columns: info.columns,
+                                query: GridQuery::default(),
+                                filter_column: String::new(),
+                                filter_value: String::new(),
+                                widths,
+                                chart_width: 340.0,
+                                analytics: None,
+                            };
+                            this.query.invalidate_catalog();
+                            this.add_table(tab, info.rows, None, window, cx)
                         };
-                        this.query.invalidate_catalog();
-                        let index = this.add_table(tab, info.rows, None, window, cx);
                         if matches!(this.screen, Screen::Import(active) if active == id) {
                             this.screen = Screen::Table(index);
                             this.tab_scroll.scroll_to_item(index);
                         }
                         this.save_session(cx);
                     }
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => {
+                        this.error = Some(if is_update {
+                            t!("preview.update_failed", message = error).to_string()
+                        } else {
+                            error.to_string()
+                        });
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn apply_dataset_update(
+        &mut self,
+        table: &str,
+        columns: &[ColumnSpec],
+        rows: u64,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.query.invalidate_catalog();
+        self.library.counts.insert(table.to_string(), columns.len());
+        let existing = self
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(_, grid)| grid.read(cx).database_name() == table)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        for &index in &existing {
+            self.tables[index].update(cx, |grid, cx| {
+                grid.refresh_dataset(columns.to_vec(), rows, window, cx);
+            });
+        }
+        let focus = if let Some(&first) = existing.first() {
+            first
+        } else {
+            let tab = SessionTab {
+                title: title.to_string(),
+                table: table.to_string(),
+                columns: columns.to_vec(),
+                query: GridQuery::default(),
+                filter_column: String::new(),
+                filter_value: String::new(),
+                widths: fit_column_widths(window, columns, &[]),
+                chart_width: 340.0,
+                analytics: None,
+            };
+            self.add_table(tab, rows, None, window, cx)
+        };
+        self.reload_dataset_dashboards(table, window, cx);
+        self.save_session(cx);
+        focus
     }
 
     pub(super) fn active_import_shows_progress(&self) -> bool {
@@ -310,6 +461,37 @@ impl Workspace {
             t!("preview.delimiter"),
             delimiter_label(preview.spec.delimiter),
         );
+        let heading = if preview.update.is_some() {
+            t!("preview.update_title")
+        } else {
+            t!("preview.title")
+        };
+        let target_line = preview.update.as_ref().map(|target| {
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    t!(
+                        "preview.update_target",
+                        title = target.title,
+                        name = target.table
+                    )
+                    .to_string(),
+                )
+        });
+        let format_report = preview
+            .format
+            .as_ref()
+            .map(|format| self.render_update_format(format, cx));
+        let label = if preview.update.is_some() {
+            t!("preview.replace")
+        } else {
+            t!("app.import")
+        };
+        let incompatible = preview
+            .format
+            .as_ref()
+            .is_some_and(|format| !format.is_compatible());
         let importing = self.imports.pending == Some(id);
         div()
             .flex()
@@ -321,7 +503,7 @@ impl Workspace {
                 div()
                     .text_size(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(t!("preview.title").to_string()),
+                    .child(heading.to_string()),
             )
             .child(
                 div()
@@ -343,6 +525,8 @@ impl Workspace {
                             .child(meta),
                     ),
             )
+            .when_some(target_line, |this, line| this.child(line))
+            .when_some(format_report, |this, report| this.child(report))
             .child(
                 div()
                     .flex()
@@ -388,10 +572,13 @@ impl Workspace {
                         )
                         .child(
                             Button::new("preview-import")
-                                .label(t!("app.import").to_string())
+                                .label(label.to_string())
                                 .primary()
                                 .disabled(
-                                    self.imports.busy() || self.sql_running || self.sql_exporting,
+                                    self.imports.busy()
+                                        || self.sql_running
+                                        || self.sql_exporting
+                                        || incompatible,
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.import_preview(id, window, cx);
@@ -400,6 +587,86 @@ impl Workspace {
                     }),
             )
             .into_any_element()
+    }
+
+    fn render_update_format(
+        &self,
+        format: &ImportFormatCheck,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let added = format
+            .added
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if format.is_compatible() {
+            let mut report = div()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted.opacity(0.25))
+                .text_sm()
+                .child(t!("preview.update_ok").to_string());
+            if !format.added.is_empty() {
+                report = report.child(
+                    div()
+                        .pt_1()
+                        .text_color(cx.theme().warning)
+                        .child(t!("preview.added_columns", columns = added).to_string()),
+                );
+            }
+            return report.into_any_element();
+        }
+        let mut report = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().danger.opacity(0.5))
+            .bg(cx.theme().danger.opacity(0.1))
+            .text_sm()
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().danger)
+                    .child(t!("preview.update_mismatch").to_string()),
+            );
+        if !format.missing.is_empty() {
+            report = report.child(
+                div().child(
+                    t!(
+                        "preview.missing_columns",
+                        columns = format.missing.join(", ")
+                    )
+                    .to_string(),
+                ),
+            );
+        }
+        for change in &format.changed_types {
+            report = report.child(
+                div().child(
+                    t!(
+                        "preview.type_changed",
+                        column = change.name,
+                        from = change.from,
+                        to = change.to
+                    )
+                    .to_string(),
+                ),
+            );
+        }
+        if !format.added.is_empty() {
+            report = report.child(
+                div()
+                    .text_color(cx.theme().warning)
+                    .child(t!("preview.added_columns", columns = added).to_string()),
+            );
+        }
+        report.into_any_element()
     }
 
     fn render_import_progress(&self, cx: &mut Context<Self>) -> impl IntoElement {

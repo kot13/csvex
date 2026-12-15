@@ -14,6 +14,7 @@ default = ["bundled-duckdb"]
 bundled-duckdb = ["csvx-ui/bundled-duckdb"]
 
 [dependencies]
+csvx-ipc = { path = "../ipc" }
 csvx-mcp = { path = "../mcp" }
 csvx-ui = { path = "../ui", default-features = false }
 gpui-kit.workspace = true

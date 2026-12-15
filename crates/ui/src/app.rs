@@ -1,3 +1,4 @@
+mod dashboard_chart;
 mod dashboards_ui;
 mod import;
 mod library;
@@ -66,7 +67,7 @@ enum McpClient {
 impl McpClient {
     fn connection_command(self, executable: &Path, data_dir: &Path) -> String {
         match self {
-            Self::Codex => csvx_ipc::codex_add_command(executable, data_dir),
+            Self::Codex => csvx_ipc::codex_add_command(data_dir),
             Self::Claude => csvx_ipc::claude_add_command(executable, data_dir),
             Self::Dsh => csvx_ipc::dsh_patch(executable, data_dir),
         }
@@ -316,6 +317,7 @@ pub struct Workspace {
     rename_dataset: Option<library::RenameDatasetDialog>,
     new_sql_widget: Option<dashboards_ui::NewSqlWidgetDialog>,
     edit_widget: Option<dashboards_ui::EditWidgetDialog>,
+    chart_settings: Option<dashboards_ui::ChartSettingsDialog>,
     dashboard_notice: Option<String>,
     save_view: Option<views_ui::SaveViewDialog>,
     view_notice: Option<String>,
@@ -557,6 +559,7 @@ impl Workspace {
             rename_dataset: None,
             new_sql_widget: None,
             edit_widget: None,
+            chart_settings: None,
             dashboard_notice: None,
             save_view: None,
             view_notice: None,
@@ -778,6 +781,15 @@ impl Workspace {
                     return;
                 }
                 this.save_grid_view(grid, false, window, cx);
+            }
+            TableChanged::UpdateFile => {
+                let grid = grid.read(cx);
+                if grid.result_table.is_some() {
+                    return;
+                }
+                let table = grid.database_name().to_string();
+                let title = grid.title.clone();
+                this.open_update_file(table, title, window, cx);
             }
             TableChanged::Section => {
                 this.pin_target = None;
@@ -1345,8 +1357,22 @@ impl Workspace {
         let clipboard = self
             .mcp_client
             .connection_clipboard(&command, &rust_i18n::locale());
+        let codex_launcher_ready = matches!(
+            self.mcp_status,
+            McpStatus::Running {
+                codex_launcher_error: None,
+                ..
+            }
+        );
         let hint = match self.mcp_client {
-            McpClient::Codex => t!("settings.mcp.hint.codex"),
+            McpClient::Codex => match &self.mcp_status {
+                McpStatus::Running {
+                    codex_launcher_error: Some(message),
+                    ..
+                } => t!("settings.mcp.hint.codex_launcher_error", message = message),
+                McpStatus::Running { .. } => t!("settings.mcp.hint.codex"),
+                _ => t!("settings.mcp.hint.codex_start"),
+            },
             McpClient::Claude => t!("settings.mcp.hint.claude"),
             McpClient::Dsh => t!("settings.mcp.hint.dsh"),
         };
@@ -1497,13 +1523,16 @@ impl Workspace {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(self.mcp_copy_button(
-                        "settings-mcp-copy",
-                        McpCopy::Connection,
-                        copy_label.to_string(),
-                        clipboard,
-                        cx,
-                    ))
+                    .child(
+                        self.mcp_copy_button(
+                            "settings-mcp-copy",
+                            McpCopy::Connection,
+                            copy_label.to_string(),
+                            clipboard,
+                            cx,
+                        )
+                        .disabled(self.mcp_client == McpClient::Codex && !codex_launcher_ready),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2120,6 +2149,11 @@ impl Render for Workspace {
         } else {
             self.render_edit_widget(cx)
         };
+        let chart_settings = if presenting {
+            None
+        } else {
+            self.render_chart_settings(cx)
+        };
         let dashboard_notice = if presenting {
             None
         } else {
@@ -2159,6 +2193,7 @@ impl Render for Workspace {
             .when_some(rename_dashboard, |this, bar| this.child(bar))
             .when_some(rename_dataset, |this, bar| this.child(bar))
             .when_some(edit_widget, |this, bar| this.child(bar))
+            .when_some(chart_settings, |this, bar| this.child(bar))
             .when_some(dashboard_notice, |this, notice| this.child(notice))
             .when_some(self.render_save_view(cx), |this, bar| this.child(bar))
             .when_some(self.render_view_notice(cx), |this, notice| {
@@ -2311,7 +2346,19 @@ mod tests {
                 assert!(text.starts_with(opening));
                 assert!(text.contains(&format!("{cli} mcp get csv-explorer")));
                 assert!(command.starts_with(&format!("{cli} mcp add ")));
-                assert!(command.contains("CSVX_DATA_DIR='/tmp/csvx data'"));
+                match client {
+                    McpClient::Codex => {
+                        assert!(command.ends_with("'/tmp/csvx data/mcp/csv-explorer-mcp'"));
+                        assert!(text.contains(match locale {
+                            "en" => "update its registration",
+                            _ => "обнови регистрацию",
+                        }));
+                    }
+                    McpClient::Claude => {
+                        assert!(command.contains("CSVX_DATA_DIR='/tmp/csvx data'"))
+                    }
+                    McpClient::Dsh => unreachable!(),
+                }
                 assert!(text.ends_with(&format!("\n\n```sh\n{command}\n```")));
             }
 
@@ -2319,6 +2366,34 @@ mod tests {
             assert!(yaml.contains("\n- insert:"));
             assert_eq!(McpClient::Dsh.connection_clipboard(&yaml, locale), yaml);
         }
+    }
+
+    #[test]
+    fn codex_launcher_status_is_localized() {
+        assert_eq!(
+            t!("settings.mcp.hint.codex_start", locale = "en"),
+            "Turn on MCP in this instance to prepare the Codex launcher."
+        );
+        assert_eq!(
+            t!("settings.mcp.hint.codex_start", locale = "ru"),
+            "Включите MCP в этом экземпляре, чтобы подготовить запуск для Codex."
+        );
+        assert!(
+            t!(
+                "settings.mcp.hint.codex_launcher_error",
+                locale = "en",
+                message = "test error"
+            )
+            .contains("Could not prepare the Codex launcher: test error")
+        );
+        assert!(
+            t!(
+                "settings.mcp.hint.codex_launcher_error",
+                locale = "ru",
+                message = "test error"
+            )
+            .contains("Не удалось подготовить запуск для Codex: test error")
+        );
     }
 
     #[test]
@@ -2389,6 +2464,7 @@ mod tests {
             "library.delete_sql",
             "library.confirm_delete_sql",
             "library.delete_sql_detail",
+            "library.update",
             "library.rename",
             "library.rename_name",
             "library.rename_hint",
@@ -2398,6 +2474,18 @@ mod tests {
             "views.title",
             "views.save",
             "views.columns_hint",
+            "table.update_file",
+            "table.update_file_hint",
+            "preview.update_title",
+            "preview.update_picker",
+            "preview.update_target",
+            "preview.update_ok",
+            "preview.update_mismatch",
+            "preview.missing_columns",
+            "preview.type_changed",
+            "preview.added_columns",
+            "preview.replace",
+            "preview.update_failed",
             "dashboards.title",
             "dashboards.new",
             "dashboards.add_widget",
@@ -2416,6 +2504,21 @@ mod tests {
             "dashboards.sql_widget_no_columns",
             "dashboards.sql_metric",
             "dashboards.sql_chart",
+            "dashboards.chart_settings",
+            "dashboards.chart_horizontal",
+            "dashboards.chart_vertical",
+            "dashboards.chart_stacked_percent",
+            "dashboards.chart_line",
+            "dashboards.chart_pie",
+            "dashboards.chart_limit",
+            "dashboards.chart_limit_invalid",
+            "dashboards.chart_extra_series",
+            "dashboards.chart_extra_segments",
+            "dashboards.chart_series_unavailable",
+            "dashboards.chart_series_none",
+            "dashboards.chart_truncated",
+            "dashboards.error.pie_negative",
+            "dashboards.error.stacked_negative",
             "settings.mcp.allow_write_dashboards",
         ] {
             let en = t!(key, locale = "en");

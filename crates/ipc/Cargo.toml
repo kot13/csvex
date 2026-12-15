@@ -13,3 +13,4 @@ thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+tempfile.workspace = true

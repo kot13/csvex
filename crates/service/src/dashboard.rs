@@ -1,7 +1,7 @@
 //! Saved dashboard configuration and bounded widget execution.
 //!
 //! Dashboards describe one saved dataset and a small grid of metric cards and
-//! horizontal bar charts. Widgets pin an analysis, link to a saved view, or run
+//! configurable charts. Widgets pin an analysis, link to a saved view, or run
 //! their own read-only SQL; execution reuses the same filter, column and
 //! analysis rules as the UI and never registers results in the shared Result
 //! Store.
@@ -21,10 +21,70 @@ use crate::{QueryService, ServiceError};
 
 /// Maximum widgets in one dashboard. The grid and refresh cost stay bounded.
 pub const MAX_DASHBOARD_WIDGETS: usize = 12;
-/// A chart shows at most 12 bars; one extra row tells the UI more groups exist.
-pub const MAX_DASHBOARD_CHART_POINTS: u32 = 13;
+pub const DEFAULT_DASHBOARD_CHART_POINTS: u32 = 12;
+pub const MAX_DASHBOARD_CHART_POINTS: u32 = 100;
+pub const MAX_DASHBOARD_CHART_SERIES: usize = 5;
 /// SQL widgets materialize at most this many rows before reading a card.
 pub const MAX_WIDGET_SQL_ROWS: u64 = 1_000;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardChartKind {
+    #[default]
+    HorizontalBar,
+    VerticalBar,
+    StackedPercent,
+    Line,
+    Pie,
+}
+
+impl DashboardChartKind {
+    pub fn supports_multiple_series(self) -> bool {
+        matches!(self, Self::Line | Self::StackedPercent)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardChart {
+    pub kind: DashboardChartKind,
+    pub limit: u32,
+    /// Extra numeric SQL columns or aggregate aliases, after the primary value.
+    pub extra_series: Vec<String>,
+}
+
+impl Default for DashboardChart {
+    fn default() -> Self {
+        Self {
+            kind: DashboardChartKind::default(),
+            limit: DEFAULT_DASHBOARD_CHART_POINTS,
+            extra_series: Vec::new(),
+        }
+    }
+}
+
+impl DashboardChart {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn point_limit(&self) -> u32 {
+        self.limit.clamp(1, MAX_DASHBOARD_CHART_POINTS)
+    }
+
+    fn series<'a>(&'a self, primary: &'a str) -> impl Iterator<Item = &'a str> {
+        std::iter::once(primary).chain(
+            self.extra_series
+                .iter()
+                .take(if self.kind.supports_multiple_series() {
+                    MAX_DASHBOARD_CHART_SERIES - 1
+                } else {
+                    0
+                })
+                .map(String::as_str),
+        )
+    }
+}
 
 fn default_columns() -> u8 {
     2
@@ -128,6 +188,7 @@ impl Dashboard {
                     column: widget.column.clone(),
                     label: widget.label.clone(),
                     value: widget.value.clone(),
+                    chart: widget.chart.clone(),
                     layout: widget.layout,
                 })
                 .collect(),
@@ -160,6 +221,8 @@ pub struct DashboardWidget {
     /// Chart value column for a SQL widget.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub value: String,
+    #[serde(default, skip_serializing_if = "DashboardChart::is_default")]
+    pub chart: DashboardChart,
     /// Saved grid placement. Missing on old dashboards: the UI lays the cards
     /// out in their list order until the user arranges them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +266,8 @@ pub struct DashboardWidgetDetails {
     pub label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub value: String,
+    #[serde(default, skip_serializing_if = "DashboardChart::is_default")]
+    pub chart: DashboardChart,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<DashboardWidgetLayout>,
 }
@@ -246,6 +311,8 @@ pub struct DashboardWidgetInput {
     #[serde(default)]
     pub value: Option<String>,
     #[serde(default)]
+    pub chart: DashboardChart,
+    #[serde(default)]
     pub layout: Option<DashboardWidgetLayout>,
 }
 
@@ -265,6 +332,7 @@ impl DashboardWidgetInput {
             column: self.column.unwrap_or_default(),
             label: self.label.unwrap_or_default(),
             value: self.value.unwrap_or_default(),
+            chart: self.chart,
             layout: self.layout,
         }
     }
@@ -354,6 +422,10 @@ pub enum DashboardWidgetData {
         measure: String,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         points: Vec<DashboardPoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<DashboardSeriesData>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stacked: Option<DashboardSeriesData>,
         shown: usize,
         truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -368,6 +440,19 @@ pub struct DashboardPoint {
     /// Full grouping value used by the tooltip.
     pub full: String,
     pub value: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardSeriesData {
+    pub series: Vec<String>,
+    pub points: Vec<DashboardSeriesPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardSeriesPoint {
+    pub label: String,
+    pub full: String,
+    pub values: Vec<Option<f64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,17 +655,17 @@ impl QueryService {
                     .iter()
                     .position(|entry| entry.name.eq_ignore_ascii_case(label))
                     .ok_or_else(|| missing(label))?;
-                let value_index = info
-                    .columns
-                    .iter()
-                    .position(|entry| entry.name.eq_ignore_ascii_case(value))
-                    .ok_or_else(|| missing(value))?;
-                if !numeric_type(&info.columns[value_index].duck_type) {
-                    return Err(WidgetFailure::new(
-                        "invalid_source",
-                        "The SQL chart value column is not numeric.",
-                    ));
-                }
+                let values = widget
+                    .chart
+                    .series(value)
+                    .map(|name| {
+                        info.columns
+                            .iter()
+                            .position(|entry| entry.name.eq_ignore_ascii_case(name))
+                            .ok_or_else(|| missing(name))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                check_chart_values(&info.columns, &values)?;
                 let page = self
                     .engine()
                     .page_query(
@@ -588,23 +673,17 @@ impl QueryService {
                         info.columns.clone(),
                         source,
                         0,
-                        MAX_DASHBOARD_CHART_POINTS,
+                        widget.chart.point_limit() + 1,
                     )
                     .await
                     .map_err(|error| WidgetFailure::from_service(error.into()))?;
-                let points = direct_chart_points(&page.rows, label_index, value_index, 12);
-                let truncated = page.rows.len() > 12;
-                Ok(DashboardWidgetData::Chart {
-                    widget_id: widget.widget_id.clone(),
+                widget.chart_data(
+                    &info.columns,
+                    &page.rows,
+                    label_index..label_index + 1,
+                    &values,
                     filters,
-                    title: widget.title.clone(),
-                    view_id: String::new(),
-                    measure: widget.measure.clone(),
-                    shown: points.len(),
-                    points,
-                    truncated,
-                    error: None,
-                })
+                )
             }
         };
         drop(table);
@@ -787,39 +866,22 @@ impl QueryService {
                         "The chart has no selected measure.",
                     ));
                 }
-                let aggregate_index = measure_index(&analytics, &widget.measure)?;
                 let group_count = analytics.group_by.len();
-                let value_index = group_count + aggregate_index;
+                let values = widget
+                    .chart
+                    .series(&widget.measure)
+                    .map(|name| measure_index(&analytics, name).map(|index| group_count + index))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let mut analytics = analytics;
                 analytics.source = analysis_source(&source);
-                let limit = analytics.limit().min(MAX_DASHBOARD_CHART_POINTS);
+                let limit = analytics.limit().min(widget.chart.point_limit() + 1);
                 analytics.limit = Some(limit);
                 let (columns, rows) = self
                     .materialize_rows(&dashboard.dataset_id, dataset_columns, &analytics, limit)
                     .await
                     .map_err(WidgetFailure::from_service)?;
-                if !columns
-                    .get(value_index)
-                    .is_some_and(|column| numeric_type(&column.duck_type))
-                {
-                    return Err(WidgetFailure::new(
-                        "invalid_source",
-                        "The chart measure is not numeric.",
-                    ));
-                }
-                let points = chart_points(&columns, &rows, group_count, value_index, 12);
-                let truncated = rows.len() > 12;
-                Ok(DashboardWidgetData::Chart {
-                    widget_id: widget.widget_id.clone(),
-                    filters,
-                    title: widget.title.clone(),
-                    view_id: widget.view_id.clone(),
-                    measure: widget.measure.clone(),
-                    shown: points.len(),
-                    points,
-                    truncated,
-                    error: None,
-                })
+                check_chart_values(&columns, &values)?;
+                widget.chart_data(&columns, &rows, 0..group_count, &values, filters)
             }
         }
     }
@@ -900,6 +962,8 @@ fn error_widget(widget: &DashboardWidgetDetails, failure: WidgetFailure) -> Dash
             view_id: widget.view_id.clone(),
             measure: widget.measure.clone(),
             points: Vec::new(),
+            line: None,
+            stacked: None,
             shown: 0,
             truncated: false,
             error,
@@ -925,48 +989,156 @@ fn normalize_widget_sql(sql: &str) -> Result<String, ServiceError> {
     Ok(trimmed.to_string())
 }
 
-fn direct_chart_points(
-    rows: &[Vec<Option<String>>],
-    label_index: usize,
-    value_index: usize,
-    max_points: usize,
-) -> Vec<DashboardPoint> {
-    let mut points = rows
-        .iter()
-        .filter_map(|row| {
-            let value = row.get(value_index)?.as_deref()?.parse::<f64>().ok()?;
-            if !value.is_finite() {
-                return None;
+fn check_chart_values(columns: &[ColumnSpec], indices: &[usize]) -> Result<(), WidgetFailure> {
+    for &index in indices {
+        if !columns
+            .get(index)
+            .is_some_and(|c| numeric_type(&c.duck_type))
+        {
+            return Err(WidgetFailure::new(
+                "invalid_source",
+                "Chart values must be numeric.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl DashboardWidgetDetails {
+    fn chart_data(
+        &self,
+        columns: &[ColumnSpec],
+        rows: &[Vec<Option<String>>],
+        labels: std::ops::Range<usize>,
+        values: &[usize],
+        filters: WidgetFilters,
+    ) -> Result<DashboardWidgetData, WidgetFailure> {
+        let limit = self.chart.point_limit() as usize;
+        let categories = chart_rows(
+            rows,
+            labels,
+            values,
+            limit,
+            self.chart.kind.supports_multiple_series(),
+        );
+        let mut points = primary_points(&categories);
+        if self.chart.kind == DashboardChartKind::Pie {
+            if points.iter().any(|point| point.value < 0.0) {
+                return Err(WidgetFailure::new(
+                    "pie_negative",
+                    "Pie charts require non-negative values.",
+                ));
             }
-            let full = match row.get(label_index).and_then(Option::as_deref) {
-                Some("") => String::new(),
-                Some(value) => value.to_string(),
-                None => "NULL".to_string(),
-            };
-            let label = shortened_label(&full);
-            Some(DashboardPoint { label, full, value })
+            points.retain(|point| point.value > 0.0);
+        }
+        if self.chart.kind == DashboardChartKind::StackedPercent
+            && categories
+                .iter()
+                .flat_map(|point| point.values.iter().flatten())
+                .any(|&value| value < 0.)
+        {
+            return Err(WidgetFailure::new(
+                "stacked_negative",
+                "100% stacked charts require non-negative values.",
+            ));
+        }
+        let shown = if self.chart.kind.supports_multiple_series() {
+            categories.len()
+        } else {
+            points.len()
+        };
+        let series = || DashboardSeriesData {
+            series: values
+                .iter()
+                .map(|&index| columns[index].name.clone())
+                .collect(),
+            points: categories,
+        };
+        let (line, stacked) = match self.chart.kind {
+            DashboardChartKind::Line => (Some(series()), None),
+            DashboardChartKind::StackedPercent => (None, Some(series())),
+            _ => (None, None),
+        };
+        Ok(DashboardWidgetData::Chart {
+            widget_id: self.widget_id.clone(),
+            filters,
+            title: self.title.clone(),
+            view_id: self.view_id.clone(),
+            measure: self.measure.clone(),
+            shown,
+            points,
+            line,
+            stacked,
+            truncated: rows.len() > limit,
+            error: None,
         })
-        .take(max_points)
-        .collect::<Vec<_>>();
-    make_labels_unique(&mut points);
+    }
+}
+
+fn chart_rows(
+    rows: &[Vec<Option<String>>],
+    labels: std::ops::Range<usize>,
+    values: &[usize],
+    limit: usize,
+    keep_gaps: bool,
+) -> Vec<DashboardSeriesPoint> {
+    let mut seen = std::collections::HashSet::new();
+    let mut points = Vec::new();
+    let mut has_values = false;
+    for row in rows.iter().take(limit) {
+        let values = values
+            .iter()
+            .map(|&index| {
+                row.get(index)?
+                    .as_deref()?
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+            })
+            .collect::<Vec<_>>();
+        let has_value = values.iter().any(Option::is_some);
+        has_values |= has_value;
+        if !keep_gaps && !has_value {
+            continue;
+        }
+        let full = labels
+            .clone()
+            .map(|index| row.get(index).and_then(Option::as_deref).unwrap_or("NULL"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let base = if full.chars().count() > 24 {
+            format!("{}…", full.chars().take(23).collect::<String>())
+        } else {
+            full.clone()
+        };
+        let mut label = base.clone();
+        let mut suffix = points.len() + 1;
+        while !seen.insert(label.clone()) {
+            label = format!("{base} #{suffix}");
+            suffix += 1;
+        }
+        points.push(DashboardSeriesPoint {
+            label,
+            full,
+            values,
+        });
+    }
+    if !has_values {
+        points.clear();
+    }
     points
 }
 
-fn shortened_label(full: &str) -> String {
-    if full.chars().count() > 24 {
-        format!("{}…", full.chars().take(23).collect::<String>())
-    } else {
-        full.to_string()
-    }
-}
-
-fn make_labels_unique(points: &mut [DashboardPoint]) {
-    let mut seen = std::collections::HashSet::new();
-    for (index, point) in points.iter_mut().enumerate() {
-        if !seen.insert(point.label.clone()) {
-            point.label = format!("{} #{}", point.label, index + 1);
-        }
-    }
+fn primary_points(rows: &[DashboardSeriesPoint]) -> Vec<DashboardPoint> {
+    rows.iter()
+        .filter_map(|row| {
+            Some(DashboardPoint {
+                label: row.label.clone(),
+                full: row.full.clone(),
+                value: row.values.first().copied().flatten()?,
+            })
+        })
+        .collect()
 }
 
 fn measure_index(analytics: &AnalyticsQuery, measure: &str) -> Result<usize, WidgetFailure> {
@@ -986,7 +1158,7 @@ fn measure_index(analytics: &AnalyticsQuery, measure: &str) -> Result<usize, Wid
 ///
 /// Labels are joined with `·`, `NULL` and empty text stay visible, long labels
 /// are shortened and duplicate shortened labels get a suffix. Non-numeric
-/// values are skipped. The extra 13th row only sets `truncated` in the caller.
+/// values are skipped. Any extra row only sets `truncated` in the caller.
 pub fn chart_points(
     columns: &[ColumnSpec],
     rows: &[Vec<Option<String>>],
@@ -997,37 +1169,13 @@ pub fn chart_points(
     if rows.is_empty() || group_count == 0 || value_index >= columns.len() {
         return Vec::new();
     }
-    let mut points = rows
-        .iter()
-        .filter_map(|row| {
-            let value = row.get(value_index)?.as_deref()?.parse::<f64>().ok()?;
-            if !value.is_finite() {
-                return None;
-            }
-            let full = (0..group_count)
-                .map(|index| match row.get(index).and_then(Option::as_deref) {
-                    Some("") => String::new(),
-                    Some(value) => value.to_string(),
-                    None => "NULL".to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let label = if full.chars().count() > 24 {
-                format!("{}…", full.chars().take(23).collect::<String>())
-            } else {
-                full.clone()
-            };
-            Some(DashboardPoint { label, full, value })
-        })
-        .take(max_points)
-        .collect::<Vec<_>>();
-    let mut seen = std::collections::HashSet::new();
-    for (index, point) in points.iter_mut().enumerate() {
-        if !seen.insert(point.label.clone()) {
-            point.label = format!("{} #{}", point.label, index + 1);
-        }
-    }
-    points
+    primary_points(&chart_rows(
+        rows,
+        0..group_count,
+        &[value_index],
+        max_points,
+        false,
+    ))
 }
 
 #[cfg(test)]
@@ -1065,6 +1213,7 @@ mod tests {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                chart: DashboardChart::default(),
                 layout: Some(DashboardWidgetLayout {
                     col: 1,
                     row: 2,

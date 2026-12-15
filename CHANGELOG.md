@@ -2,6 +2,47 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-15
+
+### Added
+
+- Configurable dashboard charts: horizontal bars, vertical columns, 100%
+  stacked columns, line charts with up to five series, and pie charts. Each
+  chart card stores its kind, a 1–100 category limit (default 12) and up to
+  four extra numeric series for line and stacked charts; **Chart settings**
+  edits them in the app, and dashboard MCP tools and `dashboards.json` expose
+  the same configuration.
+- Saved datasets can be updated from a new CSV file without changing the
+  dataset name, title, descriptions, saved views or dashboards. The preview
+  compares the file schema with the dataset, reports missing columns, changed
+  types and added columns, and blocks incompatible replacements. A successful
+  replacement is atomic, refreshes open dataset tabs and open dashboards, and
+  rolls back on read or conversion errors.
+- MCP connection failures now distinguish a missing socket, permission denial,
+  refused connection, connect or handshake timeouts, and protocol mismatch
+  through `error.reason`, with a focused hint for each cause.
+- Codex MCP registration uses a workspace launcher at
+  `<data_dir>/mcp/csv-explorer-mcp`. It keeps the workspace `CSVX_DATA_DIR`,
+  survives build path changes, and is refreshed when the app owns the MCP
+  socket; settings show when the launcher is ready, and the copied prompt
+  updates an existing registration.
+
+### Changed
+
+- Launching a second CSV Explorer GUI process for the same data directory now
+  exits before opening DuckDB instead of falling back to a temporary in-memory
+  workspace that could not see the saved datasets.
+- Relative `CSVX_DATA_DIR` paths are resolved to absolute paths so the GUI and
+  MCP process agree on the workspace.
+
+### Fixed
+
+- Pie charts on dashboards now grow with the available card area instead of
+  stopping at a fixed 240 px height, while staying within the card width.
+- Vertical bar charts now thin their band labels according to the available
+  chart width and label length, so long category names no longer overlap on the
+  x axis.
+
 ## [0.4.1] - 2026-12-14
 
 ### Added

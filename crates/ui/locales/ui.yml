@@ -153,6 +153,9 @@ library:
   delete_detail:
     en: "Dataset %{name} will be removed from the workspace and its tabs will close. The source CSV is stored separately."
     ru: "Датасет %{name} будет удалён из рабочего пространства, а его вкладки закроются. Исходный CSV хранится отдельно."
+  update:
+    en: Update file…
+    ru: Обновить файл…
   rename:
     en: Rename dataset
     ru: Переименовать датасет
@@ -209,6 +212,36 @@ preview:
   sampled:
     en: Large file — types were detected from a sample. Import will fail clearly if later rows do not match.
     ru: Большой файл — типы определены по выборке. Если дальше встретятся другие значения, импорт явно сообщит об ошибке.
+  update_title:
+    en: Update dataset
+    ru: Обновление датасета
+  update_picker:
+    en: Choose a new CSV for the dataset
+    ru: Выберите новый CSV для датасета
+  update_target:
+    en: "Dataset: %{title} (%{name})"
+    ru: "Датасет: %{title} (%{name})"
+  update_ok:
+    en: The file format matches the dataset. Dashboards, views and descriptions will stay attached.
+    ru: Формат файла совпадает с датасетом. Дашборды, представления и описания останутся привязаны.
+  update_mismatch:
+    en: The file does not match the dataset format. Nothing has been replaced.
+    ru: Файл не соответствует формату датасета. Данные не заменены.
+  missing_columns:
+    en: "Missing columns: %{columns}"
+    ru: "Не хватает колонок: %{columns}"
+  type_changed:
+    en: "Column type changed: %{column} (%{from} → %{to})"
+    ru: "Тип колонки изменился: %{column} (%{from} → %{to})"
+  added_columns:
+    en: "New columns will be added: %{columns}"
+    ru: "Будут добавлены новые колонки: %{columns}"
+  replace:
+    en: Replace data
+    ru: Заменить данные
+  update_failed:
+    en: "Could not update the dataset; its data was not changed: %{message}"
+    ru: "Не удалось обновить датасет; его данные не изменились: %{message}"
 
 table:
   section_table:
@@ -253,6 +286,12 @@ table:
   open_tab:
     en: Open in new tab
     ru: Открыть в новой вкладке
+  update_file:
+    en: Update file…
+    ru: Обновить файл…
+  update_file_hint:
+    en: Replace the dataset data with a new CSV file while keeping dashboards, views and descriptions
+    ru: Заменить данные датасета новым CSV, сохранив дашборды, представления и описания
   loading:
     en: Loading…
     ru: Загрузка…
@@ -721,6 +760,12 @@ settings:
       codex:
         en: Paste the copied prompt into a local Codex chat and send it.
         ru: Вставьте скопированный запрос в локальный чат Codex и отправьте.
+      codex_start:
+        en: Turn on MCP in this instance to prepare the Codex launcher.
+        ru: Включите MCP в этом экземпляре, чтобы подготовить запуск для Codex.
+      codex_launcher_error:
+        en: "Could not prepare the Codex launcher: %{message}"
+        ru: "Не удалось подготовить запуск для Codex: %{message}"
       claude:
         en: Paste the copied prompt into a local Claude Code session and send it.
         ru: Вставьте скопированный запрос в локальную сессию Claude Code и отправьте.
@@ -733,11 +778,13 @@ settings:
     prompt:
       codex:
         en: >-
-          Connect CSV Explorer as a local MCP server named csv-explorer. Run the command below and verify registration with
-          codex mcp get csv-explorer. If codex is missing from PATH, use the CLI bundled with the installed ChatGPT app
+          Connect CSV Explorer as a local MCP server named csv-explorer. Run the command below to add the server or update its
+          registration to use the workspace launcher. Verify the command with codex mcp get csv-explorer. If codex is missing
+          from PATH, use the CLI bundled with the installed ChatGPT app
           if available. Tell me if I need to restart Codex to activate the server.
         ru: >-
-          Подключи CSV Explorer как локальный MCP-сервер csv-explorer. Выполни команду ниже и проверь регистрацию через
+          Подключи CSV Explorer как локальный MCP-сервер csv-explorer. Выполни команду ниже. Если сервер уже подключён,
+          обнови регистрацию, чтобы использовать команду запуска из рабочей области. Проверь команду через
           codex mcp get csv-explorer. Если codex не найден в PATH, используй CLI из установленного приложения ChatGPT,
           если он доступен. Скажи, нужен ли перезапуск Codex для активации сервера.
       claude:
@@ -995,8 +1042,44 @@ dashboards:
     en: No data
     ru: Нет данных
   chart_truncated:
-    en: Showing the first 12 groups
-    ru: Показаны первые 12 групп
+    en: "Limited to the first %{limit} categories"
+    ru: "Взяты первые %{limit} категорий"
+  chart_settings:
+    en: Chart settings
+    ru: Настройки графика
+  chart_horizontal:
+    en: Horizontal bars
+    ru: Горизонтальные полосы
+  chart_vertical:
+    en: Columns
+    ru: Вертикальные столбцы
+  chart_stacked_percent:
+    en: 100% stacked columns
+    ru: Столбцы с накоплением (100%)
+  chart_line:
+    en: Lines
+    ru: Линии
+  chart_pie:
+    en: Pie
+    ru: Круговая
+  chart_limit:
+    en: Category limit
+    ru: Лимит категорий
+  chart_limit_invalid:
+    en: "Enter a whole number from 1 to %{limit}."
+    ru: "Введите целое число от 1 до %{limit}."
+  chart_extra_series:
+    en: Additional lines
+    ru: Дополнительные линии
+  chart_extra_segments:
+    en: Additional segments
+    ru: Дополнительные сегменты
+  chart_series_unavailable:
+    en: Could not read the SQL result columns.
+    ru: Не удалось прочитать колонки результата SQL.
+  chart_series_none:
+    en: No other numeric series available.
+    ru: Других числовых рядов нет.
   updated_at:
     en: "Updated at %{time}"
     ru: "Обновлено в %{time}"
@@ -1116,6 +1199,12 @@ dashboards:
     en: "Filter columns were not found in the dataset: %{columns}"
     ru: "Колонки фильтра не найдены в датасете: %{columns}"
   error:
+    pie_negative:
+      en: Pie charts require non-negative values.
+      ru: Для круговой диаграммы нужны неотрицательные значения.
+    stacked_negative:
+      en: 100% stacked charts require non-negative values.
+      ru: Для столбцов с накоплением нужны неотрицательные значения.
     view_not_found:
       en: The source view was deleted.
       ru: Исходное представление удалено.

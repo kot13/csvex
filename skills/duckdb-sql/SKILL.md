@@ -30,6 +30,10 @@ description: Group or aggregate CSV Explorer data, find or rerun a saved view or
   use `column` for a metric or `label` and `value` for a chart. Shared filters
   apply to matching output columns after SQL runs. Check each widget's
   `applied_filters` and `ignored_filters` before comparing values.
+  Chart widgets store `chart.kind`, `chart.limit`, and `chart.extra_series`;
+  read them with `get_dashboard` and replace them through `add_widgets` or
+  `update_widgets` when the user asks to change the chart type, category limit,
+  or additional series.
 - Use `get_active_dashboard` for the current dashboard. Preview create or edit
   arguments with `validate_dashboard` before writing. Use `open_dashboard`
   to show a saved dashboard. To copy it use `duplicate_dashboard` with a

@@ -15,6 +15,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const SOCKET_DIR: &str = "run";
 pub const SOCKET_NAME: &str = "mcp.sock";
+const INSTANCE_LOCK_NAME: &str = "instance.lock";
 /// macOS `sockaddr_un.sun_path` is 104 bytes including the terminating NUL.
 const MAX_SOCKET_PATH: usize = 100;
 
@@ -203,7 +204,8 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<
 /// The data directory shared by the GUI and the MCP process.
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("CSVX_DATA_DIR") {
-        return PathBuf::from(dir);
+        let dir = PathBuf::from(dir);
+        return std::path::absolute(&dir).unwrap_or(dir);
     }
     default_data_dir()
 }
@@ -240,14 +242,64 @@ pub fn socket_dir(endpoint: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Creates the socket directory with owner-only permissions.
-pub fn ensure_socket_dir(dir: &Path) -> io::Result<()> {
+/// An exclusive lock for one workspace data directory.
+///
+/// The lock is held for as long as this value is alive. The operating system
+/// releases it automatically if the process exits or crashes.
+pub struct InstanceLock {
+    _file: std::fs::File,
+}
+
+/// Tries to become the only running app instance for a workspace.
+///
+/// Returns `Ok(None)` when another process already owns the workspace, and
+/// `Ok(Some(lock))` after acquiring the lock. The lock file lives under `run/`
+/// and carries the owner PID for diagnostics.
+pub fn acquire_instance_lock(data_dir: &Path) -> io::Result<Option<InstanceLock>> {
+    let directory = data_dir.join(SOCKET_DIR);
+    ensure_private_dir(&directory)?;
+    let path = directory.join(INSTANCE_LOCK_NAME);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        loop {
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if result == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    }
+
+    let _ = file.set_len(0);
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Ok(Some(InstanceLock { _file: file }))
+}
+
+/// Creates an IPC directory with owner-only permissions.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let metadata = std::fs::symlink_metadata(dir)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "socket directory is not a directory",
+            "IPC directory is not a real directory",
         ));
     }
     #[cfg(unix)]
@@ -256,7 +308,7 @@ pub fn ensure_socket_dir(dir: &Path) -> io::Result<()> {
         if metadata.uid() != current_uid() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "socket directory is owned by another user",
+                "IPC directory is owned by another user",
             ));
         }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
@@ -281,12 +333,54 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-pub fn codex_add_command(executable: &Path, data_dir: &Path) -> String {
+fn codex_launcher_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("mcp").join("csv-explorer-mcp")
+}
+
+pub fn codex_add_command(data_dir: &Path) -> String {
     format!(
-        "codex mcp add csv-explorer -- {}{} mcp",
-        env_prefix(data_dir),
-        shell_quote(&executable.to_string_lossy())
+        "codex mcp add csv-explorer -- {}",
+        shell_quote(&codex_launcher_path(data_dir).to_string_lossy())
     )
+}
+
+/// Refreshes the workspace's launcher once this app owns the MCP socket.
+#[cfg(unix)]
+pub fn install_codex_launcher(executable: &Path, data_dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = std::path::absolute(data_dir)?;
+    let executable = std::path::absolute(executable)?;
+    let path = codex_launcher_path(&data_dir);
+    let directory = data_dir.join("mcp");
+    let (Some(data_dir), Some(executable)) = (data_dir.to_str(), executable.to_str()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Codex launcher requires UTF-8 paths",
+        ));
+    };
+    ensure_private_dir(&directory)?;
+    let mut launcher = tempfile::NamedTempFile::new_in(&directory)?;
+    let data_dir = shell_quote(data_dir);
+    let executable = shell_quote(executable);
+    write!(
+        launcher,
+        r#"#!/bin/sh
+export CSVX_DATA_DIR={data_dir}
+csvx_executable={executable}
+if [ ! -e "$csvx_executable" ]; then
+    printf 'CSV Explorer MCP executable is missing: %s\n' "$csvx_executable" >&2
+    printf 'Start the current CSV Explorer build with MCP enabled to refresh this launcher.\n' >&2
+    exit 127
+fi
+exec "$csvx_executable" mcp
+"#
+    )?;
+    launcher
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    launcher.persist(path)?;
+    Ok(())
 }
 
 pub fn claude_add_command(executable: &Path, data_dir: &Path) -> String {
@@ -416,6 +510,36 @@ mod tests {
     }
 
     #[test]
+    fn instance_lock_allows_one_app_per_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = acquire_instance_lock(dir.path())
+            .expect("lock")
+            .expect("first instance");
+        assert!(
+            acquire_instance_lock(dir.path()).expect("lock").is_none(),
+            "a second instance must not acquire the same workspace"
+        );
+        let contents =
+            std::fs::read_to_string(dir.path().join(SOCKET_DIR).join(INSTANCE_LOCK_NAME))
+                .expect("lock file");
+        assert_eq!(contents.trim(), std::process::id().to_string());
+
+        let other = tempfile::tempdir().expect("other tempdir");
+        assert!(
+            acquire_instance_lock(other.path())
+                .expect("other lock")
+                .is_some(),
+            "another workspace keeps its own lock"
+        );
+
+        drop(first);
+        assert!(
+            acquire_instance_lock(dir.path()).expect("lock").is_some(),
+            "the lock is released with the previous instance"
+        );
+    }
+
+    #[test]
     fn dsh_patch_contains_command_and_custom_data_dir() {
         let exe = Path::new("/Applications/Team's CSV Explorer.app/Contents/MacOS/csv-explorer");
         let patch = dsh_patch(exe, Path::new("/tmp/\"team\" data"));
@@ -428,18 +552,22 @@ mod tests {
     }
 
     #[test]
-    fn commands_use_the_current_executable() {
-        let exe = Path::new("/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer");
-        let default = default_data_dir();
-        let codex = codex_add_command(exe, &default);
-        assert!(codex.contains("codex mcp add csv-explorer -- "));
-        assert!(codex.contains("'/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer' mcp"));
-        assert!(!codex.contains("CSVX_DATA_DIR"));
+    fn codex_command_uses_the_workspace_launcher() {
+        let data_dir = Path::new("/tmp/csvx data");
+        let expected = "codex mcp add csv-explorer -- '/tmp/csvx data/mcp/csv-explorer-mcp'";
+        assert_eq!(codex_add_command(data_dir), expected);
+    }
 
+    #[test]
+    fn claude_uses_the_current_executable() {
+        let exe = Path::new("/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer");
         let custom = Path::new("/tmp/csvx data");
         let claude = claude_add_command(exe, custom);
         assert!(claude.contains("--scope user"));
         assert!(claude.contains("env CSVX_DATA_DIR='/tmp/csvx data'"));
+        assert!(
+            claude.ends_with("'/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer' mcp")
+        );
     }
 }
 

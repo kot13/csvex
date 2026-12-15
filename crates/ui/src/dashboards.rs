@@ -611,6 +611,7 @@ mod tests {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                chart: Default::default(),
                 layout: None,
             }],
         }
@@ -702,6 +703,7 @@ mod tests {
             column: option.column,
             label: option.label_column,
             value: option.value_column,
+            chart: Default::default(),
             layout: None,
         });
         assert!(same.already_pinned(&dashboard));
@@ -738,6 +740,7 @@ mod tests {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                chart: Default::default(),
                 layout: None,
             });
         }

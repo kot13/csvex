@@ -34,7 +34,7 @@ pub(super) struct RenameDatasetDialog {
 pub(super) struct Library {
     pub(super) state: LibraryState,
     pub(super) search: Entity<InputState>,
-    counts: HashMap<String, usize>,
+    pub(super) counts: HashMap<String, usize>,
     pending_save: Option<Task<()>>,
     pub(super) tables: Vec<SavedTable>,
     pub(super) loading: bool,
@@ -860,10 +860,26 @@ impl Workspace {
                 if let Target::Table(table) = &target {
                     let ws = workspace.clone();
                     let t = table.clone();
+                    let ws_update = workspace.clone();
+                    let t_update = table.clone();
                     let ws_rename = workspace.clone();
                     let t_rename = table.clone();
                     menu = menu
                         .label(table.name.clone())
+                        .item(
+                            PopupMenuItem::new(t!("library.update").to_string()).on_click(
+                                move |_, window, cx| {
+                                    let _ = ws_update.update(cx, |this, cx| {
+                                        this.open_update_file(
+                                            t_update.name.clone(),
+                                            t_update.title.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                },
+                            ),
+                        )
                         .item(
                             PopupMenuItem::new(t!("library.rename").to_string()).on_click(
                                 move |_, window, cx| {

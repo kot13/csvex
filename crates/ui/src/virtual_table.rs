@@ -124,6 +124,8 @@ pub enum TableChanged {
     Section,
     /// Save the current filters, sorting, columns and analysis as a named view.
     SaveView,
+    /// Choose a replacement CSV file for this saved dataset.
+    UpdateFile,
 }
 
 #[derive(Default)]
@@ -977,6 +979,74 @@ impl VirtualTable {
         &self.table_name
     }
 
+    /// Reloads the tab after its dataset was replaced from a new CSV file.
+    pub fn refresh_dataset(
+        &mut self,
+        columns: Vec<ColumnSpec>,
+        rows: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.result_table.is_some() {
+            return;
+        }
+        let old_columns = self.columns.clone();
+        let old_widths = self.table.read(cx).delegate().widths.clone();
+        let default_widths = fit_column_widths(window, &columns, &[]);
+        let widths = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                old_columns
+                    .iter()
+                    .position(|old| old.name == column.name)
+                    .and_then(|old_index| old_widths.get(old_index).copied())
+                    .unwrap_or(default_widths[index])
+            })
+            .collect::<Vec<_>>();
+        self.columns = columns.clone();
+        {
+            let mut shared = self.shared.lock().expect("grid state");
+            shared.total_rows = rows;
+        }
+        self.table.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            delegate.columns = columns.clone();
+            delegate.widths = widths;
+            delegate.restart(cx);
+        });
+        let choices = std::iter::once(FilterColumn(String::new()))
+            .chain(
+                columns
+                    .iter()
+                    .map(|column| FilterColumn(column.name.clone())),
+            )
+            .collect::<Vec<_>>();
+        self.filter_column
+            .update(cx, |state, cx| state.set_items(choices, window, cx));
+        let choices = analysis::column_choices(&columns);
+        self.analysis
+            .group_select
+            .update(cx, |state, cx| state.set_items(choices.clone(), window, cx));
+        self.analysis
+            .column_select
+            .update(cx, |state, cx| state.set_items(choices, window, cx));
+        self.analysis.result = None;
+        self.analysis.error = None;
+        self.profile.profile = None;
+        self.profile.detail = None;
+        self.profile.selected = None;
+        self.profile.error = None;
+        self.profile.detail_error = None;
+        self.profile.loading = false;
+        self.profile.detail_loading = false;
+        if self.section == DatasetSection::Details {
+            self.load_profile(window, cx);
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
     pub fn column_widths(&self, cx: &App) -> Vec<f32> {
         self.table.read(cx).delegate().widths.clone()
     }
@@ -1510,6 +1580,17 @@ impl VirtualTable {
                     )
                     .when(!self.embedded && self.result_table.is_none(), |this| {
                         this.child(
+                            Button::new("table-update-file")
+                                .small()
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .label(t!("table.update_file").to_string())
+                                .tooltip(t!("table.update_file_hint").to_string())
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(TableChanged::UpdateFile)),
+                                ),
+                        )
+                        .child(
                             Button::new("table-save-view")
                                 .small()
                                 .ghost()

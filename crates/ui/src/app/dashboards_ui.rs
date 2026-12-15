@@ -6,19 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{Local, TimeZone};
 use csvx_engine::{ColumnSpec, Filter, FilterOp, GridQuery};
 use csvx_service::{
-    Dashboard, DashboardCommit, DashboardDetails, DashboardExecution, DashboardPoint,
-    DashboardWidget, DashboardWidgetData, DashboardWidgetError, DashboardWidgetLayout,
-    MAX_DASHBOARD_WIDGETS, ServiceError,
+    Dashboard, DashboardChart, DashboardChartKind, DashboardCommit, DashboardDetails,
+    DashboardExecution, DashboardWidget, DashboardWidgetData, DashboardWidgetError,
+    DashboardWidgetKind, DashboardWidgetLayout, MAX_DASHBOARD_CHART_POINTS,
+    MAX_DASHBOARD_CHART_SERIES, MAX_DASHBOARD_WIDGETS, ServiceError,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::chart::BarChart;
 use gpui_kit::component::grid_layout::{
     GridArea, GridItem, GridLayoutEvent, GridLayoutState, grid_drag_handle,
     grid_layout as component_grid_layout,
 };
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::component::plot::shape::BarAlignment;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectState};
@@ -27,7 +26,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 
-use super::{Screen, Workspace, library::Destination};
+use super::{Screen, Workspace, dashboard_chart::render_chart, library::Destination};
 use crate::dashboards::{
     WidgetOption, format_metric_value, new_dashboard_id, new_widget_id, pinned_options,
     row_count_option, sql_widget_options, unique_title, widget_layouts, widget_options,
@@ -110,6 +109,17 @@ pub(super) struct NewSqlWidgetDialog {
     pub checked_sql: Option<String>,
     pub checking: bool,
     pub error: Option<String>,
+}
+
+pub(super) struct ChartSettingsDialog {
+    dashboard_id: String,
+    widget_id: String,
+    chart: DashboardChart,
+    limit: Entity<InputState>,
+    candidates: Vec<FilterChoice>,
+    loading: bool,
+    source_error: bool,
+    invalid_limit: bool,
 }
 
 fn now_ms() -> u64 {
@@ -214,14 +224,6 @@ pub(super) fn filter_text(filter: &Filter) -> String {
     }
 }
 
-fn format_number_float(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
-    } else {
-        format!("{value:.2}")
-    }
-}
-
 fn updated_text(ms: Option<u64>) -> Option<String> {
     let date = Local.timestamp_millis_opt(ms? as i64).single()?;
     Some(date.format("%H:%M").to_string())
@@ -266,6 +268,8 @@ fn widget_error_text(error: &DashboardWidgetError) -> String {
         "invalid_source" => "dashboards.error.invalid_source",
         "measure_not_found" => "dashboards.error.measure_not_found",
         "query_cancelled" => "dashboards.error.query_cancelled",
+        "pie_negative" => "dashboards.error.pie_negative",
+        "stacked_negative" => "dashboards.error.stacked_negative",
         _ => "dashboards.error.query_failed",
     };
     let text = t!(key).to_string();
@@ -812,6 +816,24 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn reload_dataset_dashboards(
+        &mut self,
+        dataset: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let indexes = self
+            .dashboard_tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.dashboard.dataset == dataset)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        for index in indexes {
+            self.load_dashboard_schema(index, window, cx);
+        }
+    }
+
     pub(super) fn request_dashboard_refresh(
         &mut self,
         dashboard_id: &str,
@@ -1063,6 +1085,7 @@ impl Workspace {
             column: option.column,
             label: option.label_column,
             value: option.value_column,
+            chart: Default::default(),
             layout: None,
         });
         self.dashboard_tabs[index].add_open = false;
@@ -1309,6 +1332,7 @@ impl Workspace {
             return;
         };
         tab.add_open = false;
+        self.chart_settings = None;
         let title = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("dashboards.widget_name").to_string())
         });
@@ -1490,6 +1514,17 @@ impl Workspace {
                 return;
             };
             widget.kind = option.kind;
+            if option.kind == DashboardWidgetKind::Metric {
+                widget.chart = DashboardChart::default();
+            } else if let Some(columns) = &dialog.columns {
+                widget.chart.extra_series.retain(|name| {
+                    !name.eq_ignore_ascii_case(&option.value_column)
+                        && columns.iter().any(|column| {
+                            column.name.eq_ignore_ascii_case(name)
+                                && csvx_engine::sql::numeric_type(&column.duck_type)
+                        })
+                });
+            }
             if !title.is_empty() {
                 widget.title = title;
             }
@@ -1530,6 +1565,7 @@ impl Workspace {
                 column: option.column,
                 label: option.label_column,
                 value: option.value_column,
+                chart: Default::default(),
                 layout: None,
             });
         }
@@ -1669,6 +1705,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chart_settings = None;
         let Some(tab) = self
             .dashboard_tabs
             .iter()
@@ -1735,6 +1772,330 @@ impl Workspace {
         cx.notify();
     }
 
+    fn open_chart_settings(
+        &mut self,
+        dashboard_id: &str,
+        widget_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .dashboard_tabs
+            .iter()
+            .find(|tab| tab.dashboard.id == dashboard_id)
+        else {
+            return;
+        };
+        let Some(widget) = tab
+            .dashboard
+            .widgets
+            .iter()
+            .find(|widget| widget.id == widget_id && widget.kind == DashboardWidgetKind::Chart)
+        else {
+            return;
+        };
+        let sql = widget.sql.clone();
+        let primary = widget.value.clone();
+        let candidates = if let Some(analysis) = widget.analytics.as_deref() {
+            pinned_options(analysis, &tab.columns).collect()
+        } else if sql.is_none() {
+            widget_options(&self.views, &tab.dashboard.dataset, &tab.columns)
+                .into_iter()
+                .filter(|option| option.view_id == widget.view)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let candidates = candidates
+            .into_iter()
+            .filter(|option: &WidgetOption| {
+                option.kind == DashboardWidgetKind::Chart
+                    && !option.measure.eq_ignore_ascii_case(&widget.measure)
+            })
+            .map(|option| FilterChoice {
+                key: option.measure,
+                label: option.label,
+            })
+            .collect();
+        let chart = widget.chart.clone();
+        let limit = cx.new(|cx| InputState::new(window, cx));
+        limit.update(cx, |input, cx| {
+            input.set_value(chart.limit.to_string(), window, cx)
+        });
+        self.edit_widget = None;
+        self.new_sql_widget = None;
+        self.chart_settings = Some(ChartSettingsDialog {
+            dashboard_id: dashboard_id.to_owned(),
+            widget_id: widget_id.to_owned(),
+            chart,
+            limit: limit.clone(),
+            candidates,
+            loading: sql.is_some(),
+            source_error: false,
+            invalid_limit: false,
+        });
+        if let Some(sql) = sql {
+            let query = self.query.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let columns = query.widget_sql_schema(&sql).await;
+                let _ = this.update_in(cx, |this, _, cx| {
+                    let Some(dialog) = this
+                        .chart_settings
+                        .as_mut()
+                        .filter(|dialog| dialog.limit == limit)
+                    else {
+                        return;
+                    };
+                    dialog.loading = false;
+                    match columns {
+                        Ok(columns) => {
+                            dialog.candidates = columns
+                                .into_iter()
+                                .filter(|column| {
+                                    !column.name.eq_ignore_ascii_case(&primary)
+                                        && csvx_engine::sql::numeric_type(&column.duck_type)
+                                })
+                                .map(|column| FilterChoice {
+                                    label: column.name.clone(),
+                                    key: column.name,
+                                })
+                                .collect();
+                        }
+                        Err(_) => dialog.source_error = true,
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn save_chart_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.chart_settings.as_mut() else {
+            return;
+        };
+        let value = dialog.limit.read(cx).value();
+        let Some(limit) = value
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (1..=MAX_DASHBOARD_CHART_POINTS).contains(value))
+        else {
+            dialog.invalid_limit = true;
+            cx.notify();
+            return;
+        };
+        let dashboard_id = dialog.dashboard_id.clone();
+        let widget_id = &dialog.widget_id;
+        if let Some(widget) = self
+            .dashboard_tabs
+            .iter_mut()
+            .find(|tab| tab.dashboard.id == dashboard_id)
+            .and_then(|tab| {
+                tab.dashboard.widgets.iter_mut().find(|widget| {
+                    &widget.id == widget_id && widget.kind == DashboardWidgetKind::Chart
+                })
+            })
+        {
+            let mut chart = dialog.chart.clone();
+            chart.limit = limit;
+            if !chart.kind.supports_multiple_series() {
+                chart.extra_series.clear();
+            }
+            widget.chart = chart;
+        }
+        self.chart_settings = None;
+        self.commit_dashboard(&dashboard_id, cx);
+        self.request_dashboard_refresh(&dashboard_id, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_chart_settings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.chart_settings.as_ref()?;
+        let tab = self.active_dashboard(cx)?;
+        if tab.dashboard.id != dialog.dashboard_id {
+            return None;
+        }
+        let widget = tab
+            .dashboard
+            .widgets
+            .iter()
+            .find(|widget| widget.id == dialog.widget_id)?;
+        let muted = cx.theme().muted_foreground;
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t!("dashboards.chart_settings").to_string()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(widget.title.clone()),
+            );
+        for (i, (kind, key)) in [
+            (
+                DashboardChartKind::HorizontalBar,
+                "dashboards.chart_horizontal",
+            ),
+            (DashboardChartKind::VerticalBar, "dashboards.chart_vertical"),
+            (
+                DashboardChartKind::StackedPercent,
+                "dashboards.chart_stacked_percent",
+            ),
+            (DashboardChartKind::Line, "dashboards.chart_line"),
+            (DashboardChartKind::Pie, "dashboards.chart_pie"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button = Button::new(("chart-type", i))
+                .xsmall()
+                .label(t!(key).to_string());
+            let button = if dialog.chart.kind == kind {
+                button.primary()
+            } else {
+                button.outline()
+            };
+            controls = controls.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(dialog) = this.chart_settings.as_mut() {
+                    dialog.chart.kind = kind;
+                }
+                cx.notify();
+            })));
+        }
+        let limit_label = t!("dashboards.chart_limit").to_string();
+        controls = controls
+            .child(div().text_xs().text_color(muted).child(limit_label.clone()))
+            .child(
+                div()
+                    .w(px(60.))
+                    .child(Input::new(&dialog.limit).small().aria_label(limit_label)),
+            )
+            .child(
+                Button::new("chart-settings-save")
+                    .small()
+                    .primary()
+                    .label(t!("dashboards.save").to_string())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.save_chart_settings(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("chart-settings-cancel")
+                    .small()
+                    .ghost()
+                    .label(t!("app.cancel").to_string())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chart_settings = None;
+                        cx.notify();
+                    })),
+            );
+        let mut panel = div()
+            .id("chart-settings")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.4))
+            .child(controls);
+        if dialog.invalid_limit {
+            panel = panel.child(
+                div().text_xs().text_color(cx.theme().danger).child(
+                    t!(
+                        "dashboards.chart_limit_invalid",
+                        limit = MAX_DASHBOARD_CHART_POINTS
+                    )
+                    .to_string(),
+                ),
+            );
+        }
+        if dialog.chart.kind.supports_multiple_series() {
+            let extra_series_key = match dialog.chart.kind {
+                DashboardChartKind::Line => "dashboards.chart_extra_series",
+                _ => "dashboards.chart_extra_segments",
+            };
+            let mut series = div().flex().flex_wrap().items_center().gap_2().child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(t!(extra_series_key).to_string()),
+            );
+            let mut candidates = dialog.candidates.clone();
+            for name in &dialog.chart.extra_series {
+                if !candidates
+                    .iter()
+                    .any(|choice| choice.key.eq_ignore_ascii_case(name))
+                {
+                    candidates.push(FilterChoice {
+                        key: name.clone(),
+                        label: name.clone(),
+                    });
+                }
+            }
+            for (i, choice) in candidates.into_iter().enumerate() {
+                let selected = dialog
+                    .chart
+                    .extra_series
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&choice.key));
+                let button = Button::new(("chart-series", i))
+                    .xsmall()
+                    .label(choice.label);
+                let button = if selected {
+                    button.primary()
+                } else {
+                    button.outline()
+                };
+                series = series.child(
+                    button
+                        .disabled(
+                            !selected
+                                && dialog.chart.extra_series.len()
+                                    >= MAX_DASHBOARD_CHART_SERIES - 1,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(dialog) = this.chart_settings.as_mut() {
+                                let selected = &mut dialog.chart.extra_series;
+                                if selected
+                                    .iter()
+                                    .any(|name| name.eq_ignore_ascii_case(&choice.key))
+                                {
+                                    selected.retain(|name| !name.eq_ignore_ascii_case(&choice.key));
+                                } else if selected.len() < MAX_DASHBOARD_CHART_SERIES - 1 {
+                                    selected.push(choice.key.clone());
+                                }
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            let status = if dialog.loading {
+                Some("dashboards.loading_widget")
+            } else if dialog.source_error {
+                Some("dashboards.chart_series_unavailable")
+            } else if dialog.candidates.is_empty() {
+                Some("dashboards.chart_series_none")
+            } else {
+                None
+            };
+            panel = panel.child(series.when_some(status, |row, key| {
+                row.child(div().text_xs().text_color(muted).child(t!(key).to_string()))
+            }));
+        }
+        Some(panel.into_any_element())
+    }
+
     pub(super) fn confirm_edit_widget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.edit_widget.as_ref() else {
             return;
@@ -1783,6 +2144,10 @@ impl Workspace {
             widget.view = option.view_id;
             widget.analytics = option.analytics;
             widget.measure = option.measure;
+            widget
+                .chart
+                .extra_series
+                .retain(|name| !name.eq_ignore_ascii_case(&widget.measure));
             widget.column = option.column;
             widget.label = option.label_column;
             widget.value = option.value_column;
@@ -1873,6 +2238,13 @@ impl Workspace {
         let Some(tab) = self.dashboard_tabs.get_mut(index) else {
             return;
         };
+        if self
+            .chart_settings
+            .as_ref()
+            .is_some_and(|dialog| dialog.dashboard_id == tab.dashboard.id)
+        {
+            self.chart_settings = None;
+        }
         tab.standalone = false;
         if matches!(self.screen,Screen::Dashboard(current) if current==index) {
             self.screen = self
@@ -2363,7 +2735,7 @@ impl Workspace {
                         .accessibility_label(widget.title.clone())
                         .drag_handle_only(true)
                         .rounded_md()
-                        .child(self.render_dashboard_card(index, position, widget, cx)),
+                        .child(self.render_dashboard_card(index, position, widget, window, cx)),
                 );
             }
             div()
@@ -2669,9 +3041,27 @@ impl Workspace {
         tab_index: usize,
         position: usize,
         widget: &DashboardWidget,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tab = &self.dashboard_tabs[tab_index];
+        let columns = if window.viewport_size().width < px(760.) {
+            1
+        } else {
+            usize::from(tab.dashboard.effective_columns()).max(1)
+        };
+        let layout = widget_layouts(&tab.dashboard)
+            .get(position)
+            .copied()
+            .unwrap_or_default()
+            .clamped(columns);
+        let gap = cx.theme().spacing_tokens().md.as_f32();
+        let grid_width = (window.viewport_size().width.as_f32() - 32.).max(1.);
+        let column_width =
+            ((grid_width - gap * columns.saturating_sub(1) as f32) / columns as f32).max(1.);
+        let card_width =
+            column_width * layout.col_span as f32 + gap * layout.col_span.saturating_sub(1) as f32;
+        let chart_width = (card_width - 2. - 16. - 32.).max(40.);
         let border = cx.theme().border;
         let background = cx.theme().background;
         let muted = cx.theme().muted_foreground;
@@ -2744,6 +3134,8 @@ impl Workspace {
                     .when(!tab.presenting, |this| {
                         let edit_dashboard = dashboard_id.clone();
                         let edit_widget = widget_id.clone();
+                        let chart_dashboard = dashboard_id.clone();
+                        let chart_widget = widget_id.clone();
                         let open_dashboard = dashboard_id.clone();
                         let open_view = view_id.clone();
                         let left_dashboard = dashboard_id.clone();
@@ -2762,6 +3154,26 @@ impl Workspace {
                                     this.open_edit_widget(&edit_dashboard, &edit_widget, window, cx)
                                 })),
                         )
+                        .when(widget.kind == DashboardWidgetKind::Chart, |row| {
+                            row.child(
+                                Button::new(("dashboard-chart-settings", position))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ChartColumn)
+                                    .tooltip(t!("dashboards.chart_settings").to_string())
+                                    .accessibility_label(
+                                        t!("dashboards.chart_settings").to_string(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_chart_settings(
+                                            &chart_dashboard,
+                                            &chart_widget,
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        })
                         .when(
                             widget.analytics.is_none() && !widget.view.is_empty(),
                             |row| {
@@ -2873,13 +3285,21 @@ impl Workspace {
                     }
                     DashboardWidgetData::Chart {
                         points,
+                        line,
+                        stacked,
                         error,
                         truncated,
                         ..
                     } => {
                         if let Some(error) = error {
                             widget_error_body(error, danger)
-                        } else if points.is_empty() {
+                        } else if points.is_empty()
+                            && line
+                                .as_ref()
+                                .or(stacked.as_ref())
+                                .is_none_or(|data| data.points.is_empty())
+                            && !truncated
+                        {
                             div()
                                 .flex_1()
                                 .min_h_0()
@@ -2891,25 +3311,17 @@ impl Workspace {
                                 .child(t!("dashboards.no_data").to_string())
                                 .into_any_element()
                         } else {
-                            let points = points
-                                .iter()
-                                .map(|point| {
-                                    let mut point = point.clone();
-                                    if point.full.is_empty() {
-                                        point.label = t!("table.empty_text").to_string();
-                                    }
-                                    point
-                                })
-                                .collect::<Vec<_>>();
-                            let chart = BarChart::new(points)
-                                .id(format!("dashboard-chart-{tab_index}-{position}"))
-                                .alignment(BarAlignment::Left)
-                                .band(|point: &DashboardPoint| point.label.clone())
-                                .value(|point: &DashboardPoint| point.value)
-                                .value_axis(true)
-                                .tooltip_title(|point: &DashboardPoint| point.full.clone().into())
-                                .tooltip_value(|_, value| format_number_float(value).into())
-                                .accessibility_label(widget.title.clone());
+                            let chart = render_chart(
+                                format!("dashboard-chart-{tab_index}-{position}"),
+                                widget,
+                                points,
+                                match widget.chart.kind {
+                                    DashboardChartKind::StackedPercent => stacked.as_ref(),
+                                    _ => line.as_ref(),
+                                },
+                                chart_width,
+                                cx,
+                            );
                             div()
                                 .flex_1()
                                 .min_h_0()
@@ -2919,10 +3331,16 @@ impl Workspace {
                                 .child(div().flex_1().min_h_0().child(chart))
                                 .when(*truncated, |this| {
                                     this.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(t!("dashboards.chart_truncated").to_string()),
+                                        div().text_xs().text_color(muted).child(
+                                            t!(
+                                                "dashboards.chart_truncated",
+                                                limit = widget
+                                                    .chart
+                                                    .limit
+                                                    .clamp(1, MAX_DASHBOARD_CHART_POINTS)
+                                            )
+                                            .to_string(),
+                                        ),
                                     )
                                 })
                                 .into_any_element()

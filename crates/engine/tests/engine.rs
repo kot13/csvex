@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use csvx_engine::{ColumnSpec, EngineError, EngineHandle, Filter, FilterOp, GridQuery, SortKey};
+use csvx_engine::{
+    ColumnSpec, EngineError, EngineHandle, Filter, FilterOp, GridQuery, SortKey,
+    check_import_format,
+};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -358,6 +361,174 @@ fn semicolon_file_is_detected() {
     assert_eq!(inspection.spec.columns.len(), 3);
     assert_eq!(inspection.spec.delimiter, ';');
     assert_eq!(inspection.preview[0][1].as_deref(), Some("alpha"));
+}
+
+#[test]
+fn replacing_a_dataset_preserves_identity_notes_and_rolls_back_errors() {
+    pollster::block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("workspace.duckdb");
+        let engine = EngineHandle::open(&database).expect("engine");
+        let original = engine.inspect(fixture("basic.csv")).await.expect("inspect");
+        let info = engine
+            .import(original.spec.clone(), "ds_update_123".into())
+            .await
+            .expect("import");
+        engine
+            .rename_saved_table("ds_update_123".into(), "Продажи".into())
+            .await
+            .expect("rename");
+        engine
+            .set_table_description("ds_update_123".into(), "Старое описание".into())
+            .await
+            .expect("table description");
+        engine
+            .set_column_description(
+                "ds_update_123".into(),
+                "name".into(),
+                "Название клиента".into(),
+            )
+            .await
+            .expect("column description");
+
+        let replacement = dir.path().join("replacement.csv");
+        let mut contents = std::fs::read_to_string(fixture("basic.csv")).expect("read");
+        contents.push_str("\n4,Delta,42.50,2026-01-04 12:00:00,plain\n");
+        std::fs::write(&replacement, &contents).expect("write replacement");
+        let incoming = engine
+            .inspect(&replacement)
+            .await
+            .expect("inspect replacement");
+        assert_eq!(
+            check_import_format(&info.columns, &incoming.spec.columns),
+            Default::default(),
+            "the replacement file matches the dataset schema"
+        );
+        let replaced = engine
+            .replace_import(incoming.spec, "ds_update_123".into())
+            .await
+            .expect("replace");
+        assert_eq!(replaced.name, "ds_update_123");
+        assert_eq!(replaced.rows, 4);
+
+        let tables = engine.saved_tables().await.expect("tables");
+        let saved = tables
+            .iter()
+            .find(|table| table.name == "ds_update_123")
+            .expect("saved dataset");
+        assert_eq!(saved.title, "Продажи");
+        assert_eq!(saved.description, "Старое описание");
+        let notes = engine
+            .saved_table_notes("ds_update_123".into())
+            .await
+            .expect("notes");
+        assert_eq!(
+            notes
+                .columns
+                .iter()
+                .find(|column| column.name == "name")
+                .map(|column| column.description.as_str()),
+            Some("Название клиента")
+        );
+        let page = engine
+            .page("ds_update_123", replaced.columns.clone(), 0, 10)
+            .await
+            .expect("page");
+        assert_eq!(page.rows.len(), 4);
+        assert_eq!(page.rows[3][1].as_deref(), Some("Delta"));
+
+        // A file with a new column is compatible and keeps existing notes.
+        let with_region = dir.path().join("region.csv");
+        std::fs::write(
+            &with_region,
+            "id,name,amount,created_at,note,region\n\
+             1,ACME,1250.00,2026-01-02 10:15:00,hello,EU\n\
+             2,Beta LLC,980.50,2026-01-02 10:16:00,,EU\n\
+             3,Gamma Inc.,0.00,2026-01-03 09:00:00,line break,EU\n\
+             4,Delta,42.50,2026-01-04 12:00:00,plain,EU\n",
+        )
+        .expect("write region file");
+        let region_inspection = engine.inspect(&with_region).await.expect("inspect region");
+        let check = check_import_format(&replaced.columns, &region_inspection.spec.columns);
+        assert!(check.is_compatible(), "{check:?}");
+        assert_eq!(check.added.len(), 1);
+        let region = engine
+            .replace_import(region_inspection.spec.clone(), "ds_update_123".into())
+            .await
+            .expect("replace with new column");
+        assert!(region.columns.iter().any(|column| column.name == "region"));
+        assert_eq!(region.rows, 4);
+        let notes = engine
+            .saved_table_notes("ds_update_123".into())
+            .await
+            .expect("notes after new column");
+        assert_eq!(notes.description, "Старое описание");
+        assert_eq!(
+            notes
+                .columns
+                .iter()
+                .find(|column| column.name == "name")
+                .map(|column| column.description.as_str()),
+            Some("Название клиента")
+        );
+
+        // A missing column is rejected before the table changes.
+        let missing = dir.path().join("missing.csv");
+        std::fs::write(&missing, "id,name\n1,ACME\n").expect("write missing");
+        let missing_inspection = engine.inspect(&missing).await.expect("inspect missing");
+        assert!(
+            engine
+                .replace_import(missing_inspection.spec, "ds_update_123".into())
+                .await
+                .is_err()
+        );
+
+        // A type change is rejected before the table changes.
+        let changed = dir.path().join("changed.csv");
+        std::fs::write(
+            &changed,
+            "id,name,amount,created_at,note,region\n1,ACME,not-a-number,2026-01-02 10:15:00,x,EU\n",
+        )
+        .expect("write changed");
+        let changed_inspection = engine.inspect(&changed).await.expect("inspect changed");
+        assert!(
+            engine
+                .replace_import(changed_inspection.spec, "ds_update_123".into())
+                .await
+                .is_err()
+        );
+
+        // A data error during the import rolls back to the previous table.
+        let broken = dir.path().join("broken.csv");
+        std::fs::write(
+            &broken,
+            "id,name,amount,created_at,note,region\n1,ACME,not-a-number,2026-01-02 10:15:00,x,EU\n1,Beta,1.0,2026-01-02 10:15:00,x,EU\n1,Gamma,2.0,2026-01-02 10:15:00,x,EU\n1,Delta,3.0,2026-01-02 10:15:00,x,EU\n1,Epsilon,4.0,2026-01-02 10:15:00,x,EU\n",
+        )
+        .expect("write broken");
+        let mut broken_spec = region_inspection.spec.clone();
+        broken_spec.path = broken.to_string_lossy().into_owned();
+        assert!(
+            engine
+                .replace_import(broken_spec, "ds_update_123".into())
+                .await
+                .is_err()
+        );
+        let current = engine
+            .saved_table_info("ds_update_123".into())
+            .await
+            .expect("info after failed replacement");
+        assert_eq!(current.rows, 4);
+        let page = engine
+            .page("ds_update_123", current.columns.clone(), 0, 10)
+            .await
+            .expect("page after rollback");
+        assert_eq!(page.rows.len(), 4);
+        let notes = engine
+            .saved_table_notes("ds_update_123".into())
+            .await
+            .expect("notes after rollback");
+        assert_eq!(notes.description, "Старое описание");
+    });
 }
 
 #[test]

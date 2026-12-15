@@ -11,12 +11,16 @@ cargo run -p csvx-app
 ```
 
 By default, the app stores `workspace.duckdb`, `settings.json`, and
-`workspace.json` in `~/Library/Application Support/dev.csvx.CSV Explorer/`.
+`workspace.json` in `~/Library/Application Support/dev.csvx.CSV-Explorer/`.
 Use an isolated workspace when testing.
 
 ```sh
 CSVX_DATA_DIR="$PWD/tmp/data" cargo run -p csvx-app
 ```
+
+Only one GUI process can use a data directory at a time: a second launch with
+the same `CSVX_DATA_DIR` exits before opening DuckDB. Use separate data
+directories to run builds in parallel.
 
 To open the settings screen on startup for a visual check, set
 `CSVX_OPEN_SETTINGS=general` or `CSVX_OPEN_SETTINGS=mcp`.
@@ -25,6 +29,14 @@ To verify MCP setup, enable MCP in Settings and send the copied connection
 prompt in a local Codex or Claude Code chat. For DSH, add the copied YAML to
 the active profile's `cordis.patch.yml` and restart DSH. Open a dataset tab and
 send the copied test prompt in the connected client to check `get_active_dataset`.
+For an existing Codex registration that points directly to a build, run the
+new copied command once and verify with `codex mcp get csv-explorer` that
+the command points to `<data_dir>/mcp/csv-explorer-mcp`. To test an upgrade,
+close the first build, launch a build from a different path with the same
+`CSVX_DATA_DIR`, and reconnect Codex. The same registration should work
+with the old build removed. Check MCP errors from the Codex environment when
+diagnosing local socket permissions.
+
 For an analytics smoke test, open the dataset's Analysis section, configure grouping, and use
 the returned `analytics` definition as `run_analysis.query`. Use the result id
 with `open_result_tab`. Save a view and a SQL query in the app, then check both
@@ -41,7 +53,17 @@ count, then open the same dashboard from the library. Verify that shared
 filters and layout changes carry over. Check pinned `analytics` and linked
 `view_id` sources with `get_dashboard` and values with `get_dashboard_data`.
 Add a SQL widget from **Add widget** → **From SQL…**, check the query, then bind
-a metric and chart and compare them with the query. With **Allow MCP to create
+a metric and chart and compare them with the query. Open **Chart settings** on
+a card with at least 15 categories. Increase the category limit and scroll
+through the horizontal bars. Switch to columns and check that the last
+category fits in the card. Choose lines for a query with two
+numeric columns, add a second line, and check its legend and a gap where its
+value is `NULL`. For a pie chart, hover a slice and check its value and share.
+Switch to **100% stacked columns** and check that each tooltip gives the
+original segment values and shares for its own category. Try an empty day
+and a negative segment to check the empty column and the error message.
+Reopen the dashboard and check the saved settings in both languages.
+With **Allow MCP to create
 and edit dashboards** enabled, exercise `create_dashboard`,
 `update_dashboard`, and `delete_dashboard`, including a widget-level `sql`;
 disable it and check `dashboard_write_not_allowed`. After import, create a
@@ -61,6 +83,14 @@ CSVX_OPEN_FILE="$PWD/tests/fixtures/basic.csv" \
 CSVX_AUTO_IMPORT=1 \
 cargo run -p csvx-app
 ```
+
+To check dataset updates, import a fixture, create a dashboard on the dataset,
+then use **Update file…** from the dataset toolbar or library row menu with a
+copy of the CSV that has extra rows. The preview should report a matching
+format, keep the dashboard and its widgets attached, and show the new rows.
+Try a file with a missing column or a changed column type to see the localized
+problem list and the disabled **Replace data** button; a file with a new column
+should update with an added-column notice.
 
 Build and open a local debug app bundle with the commands below. Omit
 `--no-dmg` to also create a disk image.

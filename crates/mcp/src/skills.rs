@@ -63,7 +63,8 @@ pub fn instructions(has_skills: bool) -> String {
          Use validate_dashboard to preview changes, add_widgets or update_widgets for incremental edits, \
          and open_dashboard to show the result. create_dashboard, update_dashboard, duplicate_dashboard and \
          delete_dashboard require dashboard writes in Settings → MCP. A dashboard widget \
-         may also carry its own read-only sql with column or label/value bindings. Never guess ids. Use profile_column for a column's \
+         may also carry its own read-only sql with column or label/value bindings. Chart widgets \
+         store kind, category limit and extra series in their chart object. Never guess ids. Use profile_column for a column's \
          distribution and run_analysis for structured grouping and aggregates. Both run_analysis \
          and analytical execute_sql calls return a result_id, metadata, and a small sample. Use \
          get_result for pages and export_csv for a file. Write SQL only when the user enabled it \

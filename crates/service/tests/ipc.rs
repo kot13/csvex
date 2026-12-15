@@ -203,6 +203,7 @@ fn dashboard_details() -> DashboardDetails {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                chart: Default::default(),
                 layout: None,
             },
             DashboardWidgetDetails {
@@ -223,6 +224,7 @@ fn dashboard_details() -> DashboardDetails {
                     }],
                     ..Default::default()
                 })),
+                chart: Default::default(),
                 layout: None,
             },
         ],
@@ -665,6 +667,23 @@ fn dashboard_edits_preview_and_validate_before_commit() {
     .unwrap();
     assert_eq!(result["widgets"].as_array().unwrap().len(), 1);
     assert_eq!(result["widgets"][0]["widget_id"], "widget_total");
+    let line = json!({
+        "dashboard_id":"dash_1",
+        "add_widgets":[{"kind":"chart","title":"Trend","sql":"SELECT i AS day, i AS n, i * 2 AS total FROM range(20) t(i) ORDER BY i",
+            "label":"day","value":"n","chart":{"kind":"line","limit":18,"extra_series":["total"]}}]
+    });
+    let preview = call(&mut stream, 4, methods::DASHBOARDS_VALIDATE, line.clone())
+        .result
+        .unwrap();
+    assert_eq!(preview["preview"]["widgets"][2]["shown"], 18);
+    assert_eq!(
+        preview["preview"]["widgets"][2]["line"]["series"],
+        json!(["n", "total"])
+    );
+    let updated = call(&mut stream, 5, methods::DASHBOARDS_UPDATE, line)
+        .result
+        .unwrap();
+    assert_eq!(updated["widgets"][2]["chart"]["limit"], 18);
     for bad in [
         json!({"columns":4}),
         json!({"filters":[{"column":"gone","op":"eq","value":"1"}]}),
@@ -674,6 +693,8 @@ fn dashboard_edits_preview_and_validate_before_commit() {
         json!({"add_widgets":[{"title":"broken","kind":"metric","sql":"SELECT 1 AS correct","column":"wrong"}]}),
         json!({"update_widgets":[{"widget_id":"widget_total","measure":"missing"}]}),
         json!({"add_widgets":[{"title":"broken","kind":"chart","sql":"SELECT 1 AS n, 'x' AS label","label":"n","value":"label"}]}),
+        json!({"add_widgets":[{"title":"bad limit","kind":"chart","sql":"SELECT 1 AS n, 'x' AS label","label":"label","value":"n","chart":{"limit":101}}]}),
+        json!({"add_widgets":[{"title":"bad series","kind":"chart","sql":"SELECT 1 AS n, 'x' AS label","label":"label","value":"n","chart":{"kind":"line","extra_series":["N"]}}]}),
     ] {
         let mut payload = bad;
         payload["dashboard_id"] = json!("dash_1");

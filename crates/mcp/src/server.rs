@@ -56,13 +56,16 @@ impl CsvExplorerMcp {
         let code = error.code();
         let message = error.to_string();
         let hint = error.hint();
-        let value = json!({
+        let mut value = json!({
             "error": {
                 "code": code,
                 "message": message,
                 "hint": hint,
             }
         });
+        if let Some(reason) = error.connection_reason() {
+            value["error"]["reason"] = json!(reason);
+        }
         let mut result = CallToolResult::structured_error(value);
         result.content = vec![ContentBlock::text(format!("{message} {hint}"))];
         result
@@ -238,6 +241,31 @@ enum DashboardWidgetKindArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum DashboardChartKindArgs {
+    HorizontalBar,
+    VerticalBar,
+    StackedPercent,
+    Line,
+    Pie,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DashboardChartArgs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<DashboardChartKindArgs>,
+    /// Number of result categories to display. Defaults to 12.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 100))]
+    limit: Option<u32>,
+    /// Up to four extra numeric SQL columns or aggregate aliases for line or 100% stacked charts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 4))]
+    extra_series: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DashboardWidgetArgs {
     /// Preserve an existing widget id. Omit for a new widget.
@@ -266,6 +294,9 @@ struct DashboardWidgetArgs {
     /// Chart value column for a SQL widget.
     #[serde(default)]
     value: Option<String>,
+    /// Rendering options for a chart widget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chart: Option<DashboardChartArgs>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -298,6 +329,9 @@ struct DashboardWidgetPatchArgs {
     column: Option<String>,
     label: Option<String>,
     value: Option<String>,
+    /// Replace the chart configuration. Omit to keep the current configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chart: Option<DashboardChartArgs>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -667,7 +701,7 @@ impl CsvExplorerMcp {
     }
 
     #[tool(
-        description = "Read a saved dashboard by id: dataset, shared filters, layout, and widgets with saved view ids, pinned analyses, or per-widget SQL. This tool only reads the definition; use get_dashboard_data to run it.",
+        description = "Read a saved dashboard by id: dataset, shared filters, layout, and widgets with saved view ids, pinned analyses, per-widget SQL, and chart settings. This tool only reads the definition; use get_dashboard_data to run it.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -689,7 +723,7 @@ impl CsvExplorerMcp {
     }
 
     #[tool(
-        description = "Run all widgets of a saved dashboard and return their current metric values or chart points using the dashboard's shared filters. Inspect applied_filters and ignored_filters on each widget. SQL filters apply only to matching output columns after SQL execution. Read-only and bounded: up to 12 widgets, 13 points per chart, and 1000 rows per SQL widget. It can run several queries and be slow on large datasets.",
+        description = "Run all widgets of a saved dashboard and return their current metric values or chart data using the dashboard's shared filters. Inspect applied_filters and ignored_filters on each widget. SQL filters apply only to matching output columns after SQL execution. Read-only and bounded: up to 12 widgets, up to 100 configurable categories per chart, and 1000 rows per SQL widget. It can run several queries and be slow on large datasets.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -815,7 +849,7 @@ impl CsvExplorerMcp {
     }
 
     #[tool(
-        description = "Create a saved dashboard over a saved dataset. Widgets can reference a saved view, pin an analytics query, or run their own SELECT/WITH query with SQL result columns. Requires dashboard writes in Settings → MCP.",
+        description = "Create a saved dashboard over a saved dataset. Widgets can reference a saved view, pin an analytics query, or run their own SELECT/WITH query with SQL result columns. Chart widgets accept chart.kind, chart.limit and chart.extra_series. Requires dashboard writes in Settings → MCP.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1163,7 +1197,92 @@ impl ServerHandler for CsvExplorerMcp {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io::BufReader;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+
     use super::*;
+
+    async fn list_datasets_error(endpoint: &Path) -> Value {
+        let client = IpcClient::with_endpoint(endpoint.to_owned());
+        let server = CsvExplorerMcp::new(Arc::new(client), None);
+        let result = server
+            .list_datasets(Parameters(ListDatasetsArgs {
+                limit: None,
+                cursor: None,
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        result.structured_content.expect("structured error")["error"].clone()
+    }
+
+    #[tokio::test]
+    async fn list_datasets_reports_a_missing_socket() {
+        let directory = tempfile::tempdir().expect("socket directory");
+        let endpoint = directory.path().join("mcp.sock");
+        let error = list_datasets_error(&endpoint).await;
+        assert_eq!(error["code"], "app_unavailable");
+        assert_eq!(error["reason"], "socket_missing");
+        assert!(error["message"].as_str().unwrap().contains("mcp.sock"));
+    }
+
+    #[tokio::test]
+    async fn list_datasets_reports_a_socket_with_no_listener() {
+        let directory = tempfile::tempdir().expect("socket directory");
+        let endpoint = directory.path().join("mcp.sock");
+        drop(UnixListener::bind(&endpoint).expect("bind socket"));
+        let error = list_datasets_error(&endpoint).await;
+        assert_eq!(error["reason"], "connection_refused");
+    }
+
+    #[tokio::test]
+    async fn list_datasets_reports_denied_socket_access() {
+        let directory = tempfile::tempdir().expect("socket directory");
+        let endpoint = directory.path().join("mcp.sock");
+        let _listener = UnixListener::bind(&endpoint).expect("bind socket");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o600))
+            .expect("deny directory traversal");
+        let error = list_datasets_error(&endpoint).await;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .expect("restore directory permissions");
+        assert_eq!(error["reason"], "permission_denied");
+    }
+
+    #[tokio::test]
+    async fn list_datasets_times_out_if_the_gui_does_not_answer_hello() {
+        let directory = tempfile::tempdir().expect("socket directory");
+        let endpoint = directory.path().join("mcp.sock");
+        let _listener = UnixListener::bind(&endpoint).expect("bind socket");
+        let error = list_datasets_error(&endpoint).await;
+        assert_eq!(error["reason"], "handshake_timeout");
+    }
+
+    #[tokio::test]
+    async fn list_datasets_reports_the_gui_protocol_mismatch() {
+        let directory = tempfile::tempdir().expect("socket directory");
+        let endpoint = directory.path().join("mcp.sock");
+        let listener = UnixListener::bind(&endpoint).expect("bind socket");
+        let gui = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept IPC client");
+            let hello = csvx_ipc::read_frame(&mut BufReader::new(&stream))
+                .expect("read IPC hello")
+                .expect("hello frame");
+            let hello: csvx_ipc::Request = serde_json::from_value(hello).expect("hello request");
+            assert_eq!(hello.method, csvx_ipc::methods::HELLO);
+            let mismatch = csvx_ipc::IpcError::new(
+                csvx_ipc::codes::PROTOCOL_MISMATCH,
+                "unsupported IPC protocol 1; expected 2",
+            );
+            csvx_ipc::write_frame(&mut stream, &csvx_ipc::Response::err(hello.id, mismatch))
+                .expect("write protocol mismatch");
+        });
+        let error = list_datasets_error(&endpoint).await;
+        gui.join().expect("GUI fixture");
+        assert_eq!(error["code"], "protocol_mismatch");
+        assert!(error["message"].as_str().unwrap().contains("expected 2"));
+    }
 
     #[test]
     fn exposes_dashboard_tools_and_resources() {

@@ -6,6 +6,77 @@ pub struct ColumnSpec {
     pub duck_type: String,
 }
 
+/// A column whose DuckDB type differs in a replacement file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnTypeChange {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// How a replacement CSV schema relates to the schema of a saved dataset.
+///
+/// Added columns are safe for existing dashboards and are reported separately.
+/// Missing columns and changed types block an update because dashboards, saved
+/// views and open tabs may still refer to the old schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportFormatCheck {
+    pub missing: Vec<String>,
+    pub added: Vec<ColumnSpec>,
+    pub changed_types: Vec<ColumnTypeChange>,
+}
+
+impl ImportFormatCheck {
+    pub fn is_compatible(&self) -> bool {
+        self.missing.is_empty() && self.changed_types.is_empty()
+    }
+
+    pub fn problem_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.missing.is_empty() {
+            parts.push(format!("missing columns: {}", self.missing.join(", ")));
+        }
+        if !self.changed_types.is_empty() {
+            let changes = self
+                .changed_types
+                .iter()
+                .map(|change| format!("{} ({} -> {})", change.name, change.from, change.to))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("changed column types: {changes}"));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Compares the existing dataset schema with the schema detected in a new file.
+pub fn check_import_format(existing: &[ColumnSpec], incoming: &[ColumnSpec]) -> ImportFormatCheck {
+    let mut result = ImportFormatCheck::default();
+    for old in existing {
+        let Some(new) = incoming.iter().find(|column| column.name == old.name) else {
+            result.missing.push(old.name.clone());
+            continue;
+        };
+        if !old
+            .duck_type
+            .trim()
+            .eq_ignore_ascii_case(new.duck_type.trim())
+        {
+            result.changed_types.push(ColumnTypeChange {
+                name: old.name.clone(),
+                from: old.duck_type.clone(),
+                to: new.duck_type.clone(),
+            });
+        }
+    }
+    for new in incoming {
+        if !existing.iter().any(|old| old.name == new.name) {
+            result.added.push(new.clone());
+        }
+    }
+    result
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CsvSpec {
     pub path: String,
@@ -168,4 +239,63 @@ pub struct ProgressEvent {
     pub pct: Option<f64>,
     pub rows: u64,
     pub total: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(name: &str, duck_type: &str) -> ColumnSpec {
+        ColumnSpec {
+            name: name.into(),
+            duck_type: duck_type.into(),
+        }
+    }
+
+    #[test]
+    fn import_format_check_reports_added_missing_and_changed_columns() {
+        let existing = vec![
+            column("id", "BIGINT"),
+            column("name", "VARCHAR"),
+            column("amount", "DOUBLE"),
+        ];
+        let incoming = vec![
+            column("id", "BIGINT"),
+            column("amount", "VARCHAR"),
+            column("region", "VARCHAR"),
+        ];
+        let check = check_import_format(&existing, &incoming);
+        assert!(!check.is_compatible());
+        assert_eq!(check.missing, ["name"]);
+        assert_eq!(
+            check.added,
+            [column("region", "VARCHAR")],
+            "new columns are reported but do not block an update"
+        );
+        assert_eq!(
+            check.changed_types,
+            [ColumnTypeChange {
+                name: "amount".into(),
+                from: "DOUBLE".into(),
+                to: "VARCHAR".into(),
+            }]
+        );
+        assert!(check.problem_summary().contains("missing columns: name"));
+        assert!(
+            check
+                .problem_summary()
+                .contains("changed column types: amount (DOUBLE -> VARCHAR)")
+        );
+    }
+
+    #[test]
+    fn import_format_check_allows_new_columns_and_type_case() {
+        let existing = vec![column("id", "BIGINT")];
+        let incoming = vec![column("id", "bigint"), column("region", "VARCHAR")];
+        let check = check_import_format(&existing, &incoming);
+        assert!(check.is_compatible());
+        assert!(check.missing.is_empty());
+        assert!(check.changed_types.is_empty());
+        assert_eq!(check.added.len(), 1);
+    }
 }

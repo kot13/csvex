@@ -6,8 +6,9 @@ use csvx_engine::{AnalyticsQuery, FilterOp};
 use serde::Deserialize;
 
 use crate::{
-    CreateDashboardParams, Dashboard, DashboardData, DashboardDetails, DashboardExecution,
-    DashboardWidget, DashboardWidgetInput, DashboardWidgetKind, DashboardWidgetLayout,
+    CreateDashboardParams, Dashboard, DashboardChart, DashboardData, DashboardDetails,
+    DashboardExecution, DashboardWidget, DashboardWidgetInput, DashboardWidgetKind,
+    DashboardWidgetLayout, MAX_DASHBOARD_CHART_POINTS, MAX_DASHBOARD_CHART_SERIES,
     MAX_DASHBOARD_WIDGETS, QueryService, ServiceError, TabHost, UpdateDashboardParams,
 };
 
@@ -24,6 +25,7 @@ pub struct WidgetPatch {
     pub column: Option<String>,
     pub label: Option<String>,
     pub value: Option<String>,
+    pub chart: Option<DashboardChart>,
     pub layout: Option<DashboardWidgetLayout>,
 }
 
@@ -58,6 +60,7 @@ impl WidgetPatch {
                 w.column.clear();
                 w.label.clear();
                 w.value.clear();
+                w.chart = DashboardChart::default();
             }
             w.kind = kind;
         }
@@ -75,6 +78,7 @@ impl WidgetPatch {
                 w.label.clear();
                 w.value.clear();
                 w.measure.clear();
+                w.chart.extra_series.clear();
             }
             w.sql = self.sql;
             w.view = self.view_id.unwrap_or_default();
@@ -91,6 +95,9 @@ impl WidgetPatch {
         }
         if let Some(v) = self.value {
             w.value = v;
+        }
+        if let Some(chart) = self.chart {
+            w.chart = chart;
         }
         if let Some(layout) = self.layout {
             w.layout = Some(layout);
@@ -145,6 +152,7 @@ impl DashboardCommit {
                 column: w.column.clone(),
                 label: w.label.clone(),
                 value: w.value.clone(),
+                chart: w.chart.clone(),
                 layout: w.layout,
             })
             .collect::<Vec<_>>();
@@ -253,6 +261,35 @@ impl DashboardCommit {
             } else if metric || label || value {
                 return Err(invalid(format!(
                     "widgets[{i}] column, label and value require sql"
+                )));
+            }
+            if w.kind == DashboardWidgetKind::Chart {
+                let chart = &w.chart;
+                if !(1..=MAX_DASHBOARD_CHART_POINTS).contains(&chart.limit) {
+                    return Err(invalid(format!(
+                        "widgets[{i}].chart.limit must be 1–{MAX_DASHBOARD_CHART_POINTS}"
+                    )));
+                }
+                let mut series = HashSet::from([if w.sql.is_some() {
+                    &w.value
+                } else {
+                    &w.measure
+                }
+                .trim()
+                .to_ascii_lowercase()]);
+                if (!chart.kind.supports_multiple_series() && !chart.extra_series.is_empty())
+                    || chart.extra_series.len() >= MAX_DASHBOARD_CHART_SERIES
+                    || chart.extra_series.iter().any(|name| {
+                        name.trim().is_empty() || !series.insert(name.to_ascii_lowercase())
+                    })
+                {
+                    return Err(invalid(format!(
+                        "widgets[{i}].chart.extra_series requires a line or 100% stacked chart with at most {MAX_DASHBOARD_CHART_SERIES} distinct numeric series including the primary value"
+                    )));
+                }
+            } else if w.chart != DashboardChart::default() {
+                return Err(invalid(format!(
+                    "widgets[{i}].chart requires a chart widget"
                 )));
             }
         }

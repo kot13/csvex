@@ -126,7 +126,7 @@ impl IpcServer {
         endpoint: PathBuf,
     ) -> Result<Self, IpcStartError> {
         let socket_dir = csvx_ipc::socket_dir(&endpoint);
-        csvx_ipc::ensure_socket_dir(&socket_dir)?;
+        csvx_ipc::ensure_private_dir(&socket_dir)?;
 
         if endpoint.exists() {
             if UnixStream::connect(&endpoint).is_ok() {

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use csvx_ipc::{
@@ -11,10 +12,20 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Mutex;
 
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("CSV Explorer is not running or MCP is disabled")]
-    AppUnavailable,
+    #[error("Cannot connect to CSV Explorer MCP socket at {endpoint:?}: {source}")]
+    Connect {
+        endpoint: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Timed out connecting to CSV Explorer MCP socket at {endpoint:?}")]
+    ConnectTimeout { endpoint: PathBuf },
+    #[error("Timed out waiting for CSV Explorer to respond to the IPC handshake at {endpoint:?}")]
+    HandshakeTimeout { endpoint: PathBuf },
     #[error("IPC protocol error: {0}")]
     Protocol(String),
     #[error("CSV Explorer error {code}: {message}")]
@@ -28,10 +39,13 @@ pub enum ClientError {
 impl ClientError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::AppUnavailable => "app_unavailable",
+            Self::Connect { .. } | Self::ConnectTimeout { .. } | Self::HandshakeTimeout { .. } => {
+                "app_unavailable"
+            }
             Self::Protocol(_) => "protocol_mismatch",
             Self::Ipc { code, .. } => match *code {
                 csvx_ipc::codes::MCP_DISABLED => "mcp_disabled",
+                csvx_ipc::codes::PROTOCOL_MISMATCH => "protocol_mismatch",
                 csvx_ipc::codes::DATASET_NOT_FOUND => "dataset_not_found",
                 csvx_ipc::codes::RESULT_NOT_FOUND => "result_not_found",
                 csvx_ipc::codes::VIEW_NOT_FOUND => "view_not_found",
@@ -52,11 +66,42 @@ impl ClientError {
         }
     }
 
+    pub(crate) fn connection_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Connect { source, .. } => Some(match source.kind() {
+                ErrorKind::NotFound => "socket_missing",
+                ErrorKind::PermissionDenied => "permission_denied",
+                ErrorKind::ConnectionRefused => "connection_refused",
+                _ => "connect_failed",
+            }),
+            Self::ConnectTimeout { .. } => Some("connect_timeout"),
+            Self::HandshakeTimeout { .. } => Some("handshake_timeout"),
+            _ => None,
+        }
+    }
+
     pub fn hint(&self) -> &'static str {
         match self {
-            Self::AppUnavailable => {
-                "Start CSV Explorer and enable MCP in Settings → MCP, then retry."
+            Self::Connect { source, .. } => match source.kind() {
+                ErrorKind::NotFound => {
+                    "Open the intended CSV Explorer workspace and check the MCP status in Settings."
+                }
+                ErrorKind::PermissionDenied => {
+                    "Check that the MCP host has permission to connect to the local Unix socket."
+                }
+                ErrorKind::ConnectionRefused => {
+                    "Check the MCP status in CSV Explorer. If the socket is left over from a previous run, restart the app."
+                }
+                _ => "Check the socket path and the MCP status in CSV Explorer.",
+            },
+            Self::ConnectTimeout { .. } | Self::HandshakeTimeout { .. } => {
+                "Check whether CSV Explorer is responsive, then retry."
             }
+            Self::Protocol(_)
+            | Self::Ipc {
+                code: csvx_ipc::codes::PROTOCOL_MISMATCH,
+                ..
+            } => "Restart the MCP client using the launcher from the open CSV Explorer build.",
             Self::Ipc {
                 code: csvx_ipc::codes::DATASET_NOT_FOUND,
                 ..
@@ -124,27 +169,37 @@ struct Connection {
 }
 
 impl Connection {
-    async fn connect(endpoint: &PathBuf) -> Result<Self, ClientError> {
-        let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(endpoint))
+    async fn connect(endpoint: &Path) -> Result<Self, ClientError> {
+        let stream = tokio::time::timeout(CONNECTION_TIMEOUT, UnixStream::connect(endpoint))
             .await
-            .map_err(|_| ClientError::AppUnavailable)?
-            .map_err(|_| ClientError::AppUnavailable)?;
+            .map_err(|_| ClientError::ConnectTimeout {
+                endpoint: endpoint.to_owned(),
+            })?
+            .map_err(|source| ClientError::Connect {
+                endpoint: endpoint.to_owned(),
+                source,
+            })?;
         let (read, write) = stream.into_split();
         let mut connection = Self {
             reader: BufReader::new(read),
             writer: write,
             next_id: 0,
         };
-        let hello = connection
-            .request(
+        let hello = tokio::time::timeout(
+            CONNECTION_TIMEOUT,
+            connection.request(
                 methods::HELLO,
                 serde_json::to_value(HelloParams {
                     protocol: PROTOCOL_VERSION,
                     client: "csv-explorer-mcp".into(),
                     pid: Some(std::process::id()),
                 })?,
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::HandshakeTimeout {
+            endpoint: endpoint.to_owned(),
+        })??;
         let hello: HelloResult = serde_json::from_value(hello)?;
         if hello.protocol != PROTOCOL_VERSION {
             return Err(ClientError::Protocol(format!(

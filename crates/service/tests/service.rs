@@ -5,8 +5,9 @@ use std::sync::Arc;
 use csvx_engine::analytics::{Aggregate, AggregateFn, AnalyticsQuery, AnalyticsSort};
 use csvx_engine::{EngineHandle, Filter, FilterOp, GridQuery};
 use csvx_service::{
-    DashboardDetails, DashboardExecution, DashboardWidgetData, DashboardWidgetDetails,
-    DashboardWidgetKind, QueryService, ResultSource, SavedViewDetails, ServiceError,
+    DashboardChart, DashboardChartKind, DashboardDetails, DashboardExecution, DashboardWidgetData,
+    DashboardWidgetDetails, DashboardWidgetKind, QueryService, ResultSource, SavedViewDetails,
+    ServiceError,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -545,6 +546,7 @@ fn pinned_dashboard_combines_local_and_shared_filters_without_a_view() {
             value: String::new(),
             analytics: Some(Box::new(definition.clone())),
             kind,
+            chart: Default::default(),
             layout: None,
         });
     }
@@ -600,6 +602,7 @@ fn dashboard_runs_widgets_with_filters_without_registering_results() {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                chart: Default::default(),
                 layout: None,
             },
             DashboardWidgetDetails {
@@ -613,6 +616,7 @@ fn dashboard_runs_widgets_with_filters_without_registering_results() {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                chart: Default::default(),
                 layout: None,
             },
             DashboardWidgetDetails {
@@ -626,6 +630,7 @@ fn dashboard_runs_widgets_with_filters_without_registering_results() {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                chart: Default::default(),
                 layout: None,
             },
             DashboardWidgetDetails {
@@ -639,6 +644,7 @@ fn dashboard_runs_widgets_with_filters_without_registering_results() {
                 column: String::new(),
                 label: String::new(),
                 value: String::new(),
+                chart: Default::default(),
                 layout: None,
             },
         ],
@@ -794,6 +800,7 @@ fn dashboard_sql_widgets_read_result_columns_and_filters() {
                         column: "amount".into(),
                         label: String::new(),
                         value: String::new(),
+                        chart: Default::default(),
                         layout: None,
                     },
                     DashboardWidgetDetails {
@@ -807,6 +814,7 @@ fn dashboard_sql_widgets_read_result_columns_and_filters() {
                         column: String::new(),
                         label: "label".into(),
                         value: "amount".into(),
+                        chart: Default::default(),
                         layout: None,
                     },
                 ],
@@ -839,4 +847,172 @@ fn dashboard_sql_widgets_read_result_columns_and_filters() {
             1
         );
     });
+}
+
+#[test]
+fn dashboard_charts_bound_categories_and_keep_line_series_aligned() {
+    let service = imported();
+    let sql = "SELECT 'Day ' || i AS day, CASE WHEN i = 3 THEN NULL ELSE i END AS clients,
+        CASE WHEN i > 3 THEN i * 2 END AS visits FROM range(1, 26) t(i) ORDER BY i";
+    let mut execution = DashboardExecution {
+        dashboard: serde_json::from_value(serde_json::json!({
+            "dashboard_id": "dash_calendar", "title": "Calendar", "dataset_id": "ds_basic",
+            "columns": 1, "filters": [], "widgets": [{
+                "widget_id": "widget_calendar", "kind": "chart", "title": "Days",
+                "sql": sql, "label": "day", "value": "clients"
+            }]
+        }))
+        .expect("legacy dashboard"),
+        views: HashMap::new(),
+    };
+    pollster::block_on(async {
+        let legacy = service
+            .run_dashboard(&execution)
+            .await
+            .expect("legacy dashboard");
+        assert!(
+            matches!(&legacy.widgets[0], DashboardWidgetData::Chart { points, line: None, truncated: true, .. }
+            if points.len() == 11 && points.last().unwrap().label == "Day 12")
+        );
+
+        execution.dashboard.widgets[0].chart = DashboardChart {
+            kind: DashboardChartKind::VerticalBar,
+            limit: 26,
+            ..DashboardChart::default()
+        };
+        let data = service.run_dashboard(&execution).await.expect("columns");
+        assert!(
+            matches!(&data.widgets[0], DashboardWidgetData::Chart { points, truncated: false, .. }
+            if points.len() == 24 && points.last().unwrap().label == "Day 25")
+        );
+
+        execution.dashboard.widgets[0].chart = DashboardChart {
+            kind: DashboardChartKind::Line,
+            limit: 20,
+            extra_series: vec!["visits".to_owned()],
+        };
+        let data = service.run_dashboard(&execution).await.expect("lines");
+        let DashboardWidgetData::Chart {
+            line: Some(line),
+            shown,
+            truncated,
+            ..
+        } = &data.widgets[0]
+        else {
+            panic!("expected line chart");
+        };
+        assert_eq!(line.series, ["clients", "visits"]);
+        assert_eq!((*shown, *truncated), (20, true));
+        assert_eq!(line.points[1].values, [Some(2.), None]);
+        assert_eq!(line.points[2].values, [None, None]);
+        assert_eq!(line.points[3].values, [Some(4.), Some(8.)]);
+        assert_eq!(line.points.last().unwrap().label, "Day 20");
+
+        let widget = &mut execution.dashboard.widgets[0];
+        widget.chart = DashboardChart {
+            kind: DashboardChartKind::Pie,
+            ..DashboardChart::default()
+        };
+        widget.sql = Some("SELECT i AS day, i AS clients FROM range(3) t(i)".into());
+        let data = service.run_dashboard(&execution).await.expect("pie");
+        assert!(matches!(
+            &data.widgets[0],
+            DashboardWidgetData::Chart {
+                shown: 2,
+                error: None,
+                ..
+            }
+        ));
+        execution.dashboard.widgets[0].sql = Some("SELECT 1 AS day, -1 AS clients".into());
+        let data = service
+            .run_dashboard(&execution)
+            .await
+            .expect("negative pie");
+        assert_eq!(data.widgets[0].error().unwrap().code, "pie_negative");
+    });
+}
+
+#[test]
+fn dashboard_stacked_columns_return_segment_counts_and_reject_negative_values() {
+    let service = imported();
+    let dashboard: DashboardDetails = serde_json::from_value(serde_json::json!({
+        "dashboard_id": "dash_share", "title": "Share", "dataset_id": "ds_basic",
+        "columns": 1, "filters": [], "widgets": [{
+            "widget_id": "widget_share", "kind": "chart", "title": "Daily share",
+            "sql": "SELECT * FROM (VALUES (1, 2, 6), (2, 0, 0), (3, 5, NULL), (4, 1, -3)) t(day, streak, others) ORDER BY day",
+            "label": "day", "value": "streak",
+            "chart": {"kind": "stacked_percent", "limit": 3, "extra_series": ["others"]}
+        }]
+    })).expect("stacked dashboard");
+    let mut execution = DashboardExecution {
+        dashboard,
+        views: HashMap::new(),
+    };
+    pollster::block_on(async {
+        let data = service
+            .run_dashboard(&execution)
+            .await
+            .expect("stacked data");
+        let DashboardWidgetData::Chart {
+            stacked: Some(stacked),
+            shown: 3,
+            truncated: true,
+            line: None,
+            ..
+        } = &data.widgets[0]
+        else {
+            panic!("expected three stacked columns: {:?}", data.widgets[0]);
+        };
+        assert_eq!(stacked.series, ["streak", "others"]);
+        assert_eq!(stacked.points[0].values, [Some(2.), Some(6.)]);
+        assert_eq!(stacked.points[1].values, [Some(0.), Some(0.)]);
+        assert_eq!(stacked.points[2].values, [Some(5.), None]);
+        execution.dashboard.widgets[0].chart.limit = 4;
+        let data = service
+            .run_dashboard(&execution)
+            .await
+            .expect("negative segment");
+        assert_eq!(data.widgets[0].error().unwrap().code, "stacked_negative");
+    });
+}
+
+#[test]
+fn dashboard_line_uses_grouped_aggregate_aliases_and_the_analysis_limit() {
+    let service = imported();
+    let dashboard = serde_json::from_value(serde_json::json!({
+        "dashboard_id": "dash_grouped", "title": "Grouped", "dataset_id": "ds_basic",
+        "columns": 1, "filters": [], "widgets": [{
+            "widget_id": "widget_grouped", "kind": "chart", "title": "Grouped values",
+            "measure": "clients",
+            "analytics": {
+                "group_by": ["id"], "limit": 2,
+                "sort": {"column": "id", "descending": false},
+                "aggregates": [
+                    {"function": "count", "column": "", "alias": "clients"},
+                    {"function": "sum", "column": "id", "alias": "total"}
+                ]
+            },
+            "chart": {"kind": "line", "limit": 25, "extra_series": ["total"]}
+        }]
+    }))
+    .expect("grouped dashboard");
+    let execution = DashboardExecution {
+        dashboard,
+        views: HashMap::new(),
+    };
+    let data = pollster::block_on(service.run_dashboard(&execution)).expect("grouped line");
+    let DashboardWidgetData::Chart {
+        line: Some(line),
+        shown: 2,
+        truncated: false,
+        ..
+    } = &data.widgets[0]
+    else {
+        panic!(
+            "expected line chart limited by analysis: {:?}",
+            data.widgets[0]
+        );
+    };
+    assert_eq!(line.series, ["clients", "total"]);
+    assert_eq!(line.points[1].values, [Some(1.), Some(2.)]);
 }

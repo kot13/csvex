@@ -21,7 +21,21 @@ fn main() {
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::INFO)
                 .init();
-            csvx_ui::run();
+            let data_dir = csvx_ipc::data_dir();
+            match csvx_ipc::acquire_instance_lock(&data_dir) {
+                Ok(Some(_lock)) => csvx_ui::run(),
+                Ok(None) => {
+                    eprintln!(
+                        "CSV Explorer is already running for this workspace: {}\nClose the other window or start with a different CSVX_DATA_DIR.",
+                        data_dir.display()
+                    );
+                    std::process::exit(1);
+                }
+                Err(error) => {
+                    tracing::warn!("failed to acquire workspace instance lock: {error}");
+                    csvx_ui::run();
+                }
+            }
         }
     }
 }

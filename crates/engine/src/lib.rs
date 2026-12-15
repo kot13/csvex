@@ -12,9 +12,9 @@ use duckdb::InterruptHandle;
 pub use analytics::{Aggregate, AggregateFn, AnalyticsQuery, AnalyticsSort};
 pub use error::{EngineError, EngineResult};
 pub use schema::{
-    Catalog, CatalogTable, ColumnNote, ColumnSpec, ColumnSum, CsvSpec, Filter, FilterOp, GridQuery,
-    Inspection, Page, ProgressEvent, QueryResult, SavedTable, SortKey, Stats, TableInfo,
-    TableNotes,
+    Catalog, CatalogTable, ColumnNote, ColumnSpec, ColumnSum, ColumnTypeChange, CsvSpec, Filter,
+    FilterOp, GridQuery, ImportFormatCheck, Inspection, Page, ProgressEvent, QueryResult,
+    SavedTable, SortKey, Stats, TableInfo, TableNotes, check_import_format,
 };
 
 pub type Reply<T> = async_channel::Sender<EngineResult<T>>;
@@ -25,6 +25,11 @@ pub(crate) enum Request {
         reply: Reply<Inspection>,
     },
     Import {
+        spec: CsvSpec,
+        table: String,
+        reply: Reply<TableInfo>,
+    },
+    ReplaceImport {
         spec: CsvSpec,
         table: String,
         reply: Reply<TableInfo>,
@@ -225,6 +230,13 @@ impl EngineHandle {
 
     pub async fn import(&self, spec: CsvSpec, table: String) -> EngineResult<TableInfo> {
         self.call(|reply| Request::Import { spec, table, reply })
+            .await
+    }
+
+    /// Replaces the rows and schema of a saved dataset with a CSV while keeping
+    /// its name, title and descriptions. The replacement is atomic.
+    pub async fn replace_import(&self, spec: CsvSpec, table: String) -> EngineResult<TableInfo> {
+        self.call(|reply| Request::ReplaceImport { spec, table, reply })
             .await
     }
 
