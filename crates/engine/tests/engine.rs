@@ -393,7 +393,16 @@ fn replacing_a_dataset_preserves_identity_notes_and_rolls_back_errors() {
 
         let replacement = dir.path().join("replacement.csv");
         let mut contents = std::fs::read_to_string(fixture("basic.csv")).expect("read");
-        contents.push_str("\n4,Delta,42.50,2026-01-04 12:00:00,plain\n");
+        // A Windows checkout may use CRLF. Keep the appended row in the same
+        // style: DuckDB's CSV sniffer rejects a file with mixed line endings.
+        let newline = if contents.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        contents.push_str(newline);
+        contents.push_str("4,Delta,42.50,2026-01-04 12:00:00,plain");
+        contents.push_str(newline);
         std::fs::write(&replacement, &contents).expect("write replacement");
         let incoming = engine
             .inspect(&replacement)
