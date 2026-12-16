@@ -108,8 +108,8 @@ jobs:
         shell: pwsh
         run: |
           cargo build --locked -p csvx-app --no-default-features
-          cargo run --locked -p xtask -- bundle --duckdb-library "$env:DUCKDB_LIB_DIR\duckdb.dll"
-          $archive = Get-ChildItem dist -Filter 'CSV-Explorer-*-x64.zip' | Select-Object -First 1
+          cargo run --locked -p xtask -- bundle --debug --duckdb-library "$env:DUCKDB_LIB_DIR\duckdb.dll"
+          $archive = Get-ChildItem dist -Filter 'CSV-Explorer-*.zip' | Select-Object -First 1
           if (-not $archive) { throw "No Windows archive was produced" }
           $extract = Join-Path $env:RUNNER_TEMP "csvx-windows-package"
           Expand-Archive -Path $archive.FullName -DestinationPath $extract -Force
