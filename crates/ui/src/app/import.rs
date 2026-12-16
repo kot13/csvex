@@ -383,7 +383,13 @@ impl Workspace {
             .primary()
             .icon(IconName::FolderOpen)
             .label(t!("app.open").to_string())
-            .tooltip(t!("app.open_hint").to_string())
+            .tooltip(
+                t!(
+                    "app.open_hint",
+                    shortcut = crate::desktop::primary_modifier()
+                )
+                .to_string(),
+            )
             .disabled(self.imports.busy() || self.picker_open)
             .on_click(cx.listener(|this, _, window, cx| this.open_file(window, cx)))
     }

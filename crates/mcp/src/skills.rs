@@ -30,15 +30,24 @@ fn skills_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     if let Ok(executable) = std::env::current_exe()
-        && let Some(bundle) = executable
-            .parent()
-            .map(|parent| parent.join("../Resources/skills"))
-        && bundle.is_dir()
+        && let Some(dir) = packaged_skills_dir(&executable)
     {
-        return Some(bundle);
+        return Some(dir);
     }
     let development = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills");
     development.is_dir().then_some(development)
+}
+
+/// Packaged layouts: `Contents/Resources/skills` in the macOS app bundle and
+/// `skills/` next to `csv-explorer.exe` in the Windows ZIP.
+fn packaged_skills_dir(executable: &std::path::Path) -> Option<PathBuf> {
+    let parent = executable.parent()?;
+    let bundle = parent.join("../Resources/skills");
+    if bundle.is_dir() {
+        return Some(bundle);
+    }
+    let beside = parent.join("skills");
+    beside.is_dir().then_some(beside)
 }
 
 pub fn instructions(has_skills: bool) -> String {
@@ -81,6 +90,22 @@ pub fn instructions(has_skills: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_skills_are_found_beside_the_executable() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let executable = scratch.path().join("csv-explorer.exe");
+        std::fs::create_dir_all(scratch.path().join("skills")).expect("skills dir");
+        assert_eq!(
+            packaged_skills_dir(&executable),
+            Some(scratch.path().join("skills"))
+        );
+        let empty = tempfile::tempdir().expect("empty tempdir");
+        assert_eq!(
+            packaged_skills_dir(&empty.path().join("csv-explorer.exe")),
+            None
+        );
+    }
 
     #[test]
     fn skill_reading_guidance_is_in_the_initial_server_instructions() {

@@ -8,8 +8,8 @@ app:
     en: Open CSV…
     ru: Открыть CSV…
   open_hint:
-    en: "Open CSV (⌘O)"
-    ru: "Открыть CSV (⌘O)"
+    en: "Open CSV (%{shortcut}O)"
+    ru: "Открыть CSV (%{shortcut}O)"
   new_tab:
     en: New tab
     ru: Новая вкладка
@@ -41,8 +41,8 @@ app:
     en: Exit Full Screen
     ru: Выйти из полноэкранного режима
   exit_fullscreen_hint:
-    en: "Exit Full Screen (⌃⌘F)"
-    ru: "Выйти из полноэкранного режима (⌃⌘F)"
+    en: "Exit Full Screen (%{shortcut})"
+    ru: "Выйти из полноэкранного режима (%{shortcut})"
   close:
     en: Close
     ru: Закрыть
@@ -99,6 +99,12 @@ library:
   actions:
     en: "Actions for «%{title}»"
     ru: "Действия с «%{title}»"
+  copy_id:
+    en: "Copy ID"
+    ru: "Скопировать ID"
+  id_copied:
+    en: "ID copied: %{id}"
+    ru: "ID скопирован: %{id}"
   rows:
     en: "Rows · %{count}"
     ru: "Строк · %{count}"
@@ -643,14 +649,14 @@ settings:
     en: Language
     ru: Язык
   language_hint:
-    en: Interface language. System follows macOS.
-    ru: Язык интерфейса. «Системная» следует настройкам macOS.
+    en: Interface language. System follows the operating system.
+    ru: Язык интерфейса. «Системная» следует языку системы.
   theme:
     en: Theme
     ru: Тема
   theme_hint:
-    en: Light, dark, or the macOS appearance.
-    ru: Светлая, тёмная или оформление macOS.
+    en: Light, dark, or the system appearance.
+    ru: Светлая, тёмная или оформление системы.
   density:
     en: Density
     ru: Плотность
@@ -686,17 +692,17 @@ settings:
       en: Enable MCP server
       ru: Включить MCP-сервер
     allow_write:
-      en: Allow MCP to modify data
-      ru: Разрешить MCP изменять данные
+      en: Allow MCP and Ask AI to modify data
+      ru: Разрешить MCP и «Спроси AI» изменять данные
     allow_write_hint:
-      en: When off, agents can run only read-only SQL. This is a guard, not a security sandbox.
-      ru: Когда выключено, агенты могут выполнять только читающие SQL-запросы. Это защита, а не песочница.
+      en: When off, MCP agents and Ask AI can run only read-only SQL. This is a guard, not a security sandbox.
+      ru: Когда выключено, агенты MCP и «Спроси AI» могут выполнять только читающие SQL-запросы. Это защита, а не песочница.
     allow_write_dashboards:
-      en: Allow MCP to create and edit dashboards
-      ru: Разрешить MCP создавать и изменять дашборды
+      en: Allow MCP and Ask AI to create and edit dashboards
+      ru: Разрешить MCP и «Спроси AI» создавать и изменять дашборды
     allow_write_dashboards_hint:
-      en: When off, dashboard tools only read. This is a guard, not a security sandbox.
-      ru: Когда выключено, инструменты дашбордов только читают. Это защита, а не песочница.
+      en: When off, dashboard tools and Ask AI only read dashboards. This is a guard, not a security sandbox.
+      ru: Когда выключено, инструменты дашбордов и «Спроси AI» только читают дашборды. Это защита, а не песочница.
     warning:
       en: Connected agents can read all datasets and export files. Enable MCP only for clients you trust.
       ru: Подключённые агенты видят все датасеты и могут экспортировать файлы. Включайте MCP только для доверенных клиентов.
@@ -761,8 +767,8 @@ settings:
         en: Paste the copied prompt into a local Codex chat and send it.
         ru: Вставьте скопированный запрос в локальный чат Codex и отправьте.
       codex_start:
-        en: Turn on MCP in this instance to prepare the Codex launcher.
-        ru: Включите MCP в этом экземпляре, чтобы подготовить запуск для Codex.
+        en: Turn on MCP in this instance to get the Codex connection command.
+        ru: Включите MCP в этом экземпляре, чтобы получить команду подключения Codex.
       codex_launcher_error:
         en: "Could not prepare the Codex launcher: %{message}"
         ru: "Не удалось подготовить запуск для Codex: %{message}"
@@ -779,12 +785,12 @@ settings:
       codex:
         en: >-
           Connect CSV Explorer as a local MCP server named csv-explorer. Run the command below to add the server or update its
-          registration to use the workspace launcher. Verify the command with codex mcp get csv-explorer. If codex is missing
-          from PATH, use the CLI bundled with the installed ChatGPT app
-          if available. Tell me if I need to restart Codex to activate the server.
+          registration to use the current CSV Explorer build. Verify the command with codex mcp get csv-explorer. If codex is
+          missing from PATH, use the CLI bundled with the installed ChatGPT app if available. Tell me if I need to restart
+          Codex to activate the server.
         ru: >-
           Подключи CSV Explorer как локальный MCP-сервер csv-explorer. Выполни команду ниже. Если сервер уже подключён,
-          обнови регистрацию, чтобы использовать команду запуска из рабочей области. Проверь команду через
+          обнови регистрацию, чтобы использовать текущую сборку CSV Explorer. Проверь команду через
           codex mcp get csv-explorer. Если codex не найден в PATH, используй CLI из установленного приложения ChatGPT,
           если он доступен. Скажи, нужен ли перезапуск Codex для активации сервера.
       claude:
@@ -804,6 +810,98 @@ settings:
   hint:
     en: Changes apply immediately and are saved on this Mac.
     ru: Изменения применяются сразу и сохраняются на этом Mac.
+  ai:
+    title:
+      en: Ask AI
+      ru: Спроси AI
+    description:
+      en: Download a model for Ask AI. Models run locally with llama.cpp and are never bundled with the app.
+      ru: Скачайте модель для «Спроси AI». Модели работают локально через llama.cpp и не входят в пакет приложения.
+    privacy:
+      en: Models download from Hugging Face only when you press Download. The file goes to the workspace data folder; datasets and chat stay on this Mac.
+      ru: Модели скачиваются с Hugging Face только после нажатия «Скачать». Файл сохраняется в каталог данных рабочего пространства; датасеты и переписка остаются на этом Mac.
+    selected_model:
+      en: Selected model
+      ru: Выбранная модель
+    selected_model_hint:
+      en: Download a model below, then choose Use.
+      ru: Скачайте модель ниже и нажмите «Использовать».
+    selected_model_ready:
+      en: "%{model} is ready."
+      ru: "Модель %{model} готова."
+    no_model:
+      en: No model selected
+      ru: Модель не выбрана
+    open_assistant:
+      en: Open Ask AI
+      ru: Открыть «Спроси AI»
+    download:
+      en: Download
+      ru: Скачать
+    use:
+      en: Use
+      ru: Использовать
+    delete:
+      en: Delete
+      ru: Удалить
+    confirm_delete:
+      en: "Delete %{model}?"
+      ru: "Удалить модель %{model}?"
+    delete_detail:
+      en: The downloaded model file will be removed from this Mac. You can download it again later.
+      ru: Скачанный файл модели будет удалён с этого Mac. Его можно будет скачать снова.
+    deleted:
+      en: "%{model} was deleted."
+      ru: "Модель %{model} удалена."
+    delete_failed:
+      en: "Could not delete model: %{message}"
+      ru: "Не удалось удалить модель: %{message}"
+    selected:
+      en: Selected
+      ru: Выбрана
+    downloading:
+      en: "Downloading %{done} of %{total}"
+      ru: "Скачано %{done} из %{total}"
+    download_failed:
+      en: "Download failed: %{message}"
+      ru: "Не удалось скачать модель: %{message}"
+    cancelled:
+      en: Download cancelled.
+      ru: Загрузка отменена.
+    downloaded:
+      en: "%{model} is ready."
+      ru: "Модель %{model} готова."
+    cancel:
+      en: Cancel
+      ru: Отмена
+    context:
+      en: Context size
+      ru: Размер контекста
+    context_hint:
+      en: Tokens available for instructions, datasets, and history. Larger values use more memory.
+      ru: Количество токенов для инструкций, датасетов и истории. Большие значения требуют больше памяти.
+    max_output:
+      en: Maximum response
+      ru: Максимальный ответ
+    max_output_hint:
+      en: Token limit for one model response.
+      ru: Лимит токенов для одного ответа модели.
+    tools_hint:
+      en: Read-only tools run automatically. SQL, exports, and data changes ask for confirmation first. MCP write settings still apply.
+      ru: Инструменты только для чтения запускаются автоматически. Для SQL, экспорта и изменения данных сначала запрашивается подтверждение. Настройки записи MCP продолжают действовать.
+    about:
+      balanced:
+        en: Recommended balance of quality and download size.
+        ru: Рекомендуемый баланс качества и размера.
+      quality:
+        en: Better quality than Q4_K_M with a larger download.
+        ru: Лучше качество, чем у Q4_K_M, но файл больше.
+      large:
+        en: Better reasoning, but slower and needs more memory.
+        ru: Лучше рассуждения, но медленнее и требует больше памяти.
+      largest:
+        en: Best reasoning, but the slowest option and needs the most memory.
+        ru: Лучшие рассуждения, но самый медленный вариант и требует больше всего памяти.
 
 status:
   ready:
@@ -829,6 +927,135 @@ error:
   no_file:
     en: No file selected.
     ru: Файл не выбран.
+
+assistant:
+  title:
+    en: Ask AI
+    ru: Спроси AI
+  no_model:
+    en: No model selected
+    ru: Модель не выбрана
+  input_placeholder:
+    en: Ask about your data…
+    ru: Спросите о данных…
+  empty:
+    en: Ask a question about a dataset, or ask for SQL.
+    ru: Задайте вопрос о датасете или попросите написать SQL.
+  mention:
+    hint:
+      en: "Type @ to insert a dataset, view, dashboard, SQL query, or widget ID."
+      ru: "Введите @, чтобы вставить ID датасета, представления, дашборда, SQL-запроса или виджета."
+    no_results:
+      en: "No matching elements."
+      ru: "Подходящих элементов нет."
+    widget:
+      en: Widget
+      ru: Виджет
+  new_chat:
+    en: New chat
+    ru: Новый чат
+  export:
+    en: Download chat history
+    ru: Скачать историю чата
+  export_saved:
+    en: "Chat history saved to %{file}."
+    ru: "История чата сохранена в %{file}."
+  export_failed:
+    en: "Could not save chat history: %{message}"
+    ru: "Не удалось сохранить историю чата: %{message}"
+  open_settings:
+    en: Ask AI settings
+    ru: Настройки «Спроси AI»
+  ask_ai:
+    en: Ask AI
+    ru: Спроси AI
+  send:
+    en: Send
+    ru: Отправить
+  stop:
+    en: Stop
+    ru: Остановить
+  not_installed:
+    en: Download a local model in Settings → Ask AI to start chatting.
+    ru: Скачайте локальную модель в разделе «Настройки → Спроси AI», чтобы начать чат.
+  no_model_selected:
+    en: Select a downloaded model in Settings → Ask AI.
+    ru: Выберите скачанную модель в разделе «Настройки → Спроси AI».
+  start_error:
+    en: "Could not start Ask AI: %{message}"
+    ru: "Не удалось запустить «Спроси AI»: %{message}"
+  worker_stopped:
+    en: The Ask AI worker stopped unexpectedly. Try again.
+    ru: Поток «Спроси AI» неожиданно остановился. Попробуйте ещё раз.
+  error:
+    context_too_long:
+      en: The conversation and tool definitions do not fit in the context window. Increase the context size in Settings → Ask AI or start a new chat.
+      ru: Переписка и описания инструментов не помещаются в контекст. Увеличьте размер контекста в разделе «Настройки → Спроси AI» или начните новый чат.
+    output_limit_too_large:
+      en: The response limit is too large for the selected context size.
+      ru: Лимит ответа слишком велик для выбранного размера контекста.
+    incomplete_tool_call:
+      en: The model returned an incomplete tool call. Try again, or raise the response limit.
+      ru: Модель вернула незавершённый вызов инструмента. Повторите попытку или увеличьте лимит ответа.
+    empty_response:
+      en: The model returned an empty response.
+      ru: Модель вернула пустой ответ.
+    too_many_tool_steps:
+      en: The model reached the tool-call limit for one question.
+      ru: Модель достигла лимита вызовов инструментов для одного вопроса.
+    engine:
+      en: "Ask AI error: %{message}"
+      ru: "Ошибка «Спроси AI»: %{message}"
+    model_load:
+      en: "Could not load the local model: %{message}"
+      ru: "Не удалось загрузить локальную модель: %{message}"
+  status:
+    loading:
+      en: Loading model…
+      ru: Загружаем модель…
+    generating:
+      en: Generating…
+      ru: Генерируем ответ…
+    confirming:
+      en: Waiting for confirmation
+      ru: Ожидаем подтверждение
+  telemetry:
+    en: "%{time} s · %{tokens} tokens"
+    ru: "%{time} с · %{tokens} токенов"
+  tool:
+    title:
+      en: Tool call
+      ru: Вызов инструмента
+    pending:
+      en: Needs confirmation
+      ru: Нужно подтверждение
+    running:
+      en: Running
+      ru: Выполняется
+    done:
+      en: Done
+      ru: Готово
+    failed:
+      en: Failed
+      ru: Ошибка
+    cancelled:
+      en: Cancelled
+      ru: Отменено
+    confirm:
+      en: Allow this tool call? It can change data, files, or the workspace.
+      ru: Разрешить этот вызов? Он может изменить данные, файлы или рабочее пространство.
+    allow:
+      en: Allow
+      ru: Разрешить
+    reject:
+      en: Reject
+      ru: Отклонить
+    arguments:
+      en: Arguments
+      ru: Аргументы
+    result:
+      en: Result
+      ru: Результат
 
 sql:
   title:
@@ -924,6 +1151,15 @@ dashboards:
   edit_sql_widget:
     en: Edit SQL widget
     ru: Изменить SQL-виджет
+  edit_sql:
+    en: Edit SQL
+    ru: Изменить SQL
+  edit_sql_hint:
+    en: Saving replaces the widget's current source with this SQL.
+    ru: Сохранение заменит текущий источник виджета этим SQL.
+  sql_unavailable:
+    en: Could not build SQL for this widget. Re-run its analysis and try again.
+    ru: Не удалось построить SQL для виджета. Пересчитайте анализ и попробуйте снова.
   sql_required:
     en: Enter a SQL query.
     ru: Введите SQL-запрос.
@@ -942,6 +1178,9 @@ dashboards:
   sql_check_required:
     en: Check the current query before adding.
     ru: Проверьте текущий запрос перед добавлением.
+  sql_option_required:
+    en: Choose a metric or chart.
+    ru: Выберите метрику или график.
   sql_widget_no_columns:
     en: The query has no numeric columns.
     ru: В запросе нет числовых колонок.
@@ -1005,12 +1244,12 @@ dashboards:
   remove_widget:
     en: Remove widget
     ru: Удалить виджет
-  move_left:
-    en: Move left
-    ru: Переместить влево
-  move_right:
-    en: Move right
-    ru: Переместить вправо
+  copy_widget_id:
+    en: Copy widget ID
+    ru: Скопировать ID виджета
+  widget_id_copied:
+    en: "Widget ID copied: %{id}"
+    ru: "ID виджета скопирован: %{id}"
   open_source:
     en: Open saved view
     ru: Открыть представление

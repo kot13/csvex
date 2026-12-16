@@ -1,3 +1,4 @@
+mod assistant_ui;
 mod dashboard_chart;
 mod dashboards_ui;
 mod import;
@@ -10,15 +11,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use csvx_assistant::{LocalAssistant, RunState};
 use csvx_engine::{EngineError, EngineHandle, GridQuery, ProgressEvent, QueryResult, ResultTable};
 use csvx_service::{
     ActiveDatasetContext, DashboardCommit, DashboardDetails, DashboardExecution, DashboardPage,
-    McpController, McpStatus, QueryService, ResultSource, SavedViewDetails, SavedViewPage,
-    ServiceError, TabHost, TabInfo,
+    LocalToolHost, McpController, McpStatus, QueryService, ResultSource, SavedViewDetails,
+    SavedViewPage, ServiceError, TabHost, TabInfo,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{CompletionMenuOptions, Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{
+    CompletionMenuOptions, Editor, EditorState, InputEvent, TextareaState,
+};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
@@ -67,7 +71,7 @@ enum McpClient {
 impl McpClient {
     fn connection_command(self, executable: &Path, data_dir: &Path) -> String {
         match self {
-            Self::Codex => csvx_ipc::codex_add_command(data_dir),
+            Self::Codex => csvx_ipc::codex_add_command(executable, data_dir),
             Self::Claude => csvx_ipc::claude_add_command(executable, data_dir),
             Self::Dsh => csvx_ipc::dsh_patch(executable, data_dir),
         }
@@ -93,6 +97,7 @@ enum McpCopy {
 enum SettingsSection {
     General,
     Mcp,
+    AskAi,
 }
 
 enum UiCommand {
@@ -303,6 +308,22 @@ pub struct Workspace {
     sql_running: bool,
     sql_exporting: bool,
     sql_export_status: Option<String>,
+    assistant: LocalAssistant,
+    assistant_messages: Vec<assistant_ui::ChatItem>,
+    assistant_trace: assistant_ui::ChatTrace,
+    assistant_chat_id: String,
+    assistant_input: Entity<TextareaState>,
+    assistant_running: bool,
+    assistant_panel_open: bool,
+    assistant_mention_index: usize,
+    assistant_mention_suppressed: bool,
+    assistant_mention_scroll: ScrollHandle,
+    assistant_state: RunState,
+    assistant_scroll: ScrollHandle,
+    assistant_exporting: bool,
+    assistant_notice: Option<String>,
+    local_download: Option<assistant_ui::LocalDownload>,
+    local_ai_notice: Option<String>,
     mcp: McpController,
     mcp_status: McpStatus,
     mcp_client: McpClient,
@@ -471,7 +492,40 @@ impl Workspace {
         })
         .detach();
         let tab_host: Arc<dyn TabHost> = Arc::new(WorkspaceTabHost { tx: tab_tx });
-        let mcp = McpController::new(query.clone(), tab_host);
+        let mcp = McpController::new(query.clone(), tab_host.clone());
+        let assistant_tool_host: Arc<dyn csvx_assistant::ToolHost> =
+            Arc::new(LocalToolHost::new(query.clone(), tab_host));
+        let (assistant_tx, assistant_rx) = async_channel::unbounded();
+        let restored_chat = if temporary_workspace {
+            None
+        } else {
+            assistant_ui::load_assistant_chat()
+        };
+        let assistant = LocalAssistant::new(assistant_tool_host, assistant_tx);
+        if let Some(chat) = &restored_chat
+            && let Err(error) = assistant.restore_history(chat.turns.clone())
+        {
+            tracing::warn!("failed to restore Ask AI chat history: {error}");
+        }
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = assistant_rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_assistant_event(event, cx);
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.assistant_running {
+                    this.assistant_running = false;
+                    this.assistant_state = RunState::Idle;
+                    this.assistant_messages.push(assistant_ui::ChatItem::Error(
+                        t!("assistant.worker_stopped").to_string(),
+                    ));
+                    this.assistant_scroll.scroll_to_bottom();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         query.set_allow_write(settings.mcp_allow_write_sql);
         if settings.mcp_enabled {
             mcp.start();
@@ -507,6 +561,31 @@ impl Workspace {
                 cx.notify();
             }
         })
+        .detach();
+
+        let assistant_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 5)
+                .placeholder(t!("assistant.input_placeholder").to_string())
+                .submit_on_enter(true)
+        });
+        cx.subscribe_in(
+            &assistant_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.assistant_mention_index = 0;
+                    this.assistant_mention_suppressed = false;
+                    this.assistant_mention_scroll.scroll_to_item(0);
+                    cx.notify()
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.send_assistant_message(window, cx)
+                }
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                _ => {}
+            },
+        )
         .detach();
 
         let session = (!temporary_workspace).then(Session::load).flatten();
@@ -545,6 +624,31 @@ impl Workspace {
             sql_running: false,
             sql_exporting: false,
             sql_export_status: None,
+            assistant,
+            assistant_messages: restored_chat
+                .as_ref()
+                .map(|chat| chat.messages.clone())
+                .unwrap_or_default(),
+            assistant_trace: restored_chat
+                .as_ref()
+                .map(|chat| chat.trace.clone())
+                .unwrap_or_default(),
+            assistant_chat_id: restored_chat
+                .as_ref()
+                .map(|chat| chat.chat_id.clone())
+                .unwrap_or_else(|| assistant_ui::new_chat_id(None)),
+            assistant_input,
+            assistant_running: false,
+            assistant_panel_open: false,
+            assistant_mention_index: 0,
+            assistant_mention_suppressed: false,
+            assistant_mention_scroll: ScrollHandle::new(),
+            assistant_state: RunState::Idle,
+            assistant_scroll: ScrollHandle::new(),
+            assistant_exporting: false,
+            assistant_notice: None,
+            local_download: None,
+            local_ai_notice: None,
             mcp,
             mcp_status,
             mcp_client: McpClient::Codex,
@@ -565,6 +669,20 @@ impl Workspace {
             view_notice: None,
         };
 
+        let mention_keys_workspace = cx.weak_entity();
+        let mention_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(workspace) = mention_keys_workspace.upgrade() else {
+                return;
+            };
+            let handled = workspace.update(cx, |this, cx| {
+                this.handle_assistant_mention_key(&event.keystroke, window, cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        });
+        workspace.subscriptions.push(mention_keys);
+
         workspace.show_library(window, cx);
         if let Ok(path) = std::env::var("CSVX_OPEN_FILE") {
             workspace.inspect_path(PathBuf::from(path), window, cx);
@@ -573,12 +691,15 @@ impl Workspace {
         {
             workspace.restore_session(session, window, cx);
         }
+        if std::env::var_os("CSVX_OPEN_ASSISTANT").is_some() {
+            workspace.open_assistant(window, cx);
+        }
         if let Some(section) = std::env::var_os("CSVX_OPEN_SETTINGS") {
             workspace.settings_open = true;
-            workspace.settings_section = if section == "mcp" {
-                SettingsSection::Mcp
-            } else {
-                SettingsSection::General
+            workspace.settings_section = match section.to_string_lossy().as_ref() {
+                "mcp" => SettingsSection::Mcp,
+                "ai" | "ask_ai" | "ask-ai" | "local_ai" | "local-ai" => SettingsSection::AskAi,
+                _ => SettingsSection::General,
             };
         }
         workspace
@@ -1168,6 +1289,16 @@ impl Workspace {
                     })
                     .child(div().flex_1())
                     .child(
+                        Button::new("sql-ask-ai")
+                            .small()
+                            .outline()
+                            .icon(IconName::Sparkles)
+                            .label(t!("assistant.ask_ai").to_string())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_assistant(window, cx)),
+                            ),
+                    )
+                    .child(
                         Button::new("sql-run")
                             .label(t!("sql.run").to_string())
                             .primary()
@@ -1259,11 +1390,14 @@ impl Workspace {
             .child(result)
     }
 
-    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.apply(cx);
         self.settings.save();
         self.query
             .set_allow_write(self.settings.mcp_allow_write_sql);
+        self.assistant_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("assistant.input_placeholder").to_string(), window, cx)
+        });
         desktop::update_menus(cx);
         cx.notify();
     }
@@ -1689,6 +1823,7 @@ impl Workspace {
         }
 
         let sql_active = matches!(self.screen, Screen::Sql);
+        let assistant_active = self.assistant_panel_open;
         div()
             .flex()
             .items_center()
@@ -1734,6 +1869,22 @@ impl Workspace {
                 div()
                     .flex_shrink_0()
                     .rounded_md()
+                    .when(assistant_active, |this| this.bg(cx.theme().table_active))
+                    .child(
+                        Button::new("tab-assistant")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Sparkles)
+                            .label(t!("assistant.title").to_string())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_assistant(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .rounded_md()
                     .when(sql_active, |this| this.bg(cx.theme().table_active))
                     .child(
                         Button::new("tab-sql")
@@ -1755,7 +1906,13 @@ impl Workspace {
                         .ghost()
                         .icon(IconName::Minimize2)
                         .accessibility_label(t!("app.exit_fullscreen").to_string())
-                        .tooltip(t!("app.exit_fullscreen_hint").to_string())
+                        .tooltip(
+                            t!(
+                                "app.exit_fullscreen_hint",
+                                shortcut = desktop::fullscreen_shortcut()
+                            )
+                            .to_string(),
+                        )
                         .on_click(|_, window, _| window.toggle_fullscreen()),
                 )
             })
@@ -1765,10 +1922,12 @@ impl Workspace {
         let title = match self.settings_section {
             SettingsSection::General => t!("settings.general").to_string(),
             SettingsSection::Mcp => t!("settings.mcp.title").to_string(),
+            SettingsSection::AskAi => t!("settings.ai.title").to_string(),
         };
         let body: AnyElement = match self.settings_section {
             SettingsSection::General => self.render_general_settings(cx).into_any_element(),
             SettingsSection::Mcp => self.render_mcp_settings(cx).into_any_element(),
+            SettingsSection::AskAi => self.render_ask_ai_settings(cx).into_any_element(),
         };
         let selected_bg = cx.theme().table_active;
         let hover_bg = cx.theme().muted.opacity(0.35);
@@ -1845,6 +2004,13 @@ impl Workspace {
                         t!("settings.mcp.title").to_string(),
                         IconName::Plug,
                         SettingsSection::Mcp,
+                        cx,
+                    ))
+                    .child(nav_item(
+                        "settings-nav-ai",
+                        t!("settings.ai.title").to_string(),
+                        IconName::Sparkles,
+                        SettingsSection::AskAi,
                         cx,
                     ))
                     .child(div().flex_1())
@@ -1970,8 +2136,12 @@ impl Workspace {
                 SettingsChoice::Locale(value) => this.settings.locale = value,
                 SettingsChoice::Theme(value) => this.settings.theme = value,
                 SettingsChoice::Density(value) => this.settings.density = value,
+                SettingsChoice::LocalContext(value) => this.settings.local_context_tokens = value,
+                SettingsChoice::LocalMaxOutput(value) => {
+                    this.settings.local_max_output_tokens = value
+                }
             }
-            this.apply_settings(cx);
+            this.apply_settings(window, cx);
             this.library.search.update(cx, |input, cx| {
                 input.set_placeholder(t!("library.search").to_string(), window, cx)
             });
@@ -2081,6 +2251,8 @@ enum SettingsChoice {
     Locale(LocaleSetting),
     Theme(ThemeSetting),
     Density(Density),
+    LocalContext(u32),
+    LocalMaxOutput(u32),
 }
 
 impl Render for Workspace {
@@ -2120,6 +2292,9 @@ impl Render for Workspace {
             Screen::Sql => self.render_sql(cx).into_any_element(),
             Screen::Dashboard(index) => self.render_dashboard(*index, window, cx),
         };
+        let assistant_panel = self
+            .assistant_panel_open
+            .then(|| self.render_assistant_panel(window, cx).into_any_element());
         let presenting = self.active_dashboard(cx).is_some_and(|tab| tab.presenting);
         let tabs: Option<AnyElement> = if presenting {
             None
@@ -2162,6 +2337,7 @@ impl Render for Workspace {
 
         div()
             .id("csv-explorer")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -2252,6 +2428,7 @@ impl Render for Workspace {
                     )
                 },
             )
+            .when_some(assistant_panel, |this, panel| this.child(panel))
             .into_any_element()
     }
 }
@@ -2333,6 +2510,222 @@ mod tests {
     use super::McpClient;
 
     #[test]
+    fn local_ai_strings_exist_in_both_locales() {
+        let keys = [
+            "assistant.title",
+            "assistant.input_placeholder",
+            "assistant.tool.confirm",
+            "assistant.tool.allow",
+            "assistant.tool.reject",
+            "assistant.telemetry",
+            "assistant.worker_stopped",
+            "assistant.start_error",
+            "assistant.export_saved",
+            "assistant.export_failed",
+            "assistant.error.context_too_long",
+            "assistant.error.output_limit_too_large",
+            "assistant.error.incomplete_tool_call",
+            "assistant.error.empty_response",
+            "assistant.error.too_many_tool_steps",
+            "assistant.error.engine",
+            "assistant.error.model_load",
+            "settings.ai.title",
+            "settings.ai.download",
+            "settings.ai.use",
+            "settings.ai.delete",
+            "settings.ai.confirm_delete",
+            "settings.ai.delete_detail",
+            "settings.ai.deleted",
+            "settings.ai.delete_failed",
+            "settings.ai.downloading",
+            "settings.ai.downloaded",
+            "settings.ai.download_failed",
+            "settings.ai.context",
+            "settings.ai.max_output",
+        ];
+        for locale in ["en", "ru"] {
+            for key in keys {
+                let text = match key {
+                    "assistant.title" => t!("assistant.title", locale = locale).to_string(),
+                    "assistant.input_placeholder" => {
+                        t!("assistant.input_placeholder", locale = locale).to_string()
+                    }
+                    "assistant.tool.confirm" => {
+                        t!("assistant.tool.confirm", locale = locale).to_string()
+                    }
+                    "assistant.tool.allow" => {
+                        t!("assistant.tool.allow", locale = locale).to_string()
+                    }
+                    "assistant.tool.reject" => {
+                        t!("assistant.tool.reject", locale = locale).to_string()
+                    }
+                    "assistant.telemetry" => t!(
+                        "assistant.telemetry",
+                        locale = locale,
+                        time = "1.2",
+                        tokens = "1 000"
+                    )
+                    .to_string(),
+                    "assistant.worker_stopped" => {
+                        t!("assistant.worker_stopped", locale = locale).to_string()
+                    }
+                    "assistant.start_error" => {
+                        t!("assistant.start_error", locale = locale, message = "error").to_string()
+                    }
+                    "assistant.export_saved" => t!(
+                        "assistant.export_saved",
+                        locale = locale,
+                        file = "ask-ai-chat.json"
+                    )
+                    .to_string(),
+                    "assistant.export_failed" => t!(
+                        "assistant.export_failed",
+                        locale = locale,
+                        message = "error"
+                    )
+                    .to_string(),
+                    "assistant.error.context_too_long" => {
+                        t!("assistant.error.context_too_long", locale = locale).to_string()
+                    }
+                    "assistant.error.output_limit_too_large" => {
+                        t!("assistant.error.output_limit_too_large", locale = locale).to_string()
+                    }
+                    "assistant.error.incomplete_tool_call" => {
+                        t!("assistant.error.incomplete_tool_call", locale = locale).to_string()
+                    }
+                    "assistant.error.empty_response" => {
+                        t!("assistant.error.empty_response", locale = locale).to_string()
+                    }
+                    "assistant.error.too_many_tool_steps" => {
+                        t!("assistant.error.too_many_tool_steps", locale = locale).to_string()
+                    }
+                    "assistant.error.engine" => {
+                        t!("assistant.error.engine", locale = locale, message = "error").to_string()
+                    }
+                    "assistant.error.model_load" => t!(
+                        "assistant.error.model_load",
+                        locale = locale,
+                        message = "error"
+                    )
+                    .to_string(),
+                    "settings.ai.title" => t!("settings.ai.title", locale = locale).to_string(),
+                    "settings.ai.download" => {
+                        t!("settings.ai.download", locale = locale).to_string()
+                    }
+                    "settings.ai.use" => t!("settings.ai.use", locale = locale).to_string(),
+                    "settings.ai.delete" => t!("settings.ai.delete", locale = locale).to_string(),
+                    "settings.ai.confirm_delete" => t!(
+                        "settings.ai.confirm_delete",
+                        locale = locale,
+                        model = "Qwen"
+                    )
+                    .to_string(),
+                    "settings.ai.delete_detail" => {
+                        t!("settings.ai.delete_detail", locale = locale).to_string()
+                    }
+                    "settings.ai.deleted" => {
+                        t!("settings.ai.deleted", locale = locale, model = "Qwen").to_string()
+                    }
+                    "settings.ai.delete_failed" => t!(
+                        "settings.ai.delete_failed",
+                        locale = locale,
+                        message = "error"
+                    )
+                    .to_string(),
+                    "settings.ai.downloading" => t!(
+                        "settings.ai.downloading",
+                        locale = locale,
+                        done = "1 MB",
+                        total = "2 MB"
+                    )
+                    .to_string(),
+                    "settings.ai.downloaded" => {
+                        t!("settings.ai.downloaded", locale = locale, model = "Qwen").to_string()
+                    }
+                    "settings.ai.download_failed" => t!(
+                        "settings.ai.download_failed",
+                        locale = locale,
+                        message = "error"
+                    )
+                    .to_string(),
+                    "settings.ai.context" => t!("settings.ai.context", locale = locale).to_string(),
+                    "settings.ai.max_output" => {
+                        t!("settings.ai.max_output", locale = locale).to_string()
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(!text.is_empty(), "{locale} {key}");
+            }
+        }
+        assert_eq!(t!("assistant.title", locale = "en").to_string(), "Ask AI");
+        assert_eq!(
+            t!("assistant.title", locale = "ru").to_string(),
+            "Спроси AI"
+        );
+        assert_eq!(
+            t!(
+                "assistant.telemetry",
+                locale = "en",
+                time = "1.2",
+                tokens = "1 000"
+            )
+            .to_string(),
+            "1.2 s · 1 000 tokens"
+        );
+        assert_eq!(
+            t!(
+                "assistant.telemetry",
+                locale = "ru",
+                time = "1.2",
+                tokens = "1 000"
+            )
+            .to_string(),
+            "1.2 с · 1 000 токенов"
+        );
+        assert_eq!(t!("settings.ai.title", locale = "en").to_string(), "Ask AI");
+        assert_eq!(
+            t!("settings.ai.title", locale = "ru").to_string(),
+            "Спроси AI"
+        );
+        assert_ne!(
+            t!("assistant.tool.confirm", locale = "en").to_string(),
+            t!("assistant.tool.confirm", locale = "ru").to_string()
+        );
+    }
+
+    #[test]
+    fn renamed_ask_ai_strings_exist_in_both_locales() {
+        macro_rules! assert_localized {
+            ($($key:literal),+ $(,)?) => {
+                $(
+                    let en = t!($key, locale = "en").to_string();
+                    let ru = t!($key, locale = "ru").to_string();
+                    assert!(!en.is_empty(), "en {}", $key);
+                    assert!(!ru.is_empty(), "ru {}", $key);
+                )+
+            };
+        }
+        assert_localized!(
+            "assistant.open_settings",
+            "assistant.ask_ai",
+            "assistant.not_installed",
+            "assistant.no_model_selected",
+            "assistant.export",
+            "assistant.worker_stopped",
+            "settings.ai.open_assistant",
+            "settings.ai.description",
+            "settings.mcp.allow_write",
+            "settings.mcp.allow_write_hint",
+            "settings.mcp.allow_write_dashboards",
+            "settings.mcp.allow_write_dashboards_hint",
+        );
+        assert_eq!(
+            t!("assistant.ask_ai", locale = "ru").to_string(),
+            "Спроси AI"
+        );
+    }
+
+    #[test]
     fn mcp_connection_clipboard_localizes_prompts_and_preserves_commands() {
         let exe = Path::new("/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer");
         let data_dir = Path::new("/tmp/csvx data");
@@ -2348,14 +2741,25 @@ mod tests {
                 assert!(command.starts_with(&format!("{cli} mcp add ")));
                 match client {
                     McpClient::Codex => {
+                        #[cfg(unix)]
                         assert!(command.ends_with("'/tmp/csvx data/mcp/csv-explorer-mcp'"));
+                        #[cfg(windows)]
+                        {
+                            assert!(command.contains("--env 'CSVX_DATA_DIR=/tmp/csvx data'"));
+                            assert!(command.ends_with(
+                                "-- '/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer' mcp"
+                            ));
+                        }
                         assert!(text.contains(match locale {
                             "en" => "update its registration",
                             _ => "обнови регистрацию",
                         }));
                     }
                     McpClient::Claude => {
-                        assert!(command.contains("CSVX_DATA_DIR='/tmp/csvx data'"))
+                        #[cfg(unix)]
+                        assert!(command.contains("CSVX_DATA_DIR='/tmp/csvx data'"));
+                        #[cfg(windows)]
+                        assert!(command.contains("--env 'CSVX_DATA_DIR=/tmp/csvx data'"));
                     }
                     McpClient::Dsh => unreachable!(),
                 }
@@ -2372,11 +2776,11 @@ mod tests {
     fn codex_launcher_status_is_localized() {
         assert_eq!(
             t!("settings.mcp.hint.codex_start", locale = "en"),
-            "Turn on MCP in this instance to prepare the Codex launcher."
+            "Turn on MCP in this instance to get the Codex connection command."
         );
         assert_eq!(
             t!("settings.mcp.hint.codex_start", locale = "ru"),
-            "Включите MCP в этом экземпляре, чтобы подготовить запуск для Codex."
+            "Включите MCP в этом экземпляре, чтобы получить команду подключения Codex."
         );
         assert!(
             t!(
@@ -2452,6 +2856,8 @@ mod tests {
             "library.new_view",
             "library.console",
             "library.actions",
+            "library.copy_id",
+            "library.id_copied",
             "library.rows",
             "library.group",
             "library.unavailable",
@@ -2489,6 +2895,8 @@ mod tests {
             "dashboards.title",
             "dashboards.new",
             "dashboards.add_widget",
+            "dashboards.copy_widget_id",
+            "dashboards.widget_id_copied",
             "dashboards.grid",
             "dashboards.filter_column",
             "dashboards.error.query_failed",
@@ -2497,10 +2905,14 @@ mod tests {
             "dashboards.from_sql",
             "dashboards.new_sql_widget",
             "dashboards.edit_sql_widget",
+            "dashboards.edit_sql",
+            "dashboards.edit_sql_hint",
+            "dashboards.sql_unavailable",
             "dashboards.widget_name",
             "dashboards.sql_check",
             "dashboards.sql_check_hint",
             "dashboards.sql_check_required",
+            "dashboards.sql_option_required",
             "dashboards.sql_widget_no_columns",
             "dashboards.sql_metric",
             "dashboards.sql_chart",
@@ -2519,6 +2931,9 @@ mod tests {
             "dashboards.chart_truncated",
             "dashboards.error.pie_negative",
             "dashboards.error.stacked_negative",
+            "assistant.mention.hint",
+            "assistant.mention.no_results",
+            "assistant.mention.widget",
             "settings.mcp.allow_write_dashboards",
         ] {
             let en = t!(key, locale = "en");

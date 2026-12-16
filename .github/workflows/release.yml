@@ -135,6 +135,7 @@ jobs:
           [[ "$(lipo "$library" -archs)" == "$RELEASE_ARCH" ]]
           lipo "$executable" -verify_arch "$RELEASE_ARCH"
           otool -L "$executable" | grep '@rpath/libduckdb.dylib'
+          test -f "$app/Contents/Resources/llama.cpp-LICENSE.txt"
           codesign --verify --deep --strict --verbose=2 "$app"
           env -i "$executable" --help
 
@@ -163,10 +164,108 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      BUILD_NUMBER: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Verify the tag matches the workspace version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$RELEASE_TAG" ]; then
+            echo "Tag $RELEASE_TAG does not match workspace version $version" >&2
+            exit 1
+          fi
+          echo "Releasing CSV Explorer $version"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Select DuckDB build
+        id: duckdb
+        shell: bash
+        run: |
+          if [[ -f .github/scripts/install-release-duckdb.ps1 ]]; then
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+            echo "cargo-flags=--no-default-features" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows-x64${{ steps.duckdb.outputs.prebuilt == 'true' && '-duckdb-v2.0.1' || '' }}
+          cache-directories: ${{ steps.duckdb.outputs.prebuilt == 'true' && format('{0}/duckdb-v2.0.1', runner.temp) || '' }}
+
+      - name: Install DuckDB v2.0.1
+        if: steps.duckdb.outputs.prebuilt == 'true'
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/install-release-duckdb.ps1
+
+      - name: Test release targets
+        env:
+          DUCKDB_FEATURES: ${{ steps.duckdb.outputs.cargo-flags }}
+        run: |
+          if ($env:DUCKDB_FEATURES) {
+            cargo test --locked --release -p csvx-engine -p csvx-app --no-default-features
+          } else {
+            cargo test --locked --release -p csvx-engine -p csvx-app
+          }
+
+      - name: Build release binary
+        env:
+          DUCKDB_FEATURES: ${{ steps.duckdb.outputs.cargo-flags }}
+        run: |
+          if ($env:DUCKDB_FEATURES) {
+            cargo build --locked --release -p csvx-app --no-default-features
+          } else {
+            cargo build --locked --release -p csvx-app
+          }
+
+      - name: Build ZIP
+        run: |
+          if ($env:DUCKDB_LIB_DIR) {
+            cargo run --locked -p xtask -- bundle --duckdb-library "$env:DUCKDB_LIB_DIR\duckdb.dll"
+          } else {
+            cargo run --locked -p xtask -- bundle
+          }
+
+      - name: Verify packaged app
+        if: steps.duckdb.outputs.prebuilt == 'true'
+        run: |
+          $archive = Get-ChildItem dist -Filter 'CSV-Explorer-*-x64.zip' | Select-Object -First 1
+          if (-not $archive) { throw "No Windows archive was produced" }
+          $extract = Join-Path $env:RUNNER_TEMP "csvx-windows-release"
+          Expand-Archive -Path $archive.FullName -DestinationPath $extract -Force
+          $package = Get-ChildItem $extract -Directory | Select-Object -First 1
+          foreach ($file in @("csv-explorer.exe", "duckdb.dll", "llama.cpp-LICENSE.txt", "DuckDB-LICENSE.txt", "skills\duckdb-sql\SKILL.md")) {
+            $path = Join-Path $package.FullName $file
+            if (-not (Test-Path $path)) { throw "Missing packaged file: $file" }
+          }
+          & (Join-Path $package.FullName "csv-explorer.exe") --help
+          if ($LASTEXITCODE -ne 0) { throw "Packaged executable failed --help" }
+
+      - name: Warn about the unsigned build
+        if: steps.duckdb.outputs.prebuilt == 'true'
+        run: |
+          echo "::warning::Windows builds are not code-signed; SmartScreen may warn on first launch."
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/CSV-Explorer-*.zip
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish GitHub release
-    needs: build
-    if: ${{ always() && needs.build.result != 'cancelled' }}
+    needs: [build, windows]
+    if: ${{ always() && needs.build.result != 'cancelled' && needs.windows.result != 'cancelled' }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -215,9 +314,9 @@ jobs:
           fi
 
           if [[ "$HAS_SIGNING" == "true" ]]; then
-            signing='This build is signed with a Developer ID certificate.'
+            signing='The macOS build is signed with a Developer ID certificate.'
           else
-            signing='**This build is ad-hoc signed.** If macOS blocks it on first launch, use **System Settings → Privacy & Security → Open Anyway**.'
+            signing='**The macOS build is ad-hoc signed.** If macOS blocks it on first launch, use **System Settings → Privacy & Security → Open Anyway**.'
           fi
 
           {
@@ -225,11 +324,19 @@ jobs:
             cat <<'EOF'
           ### Install
 
+          **macOS 12 or later**
+
           1. Download the DMG ending in `-arm64.dmg` for Apple Silicon or `-x86_64.dmg` for Intel.
           2. Open the DMG and drag **CSV Explorer** into **Applications**.
           3. Launch **CSV Explorer** from Applications.
 
-          macOS 12 or later is required. SHA-256 checksums are attached as `SHA256SUMS`.
+          **Windows 10 or later (x64)**
+
+          1. Download the ZIP ending in `-x64.zip`.
+          2. Extract the whole archive and run `csv-explorer.exe` from the extracted folder. Keep `duckdb.dll`, `skills`, and the license files next to it.
+          3. Windows builds are not code-signed. If SmartScreen warns on first launch, choose **More info → Run anyway**.
+
+          SHA-256 checksums are attached as `SHA256SUMS`.
           EOF
             printf '\n%s\n\n## Changes\n' "$signing"
             cat "$RUNNER_TEMP/changes.md"
@@ -242,30 +349,39 @@ jobs:
           pattern: dmg-*
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        if: needs.windows.result == 'success'
+        with:
+          path: dist
+          pattern: windows-*
+          merge-multiple: true
+
       - name: Collect assets and checksums
         run: |
           ls -lh dist
-          dmg_count=$(find dist -maxdepth 1 -name '*.dmg' | wc -l | tr -d ' ')
-          if [ "$dmg_count" -eq 0 ]; then
-            echo "No DMG artifacts were produced" >&2
+          count=$(find dist -maxdepth 1 \( -name '*.dmg' -o -name '*.zip' \) | wc -l | tr -d ' ')
+          if [ "$count" -eq 0 ]; then
+            echo "No release archives were produced" >&2
             exit 1
           fi
           cd dist
-          shasum -a 256 ./*.dmg > SHA256SUMS
+          find . -maxdepth 1 \( -name '*.dmg' -o -name '*.zip' \) -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create or update the release
         run: |
           repo="$GITHUB_REPOSITORY"
+          shopt -s nullglob
+          assets=(dist/*.dmg dist/*.zip dist/SHA256SUMS)
           if gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.dmg dist/SHA256SUMS --repo "$repo" --clobber
+            gh release upload "$TAG" "${assets[@]}" --repo "$repo" --clobber
             gh release edit "$TAG" \
               --repo "$repo" \
               --title "CSV Explorer ${TAG#v}" \
               --notes-file "$RUNNER_TEMP/notes.md" \
               --latest
           else
-            gh release create "$TAG" dist/*.dmg dist/SHA256SUMS \
+            gh release create "$TAG" "${assets[@]}" \
               --repo "$repo" \
               --title "CSV Explorer ${TAG#v}" \
               --notes-file "$RUNNER_TEMP/notes.md" \

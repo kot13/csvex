@@ -1,8 +1,13 @@
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
 const APP_NAME: &str = "CSV Explorer";
+const PACKAGE_NAME: &str = "CSV-Explorer";
+#[cfg(target_os = "macos")]
 const BUNDLE_ID: &str = "dev.csvx.csv-explorer";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,12 +30,12 @@ fn main() {
         }
         Some("bundle") => {
             let mut debug = false;
-            let mut dmg = true;
+            let mut archive = true;
             let mut duckdb_library = None;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--debug" => debug = true,
-                    "--no-dmg" => dmg = false,
+                    "--no-dmg" | "--no-archive" => archive = false,
                     "--duckdb-library" => {
                         duckdb_library = Some(PathBuf::from(
                             args.next().expect("expected DuckDB library path"),
@@ -39,11 +44,13 @@ fn main() {
                     other => panic!("unknown argument: {other}"),
                 }
             }
-            bundle(debug, dmg, duckdb_library.as_deref());
+            bundle(debug, archive, duckdb_library.as_deref());
         }
         None | Some("help") => {
             println!("usage: xtask gen [--rows N] [--cols N] [--out PATH]");
-            println!("       xtask bundle [--debug] [--no-dmg] [--duckdb-library PATH]");
+            println!(
+                "       xtask bundle [--debug] [--no-dmg|--no-archive] [--duckdb-library PATH]"
+            );
         }
         Some(other) => panic!("unknown command: {other}"),
     }
@@ -75,6 +82,133 @@ fn generate(rows: usize, cols: usize, out: &str) {
     println!("wrote {rows} rows x {cols} columns to {out}");
 }
 
+#[cfg(target_os = "windows")]
+fn bundle(debug: bool, create_archive: bool, duckdb_library: Option<&Path>) {
+    let profile = if debug { "debug" } else { "release" };
+    let binary = PathBuf::from(format!("target/{profile}/csv-explorer.exe"));
+    if !binary.exists() {
+        panic!(
+            "{} does not exist; run `cargo build {}` first",
+            binary.display(),
+            if debug {
+                "-p csvx-app"
+            } else {
+                "--release -p csvx-app"
+            }
+        );
+    }
+
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let debug_suffix = if debug { "-debug" } else { "" };
+    let folder = PathBuf::from(format!(
+        "dist/{PACKAGE_NAME}-{VERSION}-{arch}{debug_suffix}"
+    ));
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder).expect("remove old package directory");
+    }
+    std::fs::create_dir_all(&folder).expect("create package directory");
+    std::fs::copy(&binary, folder.join("csv-explorer.exe")).expect("copy binary");
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    copy_dir_all(&repository.join("skills"), &folder.join("skills")).expect("copy MCP skills");
+    let assets = repository.join("assets");
+    std::fs::copy(
+        assets.join("llama.cpp-LICENSE.txt"),
+        folder.join("llama.cpp-LICENSE.txt"),
+    )
+    .expect("copy llama.cpp license");
+    if let Some(source) = duckdb_library {
+        let library = if source.is_dir() {
+            source.join("duckdb.dll")
+        } else {
+            source.to_path_buf()
+        };
+        std::fs::copy(&library, folder.join("duckdb.dll")).expect("copy DuckDB library");
+        std::fs::copy(
+            assets.join("DuckDB-LICENSE.txt"),
+            folder.join("DuckDB-LICENSE.txt"),
+        )
+        .expect("copy DuckDB license");
+    }
+
+    println!("built {} ({VERSION}, {arch})", folder.display());
+    if !create_archive {
+        return;
+    }
+    let archive = PathBuf::from(format!(
+        "dist/{PACKAGE_NAME}-{VERSION}-{arch}{debug_suffix}.zip"
+    ));
+    let _ = std::fs::remove_file(&archive);
+    zip_directory(&folder, &archive).expect("create Windows package archive");
+    println!("built {}", archive.display());
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn bundle(_debug: bool, _archive: bool, _duckdb_library: Option<&Path>) {
+    panic!("`xtask bundle` is supported on macOS and Windows only");
+}
+
+/// Writes `source` as a ZIP archive whose entries are relative to `source`.
+#[cfg(any(target_os = "windows", test))]
+fn zip_directory(source: &Path, archive: &Path) -> std::io::Result<()> {
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let file = std::fs::File::create(archive)?;
+    let mut writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .unix_permissions(0o755);
+    let root_name = source
+        .file_name()
+        .expect("package directory has a name")
+        .to_string_lossy()
+        .replace('\\', "/");
+    writer
+        .add_directory(format!("{root_name}/"), options)
+        .map_err(std::io::Error::other)?;
+    add_directory(&mut writer, source, source, &root_name, options)?;
+    writer.finish().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn add_directory(
+    writer: &mut zip::ZipWriter<std::fs::File>,
+    root: &Path,
+    directory: &Path,
+    prefix: &str,
+    options: zip::write::SimpleFileOptions,
+) -> std::io::Result<()> {
+    let mut entries = std::fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(root)
+            .expect("entry is inside the package root");
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let name = format!("{prefix}/{relative}");
+        if entry.file_type()?.is_dir() {
+            writer
+                .add_directory(format!("{name}/"), options)
+                .map_err(std::io::Error::other)?;
+            add_directory(writer, root, &path, prefix, options)?;
+        } else {
+            writer
+                .start_file(name, options)
+                .map_err(std::io::Error::other)?;
+            let mut file = std::fs::File::open(&path)?;
+            std::io::copy(&mut file, writer)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn bundle(debug: bool, create_dmg: bool, duckdb_library: Option<&Path>) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -110,6 +244,10 @@ fn bundle(debug: bool, create_dmg: bool, duckdb_library: Option<&Path>) {
     bundle_icon(&resources.join("CSVExplorer.icns"));
     let skills = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills");
     copy_dir_all(&skills, &resources.join("skills")).expect("copy MCP skills");
+    let llama_license =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/llama.cpp-LICENSE.txt");
+    std::fs::copy(llama_license, resources.join("llama.cpp-LICENSE.txt"))
+        .expect("copy llama.cpp license");
 
     // `github.run_number` is passed through BUILD_NUMBER in CI so that
     // CFBundleVersion increases with every published build.
@@ -261,6 +399,7 @@ fn bundle(debug: bool, create_dmg: bool, duckdb_library: Option<&Path>) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn sign(path: &Path, identity: &str) {
     let mut codesign = Command::new("codesign");
     codesign.args(["--force", "--sign", identity]);
@@ -271,6 +410,7 @@ fn sign(path: &Path, identity: &str) {
     assert!(status.success(), "codesign failed for {}", path.display());
 }
 
+#[cfg(target_os = "macos")]
 fn arch_label() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -279,11 +419,13 @@ fn arch_label() -> &'static str {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn dmg_name(debug: bool) -> String {
     let debug = if debug { "-debug" } else { "" };
-    format!("CSV-Explorer-{VERSION}-{}{debug}.dmg", arch_label())
+    format!("{PACKAGE_NAME}-{VERSION}-{}{debug}.dmg", arch_label())
 }
 
+#[cfg(target_os = "macos")]
 fn bundle_icon(destination: &std::path::Path) {
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/csv-explorer.png");
@@ -331,4 +473,54 @@ fn copy_dir_all(source: &std::path::Path, destination: &std::path::Path) -> std:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+
+    use super::*;
+
+    #[test]
+    fn zip_directory_keeps_relative_paths_and_contents() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let package = scratch.path().join("package");
+        std::fs::create_dir_all(package.join("skills/demo")).expect("package directories");
+        std::fs::write(package.join("csv-explorer.exe"), b"binary").expect("binary");
+        std::fs::write(package.join("skills/demo/SKILL.md"), b"# Skill").expect("skill");
+
+        let archive = scratch.path().join("package.zip");
+        zip_directory(&package, &archive).expect("zip");
+
+        let mut reader = zip::ZipArchive::new(std::fs::File::open(&archive).expect("open archive"))
+            .expect("read archive");
+        let mut names = (0..reader.len())
+            .map(|index| {
+                reader
+                    .by_index(index)
+                    .expect("entry")
+                    .name()
+                    .expect("entry name")
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "package/",
+                "package/csv-explorer.exe",
+                "package/skills/",
+                "package/skills/demo/",
+                "package/skills/demo/SKILL.md"
+            ]
+        );
+        let mut contents = String::new();
+        reader
+            .by_name("package/skills/demo/SKILL.md")
+            .expect("skill entry")
+            .read_to_string(&mut contents)
+            .expect("skill text");
+        assert_eq!(contents, "# Skill");
+    }
 }

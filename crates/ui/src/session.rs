@@ -94,13 +94,8 @@ impl Session {
         let Ok(text) = serde_json::to_string_pretty(self) else {
             return;
         };
-        let temp = path.with_extension("json.tmp");
-        if let Err(error) = std::fs::write(&temp, text) {
-            tracing::warn!("failed to write session: {error}");
-            return;
-        }
-        if let Err(error) = std::fs::rename(&temp, &path) {
-            tracing::warn!("failed to replace session: {error}");
+        if let Err(error) = crate::atomic::write_atomic(&path, text.as_bytes()) {
+            tracing::warn!("failed to save session: {error}");
         }
     }
 }

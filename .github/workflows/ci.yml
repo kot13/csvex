@@ -63,5 +63,60 @@ jobs:
             --duckdb-library "$DUCKDB_LIB_DIR/libduckdb.dylib"
           app="dist/CSV Explorer.app"
           test -f "$app/Contents/Resources/skills/duckdb-sql/SKILL.md"
+          test -f "$app/Contents/Resources/llama.cpp-LICENSE.txt"
           otool -L "$app/Contents/MacOS/csv-explorer" | grep '@rpath/libduckdb.dylib'
           env -i "$app/Contents/MacOS/csv-explorer" --help
+
+  check-windows:
+    name: Format, lint and test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-windows-x64-duckdb-v2.0.1
+          cache-directories: ${{ runner.temp }}/duckdb-v2.0.1
+
+      - name: Install DuckDB v2.0.1
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/install-release-duckdb.ps1
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace --no-default-features
+
+      - name: MCP has no DuckDB dependency
+        shell: bash
+        run: |
+          if cargo tree --locked -p csvx-mcp -e normal | grep -E 'csvx-engine|duckdb'; then
+            echo "csvx-mcp must not depend on csvx-engine or duckdb" >&2
+            exit 1
+          fi
+
+      - name: Bundle smoke test
+        shell: pwsh
+        run: |
+          cargo build --locked -p csvx-app --no-default-features
+          cargo run --locked -p xtask -- bundle --duckdb-library "$env:DUCKDB_LIB_DIR\duckdb.dll"
+          $archive = Get-ChildItem dist -Filter 'CSV-Explorer-*-x64.zip' | Select-Object -First 1
+          if (-not $archive) { throw "No Windows archive was produced" }
+          $extract = Join-Path $env:RUNNER_TEMP "csvx-windows-package"
+          Expand-Archive -Path $archive.FullName -DestinationPath $extract -Force
+          $package = Get-ChildItem $extract -Directory | Select-Object -First 1
+          foreach ($file in @("csv-explorer.exe", "duckdb.dll", "llama.cpp-LICENSE.txt", "DuckDB-LICENSE.txt", "skills\duckdb-sql\SKILL.md")) {
+            $path = Join-Path $package.FullName $file
+            if (-not (Test-Path $path)) { throw "Missing packaged file: $file" }
+          }
+          & (Join-Path $package.FullName "csv-explorer.exe") --help
+          if ($LASTEXITCODE -ne 0) { throw "Packaged executable failed --help" }

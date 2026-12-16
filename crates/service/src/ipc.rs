@@ -1,14 +1,12 @@
 use std::collections::HashMap;
-use std::io::BufReader;
-use std::net::Shutdown;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use csvx_engine::{AnalyticsQuery, EngineError, ResultTable};
+use csvx_ipc::transport::{Listener, Stream};
 use csvx_ipc::{
     DescribeDatasetParams, ExecuteSqlParams, ExportCsvParams, GetDashboardParams, GetResultParams,
     GetSavedViewParams, HelloParams, HelloResult, IpcError, Limits, ListDashboardsParams,
@@ -116,7 +114,7 @@ pub struct IpcServer {
     endpoint: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    connections: Arc<Mutex<HashMap<u64, UnixStream>>>,
+    connections: Arc<Mutex<HashMap<u64, Arc<Stream>>>>,
 }
 
 impl IpcServer {
@@ -128,17 +126,16 @@ impl IpcServer {
         let socket_dir = csvx_ipc::socket_dir(&endpoint);
         csvx_ipc::ensure_private_dir(&socket_dir)?;
 
-        if endpoint.exists() {
-            if UnixStream::connect(&endpoint).is_ok() {
-                return Err(IpcStartError::AlreadyRunning);
+        let mut listener = Listener::bind(&endpoint).map_err(|error| {
+            if error.kind() == io::ErrorKind::AddrInUse {
+                IpcStartError::AlreadyRunning
+            } else {
+                IpcStartError::Io(error)
             }
-            std::fs::remove_file(&endpoint)?;
-        }
-
-        let listener = UnixListener::bind(&endpoint)?;
-        csvx_ipc::restrict_socket(&endpoint)?;
+        })?;
         let stop = Arc::new(AtomicBool::new(false));
-        let connections = Arc::new(Mutex::new(HashMap::new()));
+        let connections: Arc<Mutex<HashMap<u64, Arc<Stream>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU64::new(1));
 
         let thread = {
@@ -148,13 +145,23 @@ impl IpcServer {
             thread::Builder::new()
                 .name("csvx-ipc".into())
                 .spawn(move || {
-                    for stream in listener.incoming() {
+                    loop {
                         if stop.load(Ordering::SeqCst) {
                             break;
                         }
-                        let Ok(stream) = stream else {
-                            continue;
+                        let stream = match listener.accept() {
+                            Ok(stream) => stream,
+                            Err(error) => {
+                                if stop.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                tracing::debug!("MCP IPC accept error: {error}");
+                                continue;
+                            }
                         };
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
                         if connections.lock().expect("ipc connections").len() >= MAX_CONNECTIONS {
                             continue;
                         }
@@ -162,14 +169,12 @@ impl IpcServer {
                             tracing::warn!("rejected MCP IPC connection from another user");
                             continue;
                         }
-                        let Ok(clone) = stream.try_clone() else {
-                            continue;
-                        };
+                        let stream = Arc::new(stream);
                         let id = next_id.fetch_add(1, Ordering::Relaxed);
                         connections
                             .lock()
                             .expect("ipc connections")
-                            .insert(id, clone);
+                            .insert(id, stream.clone());
                         let query = query.clone();
                         let host = host.clone();
                         let stop = stop.clone();
@@ -198,15 +203,51 @@ impl IpcServer {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept loop.
-        let _ = UnixStream::connect(&self.endpoint);
+        // Wake the blocking accept loop. Keep the probe connection alive until
+        // the accept thread has left: a Windows client that closes before
+        // `ConnectNamedPipe` completes produces ERROR_NO_DATA, and the accept
+        // loop would then wait for another client instead of stopping.
+        let wake = Stream::connect(&self.endpoint);
         for connection in self.connections.lock().expect("ipc connections").values() {
-            let _ = connection.shutdown(Shutdown::Both);
+            let _ = connection.shutdown();
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        drop(wake);
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.endpoint);
+    }
+}
+
+/// In-process caller for the same request dispatcher used by the IPC server.
+///
+/// The local assistant uses this instead of opening a socket. Requests are
+/// serialized through the same [`QueryService`] and [`TabHost`] as MCP and the
+/// user interface, including all write guards.
+#[derive(Clone)]
+pub struct LocalToolHost {
+    query: Arc<QueryService>,
+    host: Arc<dyn TabHost>,
+}
+
+impl LocalToolHost {
+    pub fn new(query: Arc<QueryService>, host: Arc<dyn TabHost>) -> Self {
+        Self { query, host }
+    }
+
+    /// Runs one IPC method and returns its result or protocol error.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, IpcError> {
+        let response = handle_request(
+            &self.query,
+            &self.host,
+            Request::new(0, method, params),
+            RequestOrigin::LocalAssistant,
+        );
+        if let Some(error) = response.error {
+            return Err(error);
+        }
+        Ok(response.result.unwrap_or(Value::Null))
     }
 }
 
@@ -218,18 +259,14 @@ impl Drop for IpcServer {
 
 fn handle_connection(
     id: u64,
-    stream: UnixStream,
+    stream: Arc<Stream>,
     query: Arc<QueryService>,
     host: Arc<dyn TabHost>,
     stop: Arc<AtomicBool>,
-    connections: Arc<Mutex<HashMap<u64, UnixStream>>>,
+    connections: Arc<Mutex<HashMap<u64, Arc<Stream>>>>,
 ) {
-    let Ok(reader_stream) = stream.try_clone() else {
-        connections.lock().expect("ipc connections").remove(&id);
-        return;
-    };
-    let mut reader = BufReader::new(reader_stream);
-    let mut writer = stream;
+    let mut reader = BufReader::new(&*stream);
+    let mut writer = &*stream;
 
     while !stop.load(Ordering::SeqCst) {
         let frame = match csvx_ipc::read_frame(&mut reader) {
@@ -251,7 +288,7 @@ fn handle_connection(
                 continue;
             }
         };
-        let response = handle_request(&query, &host, request);
+        let response = handle_request(&query, &host, request, RequestOrigin::Mcp);
         if csvx_ipc::write_frame(&mut writer, &response).is_err() {
             break;
         }
@@ -260,7 +297,27 @@ fn handle_connection(
     connections.lock().expect("ipc connections").remove(&id);
 }
 
-fn handle_request(query: &QueryService, host: &Arc<dyn TabHost>, request: Request) -> Response {
+#[derive(Clone, Copy)]
+enum RequestOrigin {
+    Mcp,
+    LocalAssistant,
+}
+
+impl From<RequestOrigin> for ResultSource {
+    fn from(origin: RequestOrigin) -> Self {
+        match origin {
+            RequestOrigin::Mcp => Self::Mcp,
+            RequestOrigin::LocalAssistant => Self::Assistant,
+        }
+    }
+}
+
+fn handle_request(
+    query: &QueryService,
+    host: &Arc<dyn TabHost>,
+    request: Request,
+    origin: RequestOrigin,
+) -> Response {
     let id = request.id;
     match request.method.as_str() {
         methods::HELLO => {
@@ -528,7 +585,7 @@ fn handle_request(query: &QueryService, host: &Arc<dyn TabHost>, request: Reques
             match pollster::block_on(query.execute_sql(
                 &params.sql,
                 params.max_rows.unwrap_or(10_000_000),
-                ResultSource::Mcp,
+                origin.into(),
             )) {
                 Ok(outcome) => ok(id, &outcome),
                 Err(error) => service_error_response(id, error),
@@ -660,7 +717,9 @@ fn service_error_response(id: u64, error: ServiceError) -> Response {
 }
 
 #[cfg(unix)]
-fn peer_is_current_user(stream: &UnixStream) -> bool {
+fn peer_is_current_user(stream: &Stream) -> bool {
+    use std::os::fd::AsRawFd;
+
     let mut uid = 0;
     let mut gid = 0;
     // SAFETY: getpeereid writes to the two provided pointers and does not
@@ -669,7 +728,9 @@ fn peer_is_current_user(stream: &UnixStream) -> bool {
     result == 0 && uid == unsafe { libc::geteuid() }
 }
 
+/// The named pipe is created with the default security descriptor, which
+/// restricts access to the user that owns the GUI process.
 #[cfg(not(unix))]
-fn peer_is_current_user(_stream: &UnixStream) -> bool {
+fn peer_is_current_user(_stream: &Stream) -> bool {
     true
 }

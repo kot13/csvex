@@ -31,15 +31,38 @@ struct Desktop {
 
 impl Global for Desktop {}
 
+/// Primary shortcut modifier as shown in tooltips.
+pub(crate) fn primary_modifier() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    }
+}
+
+/// Label for the fullscreen shortcut shown in tooltips.
+pub(crate) fn fullscreen_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌃⌘F"
+    } else {
+        "F11"
+    }
+}
+
 pub fn init(cx: &mut App) {
     Settings::load().apply(cx);
     cx.set_global(Desktop::default());
+    let fullscreen = if cfg!(target_os = "macos") {
+        "ctrl-cmd-f"
+    } else {
+        "f11"
+    };
     cx.bind_keys([
-        KeyBinding::new("cmd-o", OpenCsv, None),
-        KeyBinding::new("cmd-,", Preferences, None),
-        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
+        KeyBinding::new("secondary-o", OpenCsv, None),
+        KeyBinding::new("secondary-,", Preferences, None),
+        KeyBinding::new(fullscreen, ToggleFullscreen, None),
         KeyBinding::new("ctrl-space", ShowCompletions, Some("mode == editor")),
-        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("secondary-q", Quit, None),
     ]);
     cx.on_action(|_: &OpenCsv, cx| dispatch(Command::OpenCsv, cx));
     cx.on_action(|_: &Preferences, cx| dispatch(Command::Preferences, cx));
@@ -134,4 +157,20 @@ fn deliver(command: Command, cx: &mut App) {
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fullscreen_shortcut, primary_modifier};
+
+    #[test]
+    fn shortcut_labels_follow_the_platform() {
+        let (modifier, fullscreen) = if cfg!(target_os = "macos") {
+            ("⌘", "⌃⌘F")
+        } else {
+            ("Ctrl+", "F11")
+        };
+        assert_eq!(primary_modifier(), modifier);
+        assert_eq!(fullscreen_shortcut(), fullscreen);
+    }
 }

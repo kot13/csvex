@@ -4,8 +4,9 @@
 
 # CSV Explorer
 
-A native CSV/TSV explorer for macOS. Preview, filter, and query large files in a
-local DuckDB workspace, with a grid that loads rows as you scroll.
+A native CSV/TSV explorer for macOS and Windows. Preview, filter, and query
+large files in a local DuckDB workspace, with a grid that loads rows as you
+scroll.
 
 [Download](https://github.com/kot13/csvex/releases/latest) ·
 [Changelog](CHANGELOG.md) ·
@@ -20,6 +21,21 @@ local DuckDB workspace, with a grid that loads rows as you scroll.
 
 If macOS blocks an ad-hoc-signed build on first launch, use
 **System Settings → Privacy & Security → Open Anyway**.
+
+Models for Ask AI are not included in the DMG. Download a model from
+**Settings → Ask AI** after launch; no model download starts until you press
+**Download**.
+
+## Install on Windows 10 or later (x64)
+
+1. Download the ZIP ending in `-x64.zip` from the latest release.
+2. Extract the whole archive and run `csv-explorer.exe` from the extracted
+   folder. Keep `duckdb.dll`, `skills/`, and the license files next to it.
+3. If SmartScreen warns about the unsigned build, choose **More info → Run
+   anyway**.
+
+Models for Ask AI are not included in the ZIP; download one from
+**Settings → Ask AI** after launch.
 
 ## Features
 
@@ -49,6 +65,13 @@ If macOS blocks an ad-hoc-signed build on first launch, use
   server with 23 tools for datasets, dashboards, the active tab, previews, column
   profiles, structured analysis, saved views, SQL, result tabs, and CSV export
   without sending large results through the model.
+- Run a local Qwen3.5 model for questions and SQL generation without an external
+  AI client. Download models from **Settings → Ask AI**, switch between them,
+  stream answers in the Ask AI side panel, approve SQL, exports, or dashboard
+  changes before they run, keep the current chat across launches, and download
+  the chat history as JSON for debugging.
+  Ask AI uses the same 23-tool catalogue,
+  request dispatcher, and `QueryService` as MCP, and works with MCP turned off.
 - Bundled MCP skills for dataset exploration, DuckDB SQL, CSV comparison,
   activity analysis, and exports.
 

@@ -2,14 +2,13 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use csvx_ipc::transport::{AsyncStream, connect_async};
 use csvx_ipc::{
     HelloParams, HelloResult, IpcError, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response,
     methods,
 };
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split};
 use tokio::sync::Mutex;
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -87,7 +86,7 @@ impl ClientError {
                     "Open the intended CSV Explorer workspace and check the MCP status in Settings."
                 }
                 ErrorKind::PermissionDenied => {
-                    "Check that the MCP host has permission to connect to the local Unix socket."
+                    "Check that the MCP host has permission to connect to the local IPC endpoint."
                 }
                 ErrorKind::ConnectionRefused => {
                     "Check the MCP status in CSV Explorer. If the socket is left over from a previous run, restart the app."
@@ -163,14 +162,14 @@ impl From<IpcError> for ClientError {
 }
 
 struct Connection {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<ReadHalf<AsyncStream>>,
+    writer: WriteHalf<AsyncStream>,
     next_id: u64,
 }
 
 impl Connection {
     async fn connect(endpoint: &Path) -> Result<Self, ClientError> {
-        let stream = tokio::time::timeout(CONNECTION_TIMEOUT, UnixStream::connect(endpoint))
+        let stream = tokio::time::timeout(CONNECTION_TIMEOUT, connect_async(endpoint))
             .await
             .map_err(|_| ClientError::ConnectTimeout {
                 endpoint: endpoint.to_owned(),
@@ -179,7 +178,7 @@ impl Connection {
                 endpoint: endpoint.to_owned(),
                 source,
             })?;
-        let (read, write) = stream.into_split();
+        let (read, write) = split(stream);
         let mut connection = Self {
             reader: BufReader::new(read),
             writer: write,

@@ -8,14 +8,14 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use csvx_engine::analytics::{Aggregate, AggregateFn};
+use csvx_engine::analytics::{Aggregate, AggregateFn, analytics_sql};
 use csvx_engine::sql::numeric_type;
 use csvx_engine::{AnalyticsQuery, ColumnSpec, GridQuery};
 use csvx_service::{
-    Dashboard, DashboardDetails, DashboardPage, DashboardSummary, DashboardWidgetKind,
-    DashboardWidgetLayout, SavedViewDetails,
+    Dashboard, DashboardDetails, DashboardPage, DashboardSummary, DashboardWidget,
+    DashboardWidgetKind, DashboardWidgetLayout, SavedViewDetails,
 };
-use csvx_service::{apply_columns, prune_analytics};
+use csvx_service::{analysis_source, apply_columns, prune_analytics, prune_query};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
@@ -51,22 +51,12 @@ pub fn widget_layouts(board: &Dashboard) -> Vec<DashboardWidgetLayout> {
         }
     }
     if !any_saved {
-        let single = board.widgets.len() == 1;
         for (index, layout) in layouts.iter_mut().enumerate() {
-            *layout = Some(if single {
-                DashboardWidgetLayout {
-                    col: 0,
-                    row: 0,
-                    col_span: columns,
-                    row_span: DEFAULT_WIDGET_ROW_SPAN,
-                }
-            } else {
-                DashboardWidgetLayout {
-                    col: index % columns,
-                    row: (index / columns) * DEFAULT_WIDGET_ROW_SPAN,
-                    col_span: 1,
-                    row_span: DEFAULT_WIDGET_ROW_SPAN,
-                }
+            *layout = Some(DashboardWidgetLayout {
+                col: index % columns,
+                row: (index / columns) * DEFAULT_WIDGET_ROW_SPAN,
+                col_span: 1,
+                row_span: DEFAULT_WIDGET_ROW_SPAN,
             });
         }
         return layouts.into_iter().flatten().collect();
@@ -98,19 +88,6 @@ pub fn widget_layouts(board: &Dashboard) -> Vec<DashboardWidgetLayout> {
         }
     }
     layouts.into_iter().flatten().collect()
-}
-
-/// Widget ids in the order the cards read on screen.
-pub fn widget_reading_order(board: &Dashboard) -> Vec<String> {
-    let layouts = widget_layouts(board);
-    let mut order = board
-        .widgets
-        .iter()
-        .zip(layouts)
-        .map(|(widget, layout)| (widget.id.clone(), layout))
-        .collect::<Vec<_>>();
-    order.sort_by_key(|(_, layout)| (layout.row, layout.col));
-    order.into_iter().map(|(id, _)| id).collect()
 }
 
 #[derive(Clone, PartialEq)]
@@ -363,6 +340,89 @@ pub fn widget_options(
     options
 }
 
+/// SQL that reproduces the source of a widget that is not stored as SQL.
+///
+/// The SQL panel uses it to turn a pinned analysis or a saved view into an
+/// editable SQL widget without retyping the query. Dashboard-wide filters are
+/// not inlined: SQL widgets receive them after execution, as on every refresh.
+pub fn widget_source_sql(
+    board: &Dashboard,
+    dataset_columns: &[ColumnSpec],
+    widget: &DashboardWidget,
+    views: &ViewStore,
+) -> Option<String> {
+    if let Some(sql) = widget
+        .sql
+        .as_deref()
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty())
+    {
+        return Some(sql.to_string());
+    }
+    if let Some(analytics) = widget.analytics.as_deref() {
+        return analytics_sql(&board.dataset, dataset_columns, analytics).ok();
+    }
+    let Some(SavedViewDetails::Dataset {
+        dataset_id,
+        columns: saved_columns,
+        query,
+        analytics,
+        ..
+    }) = views.details(&widget.view)
+    else {
+        return None;
+    };
+    if !dataset_id.eq_ignore_ascii_case(&board.dataset) {
+        return None;
+    }
+    let selected = apply_columns(dataset_columns, &saved_columns);
+    let source = analysis_source(&prune_query(&query, &selected));
+    if let Some(analytics) = analytics {
+        let mut analytics = prune_analytics(&analytics, &selected)?;
+        analytics.source = source;
+        return analytics_sql(&board.dataset, dataset_columns, &analytics).ok();
+    }
+    let count = AnalyticsQuery {
+        source,
+        aggregates: vec![Aggregate {
+            function: AggregateFn::Count,
+            column: String::new(),
+            alias: "count".into(),
+        }],
+        ..Default::default()
+    };
+    analytics_sql(&board.dataset, dataset_columns, &count).ok()
+}
+
+/// Picks the metric or chart for a checked SQL result that best preserves the
+/// widget's current binding. Falls back to the same kind and then to the first
+/// available option.
+pub fn default_sql_widget_option(
+    options: &[WidgetOption],
+    preferred: Option<&WidgetOption>,
+    kind: DashboardWidgetKind,
+) -> Option<WidgetOption> {
+    if let Some(preferred) = preferred
+        && let Some(option) = options.iter().find(|option| {
+            option.kind == preferred.kind
+                && option.column.eq_ignore_ascii_case(preferred.column.trim())
+                && option
+                    .label_column
+                    .eq_ignore_ascii_case(preferred.label_column.trim())
+                && option
+                    .value_column
+                    .eq_ignore_ascii_case(preferred.value_column.trim())
+        })
+    {
+        return Some(option.clone());
+    }
+    options
+        .iter()
+        .find(|option| option.kind == kind)
+        .or_else(|| options.first())
+        .cloned()
+}
+
 fn group_integer(text: &str) -> String {
     let (sign, digits) = match text.strip_prefix('-') {
         Some(rest) => ("-", rest),
@@ -458,9 +518,7 @@ impl DashboardStore {
         };
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, text).map_err(|error| error.to_string())?;
-        std::fs::rename(&temp, path).map_err(|error| error.to_string())
+        crate::atomic::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
     }
 
     pub fn list(&self, offset: usize, limit: usize) -> DashboardPage {
@@ -773,7 +831,169 @@ mod tests {
                 assert!(!layouts_overlap(layout, other));
             }
         }
-        assert_eq!(widget_reading_order(&dashboard)[0], "widget_3");
+    }
+
+    #[test]
+    fn a_single_unplaced_widget_uses_one_grid_column() {
+        let mut dashboard = sample();
+        for columns in [1u8, 2, 3] {
+            dashboard.columns = columns;
+            let layouts = widget_layouts(&dashboard);
+            assert_eq!(layouts.len(), 1);
+            assert_eq!((layouts[0].col, layouts[0].row), (0, 0));
+            assert_eq!(layouts[0].col_span, 1);
+            assert_eq!(layouts[0].row_span, DEFAULT_WIDGET_ROW_SPAN);
+        }
+    }
+
+    #[test]
+    fn sql_editing_starts_from_a_pinned_analysis() {
+        let columns = [
+            ColumnSpec {
+                name: "Date".into(),
+                duck_type: "TIMESTAMP".into(),
+            },
+            ColumnSpec {
+                name: "External user id".into(),
+                duck_type: "VARCHAR".into(),
+            },
+        ];
+        let mut dashboard = sample();
+        dashboard.dataset = "ds_advent".into();
+        dashboard.widgets[0].view.clear();
+        dashboard.widgets[0].analytics = Some(Box::new(AnalyticsQuery {
+            group_by: vec!["Date".into()],
+            aggregates: vec![Aggregate {
+                function: AggregateFn::Count,
+                column: String::new(),
+                alias: "count".into(),
+            }],
+            ..Default::default()
+        }));
+        dashboard.widgets[0].measure = "count".into();
+        let views = ViewStore::default();
+        let sql = widget_source_sql(&dashboard, &columns, &dashboard.widgets[0], &views)
+            .expect("pinned analysis SQL");
+        assert!(sql.starts_with("SELECT \"Date\", COUNT(*) AS \"count\" FROM \"ds_advent\""));
+        assert!(sql.contains("GROUP BY \"Date\""));
+
+        // Shared dashboard filters stay in the dashboard layer for SQL widgets.
+        dashboard.filters.push(Filter {
+            column: "Date".into(),
+            op: FilterOp::Gte,
+            value: "2026-10-01".into(),
+        });
+        let sql = widget_source_sql(&dashboard, &columns, &dashboard.widgets[0], &views)
+            .expect("pinned analysis SQL");
+        assert!(!sql.contains("2026-10-01"));
+    }
+
+    #[test]
+    fn sql_editing_reads_a_saved_view_query_and_analysis() {
+        let columns = [
+            ColumnSpec {
+                name: "name".into(),
+                duck_type: "VARCHAR".into(),
+            },
+            ColumnSpec {
+                name: "amount".into(),
+                duck_type: "DOUBLE".into(),
+            },
+        ];
+        let mut views = ViewStore::default();
+        views.views.push(SavedView {
+            id: "view_1".into(),
+            title: "By name".into(),
+            kind: SavedViewKind::Dataset {
+                dataset: "ds_sales".into(),
+                columns: vec!["name".into(), "amount".into()],
+                query: GridQuery {
+                    filters: vec![Filter {
+                        column: "amount".into(),
+                        op: FilterOp::Gte,
+                        value: "1000".into(),
+                    }],
+                    ..Default::default()
+                },
+                analytics: Some(Box::new(AnalyticsQuery {
+                    group_by: vec!["name".into()],
+                    aggregates: vec![Aggregate {
+                        function: AggregateFn::Sum,
+                        column: "amount".into(),
+                        alias: "sum_amount".into(),
+                    }],
+                    ..Default::default()
+                })),
+            },
+        });
+        let mut dashboard = sample();
+        dashboard.widgets[0].kind = DashboardWidgetKind::Chart;
+        let sql = widget_source_sql(&dashboard, &columns, &dashboard.widgets[0], &views)
+            .expect("saved view SQL");
+        assert!(sql.contains("SUM(\"amount\") AS \"sum_amount\""));
+        assert!(sql.contains("WHERE \"amount\" >= CAST('1000' AS DOUBLE)"));
+
+        views.views[0].kind = SavedViewKind::Dataset {
+            dataset: "ds_sales".into(),
+            columns: vec!["name".into(), "amount".into()],
+            query: GridQuery {
+                filters: vec![Filter {
+                    column: "name".into(),
+                    op: FilterOp::Contains,
+                    value: "AC".into(),
+                }],
+                ..Default::default()
+            },
+            analytics: None,
+        };
+        let count = widget_source_sql(&dashboard, &columns, &dashboard.widgets[0], &views)
+            .expect("row count SQL");
+        assert!(count.starts_with("SELECT COUNT(*) AS \"count\" FROM \"ds_sales\""));
+        assert!(count.contains("ILIKE '%AC%'"));
+    }
+
+    #[test]
+    fn sql_save_keeps_a_fitting_binding_and_falls_back_to_the_widget_kind() {
+        let columns = [
+            ColumnSpec {
+                name: "label".into(),
+                duck_type: "VARCHAR".into(),
+            },
+            ColumnSpec {
+                name: "total".into(),
+                duck_type: "DOUBLE".into(),
+            },
+            ColumnSpec {
+                name: "other".into(),
+                duck_type: "DOUBLE".into(),
+            },
+        ];
+        let options = sql_widget_options(&columns);
+        let preferred = WidgetOption {
+            view_id: String::new(),
+            title: String::new(),
+            analytics: None,
+            kind: DashboardWidgetKind::Chart,
+            measure: String::new(),
+            column: String::new(),
+            label_column: "label".into(),
+            value_column: "total".into(),
+            label: String::new(),
+        };
+        let picked =
+            default_sql_widget_option(&options, Some(&preferred), DashboardWidgetKind::Metric)
+                .expect("chart option");
+        assert_eq!(picked.kind, DashboardWidgetKind::Chart);
+        assert_eq!(picked.value_column, "total");
+
+        let stale = WidgetOption {
+            value_column: "gone".into(),
+            ..preferred
+        };
+        let picked = default_sql_widget_option(&options, Some(&stale), DashboardWidgetKind::Metric)
+            .expect("metric option");
+        assert_eq!(picked.kind, DashboardWidgetKind::Metric);
+        assert_eq!(picked.column, "total");
     }
 
     #[test]

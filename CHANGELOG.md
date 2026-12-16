@@ -2,6 +2,117 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+### Added
+
+- Local Qwen3.5 models running in-process through `llama.cpp` and the Rust
+  `llama-cpp-2` bindings. The **Ask AI** side panel opens over the current
+  screen and provides streaming chat, cancellation, collapsible tool cards,
+  SQL confirmation, and a **New chat** reset. The composer is a rounded
+  auto-growing block with an embedded circular send/stop button, chat follows
+  the newest content, and the settings shortcut disappears once a model is
+  configured.
+- Ask AI renders assistant replies with Markdown, lets chat text and tool
+  details be selected and copied, and shows the complete tool result in the
+  expanded card. The copy sent back to the model keeps the existing
+  6000-character cap.
+- The Ask AI **Generating** status shimmers while the model is producing a
+  reply, and each completed turn reports its active response time and total
+  prompt-plus-response token count.
+- **Settings → Ask AI** downloads a curated catalogue of GGUF models from
+  pinned Hugging Face revisions, verifies exact size and SHA-256, shows
+  progress, supports cancellation, and lets the user switch models. No model is
+  bundled with the app and no download starts at launch.
+- Ask AI uses the same 23-tool catalogue as MCP and calls the same
+  request dispatcher and `QueryService` through `LocalToolHost`. Read-only tools
+  run automatically; SQL, analysis, exports, result tabs, and dashboard changes
+  require confirmation. MCP write settings still apply, and SQL results created
+  by the assistant are marked with `source: "assistant"`.
+- Configurable local context (default 16 384 tokens) and response limit (default
+  2048 tokens). Conversation history is trimmed by whole turns.
+
+- Windows 10/11 x64 build: the app now uses named pipes for local MCP IPC and a
+  Windows file lock for one app instance per workspace. `xtask bundle` creates
+  `dist/CSV-Explorer-<version>-x64.zip` with the executable, `duckdb.dll`,
+  MCP skills, and license files. CI tests Windows, and the release workflow
+  publishes the ZIP with the macOS DMGs and `SHA256SUMS`. Windows builds are
+  not code-signed.
+- The Windows MCP connection commands for Codex and Claude Code register the
+  executable directly with PowerShell-safe quoting and pass a custom workspace
+  through `--env`; the DSH YAML patch works unchanged.
+- Keyboard shortcuts use the platform primary modifier (Ctrl on Windows, Cmd
+  on macOS), and shortcut tooltips follow the same platform labels.
+- Settings, session, saved-view, dashboard, and chat state files now use a
+  Windows-compatible atomic replacement instead of `std::fs::rename`, which
+  cannot overwrite an existing file on Windows.
+- The Ask AI panel has a **Download chat history** button that saves the
+  conversation as JSON: visible messages, tool arguments and full results,
+  telemetry, settings, the system prompt, and the model history used for
+  context. The export now records the state at question time: the captured
+  system prompt, the model and limits used for each turn, turn timestamps,
+  errors and telemetry, and every model call with its duration, token usage,
+  and raw output before reasoning and tool-call markup were parsed.
+- Ask AI chat history is saved automatically in the workspace's `chat.json`
+  after a turn finishes and restored on the next launch, including visible
+  tool cards, telemetry, turn diagnostics, and the grouped model history used
+  for the next question. **New chat** removes the saved conversation.
+  Interrupted tool calls are shown as cancelled after a restart. Each chat
+  has a stable chat ID, and **Download chat history** suggests
+  `ask-ai-chat-<chat_id>.json`; **New chat** starts a new ID.
+- The Ask AI `@` element picker has taller rows with spacing between the
+  title and ID line, so entries no longer overlap.
+- Downloaded local models can be deleted from **Settings → Ask AI**. Deleting
+  the selected model clears the selection; the GGUF file and any partial
+  download are removed from the models directory.
+- Qwen3.5 9B · Q4_K_M is available in the built-in Ask AI model catalogue.
+- The library menu of every dataset, saved view, SQL query, and dashboard has
+  **Copy ID**. The ID is copied to the clipboard and the library confirms it
+  with a notice.
+- Dashboard widget cards have a **Copy widget ID** button that copies the
+  widget ID and shows it in a notice. The move-left and move-right arrow
+  buttons are removed; cards are still moved by dragging or with the keyboard.
+- The Ask AI composer has `@` autocomplete for dataset IDs, widget IDs, saved
+  views, SQL queries, and dashboards. The list filters by ID, title, and
+  context and inserts `@<id>` with the mouse or with Enter/Tab after arrow-key
+  navigation.
+
+### Changed
+
+- `settings.json` uses format version 3. New fields have defaults, so existing
+  settings and workspaces are preserved.
+- The MCP write switches are now labelled as applying to both MCP and the local
+  assistant. The local-only invariant permits exactly one network operation: an
+  explicit, user-requested model download from Settings.
+
+- Qwen3.5 0.8B was removed from the downloadable model catalogue. A selected
+  model id that is no longer in the catalogue is ignored when settings load;
+  an existing file is not deleted automatically.
+
+### Fixed
+
+- Local models that pass tool arguments as stringified JSON now work with
+  dashboard tools. Quoted arrays and objects, nested stringified values, and
+  escaped JSON are unwrapped according to the tool schema, so
+  `create_dashboard` receives `widgets` as a sequence.
+- Dashboards created or updated through MCP and Ask AI with an `analytics`
+  widget but no `measure` now select the first numeric aggregate, matching the
+  UI. Missing aggregate aliases are filled with the same derived names as the
+  analyzer.
+- Scrolling the Ask AI chat no longer scrolls the page behind the panel, and
+  pointer input over the panel no longer reaches the covered screen.
+- A single dashboard card that was never arranged now occupies one grid column
+  instead of the full dashboard width, so changing 1/2/3 grid columns changes
+  its width as it does for other cards.
+- The edit panel of a widget with a pinned analysis or a saved view now has
+  **Edit SQL**. It opens the SQL panel with an equivalent query, and saving
+  switches the widget to its own SQL source while keeping its title, position,
+  and chart settings.
+- The SQL widget panel now has an explicit **Save** button. Metric and chart
+  options select the binding; checking SQL restores the widget's existing
+  binding when its columns are still present, otherwise it picks the same kind,
+  so an edited query can be stored in one step.
+
 ## [0.4.2] - 2026-12-15
 
 ### Added

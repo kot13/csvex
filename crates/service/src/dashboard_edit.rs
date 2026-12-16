@@ -2,7 +2,9 @@
 //! snapshot, and rejects it if the dashboard changed while DuckDB was busy.
 use std::collections::{HashMap, HashSet};
 
-use csvx_engine::{AnalyticsQuery, FilterOp};
+use csvx_engine::analytics::{Aggregate, AggregateFn, default_alias};
+use csvx_engine::sql::numeric_type;
+use csvx_engine::{AnalyticsQuery, ColumnSpec, FilterOp};
 use serde::Deserialize;
 
 use crate::{
@@ -37,6 +39,57 @@ pub struct DashboardCommit {
 
 fn invalid(message: impl Into<String>) -> ServiceError {
     ServiceError::InvalidInput(message.into())
+}
+
+fn aggregate_is_numeric(aggregate: &Aggregate, columns: &[ColumnSpec]) -> bool {
+    match aggregate.function {
+        AggregateFn::Count | AggregateFn::CountDistinct => true,
+        AggregateFn::Sum | AggregateFn::Avg | AggregateFn::Min | AggregateFn::Max => columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(aggregate.column.trim()))
+            .is_some_and(|column| numeric_type(&column.duck_type)),
+    }
+}
+
+/// Fills derived aggregate aliases the same way the engine does, so a widget
+/// can store a stable measure alias. Explicit aliases and their collisions are
+/// left untouched for validation to report.
+fn normalize_aggregate_aliases(analytics: &mut AnalyticsQuery) {
+    let mut used = analytics
+        .group_by
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    for aggregate in &mut analytics.aggregates {
+        let explicit = aggregate.alias.trim().to_string();
+        let alias = if explicit.is_empty() {
+            let base = default_alias(aggregate.function, aggregate.column.trim());
+            let mut candidate = base.clone();
+            let mut suffix = 2;
+            while used
+                .iter()
+                .any(|name| name == &candidate.to_ascii_lowercase())
+            {
+                candidate = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            aggregate.alias = candidate.clone();
+            candidate
+        } else {
+            aggregate.alias = explicit.clone();
+            explicit
+        };
+        used.push(alias.to_ascii_lowercase());
+    }
+}
+
+fn default_measure(analytics: &AnalyticsQuery, columns: &[ColumnSpec]) -> Option<String> {
+    analytics
+        .aggregates
+        .iter()
+        .find(|aggregate| aggregate_is_numeric(aggregate, columns))
+        .map(|aggregate| aggregate.alias.trim().to_string())
+        .filter(|alias| !alias.is_empty())
 }
 
 pub fn new_widget_id(existing: &[DashboardWidget]) -> String {
@@ -296,6 +349,38 @@ impl DashboardCommit {
         Ok(())
     }
 
+    /// Selects the same default measure the dashboard UI uses when a widget
+    /// pins an analysis without naming one. Local models and MCP clients often
+    /// omit `measure` for a single-aggregate analysis.
+    async fn fill_widget_defaults(&mut self, query: &QueryService) -> Result<(), ServiceError> {
+        for widget in &mut self.dashboard.widgets {
+            if let Some(analytics) = widget.analytics.as_deref_mut() {
+                normalize_aggregate_aliases(analytics);
+            }
+        }
+        let needs_measure = self.dashboard.widgets.iter().any(|widget| {
+            widget.sql.is_none() && widget.measure.trim().is_empty() && widget.analytics.is_some()
+        });
+        if !needs_measure {
+            return Ok(());
+        }
+        let columns = query.schema_columns(&self.dashboard.dataset).await?;
+        for (index, widget) in self.dashboard.widgets.iter_mut().enumerate() {
+            if widget.sql.is_some() || !widget.measure.trim().is_empty() {
+                continue;
+            }
+            let Some(analytics) = widget.analytics.as_deref() else {
+                continue;
+            };
+            widget.measure = default_measure(analytics, &columns).ok_or_else(|| {
+                invalid(format!(
+                    "widgets[{index}] has no numeric aggregate for measure; add a numeric aggregate or set measure to an aggregate alias"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn validate(
         &mut self,
         query: &QueryService,
@@ -303,12 +388,13 @@ impl DashboardCommit {
         write: bool,
     ) -> Result<DashboardData, ServiceError> {
         self.normalize()?;
-        let board = &self.dashboard;
         host.check_dashboard(
-            &board.title,
+            &self.dashboard.title,
             self.previous.as_ref().map(|d| d.dashboard_id.as_str()),
             write,
         )?;
+        self.fill_widget_defaults(query).await?;
+        let board = &self.dashboard;
         let mut views = HashMap::new();
         for w in &board.widgets {
             if !w.view.is_empty() && !views.contains_key(&w.view) {

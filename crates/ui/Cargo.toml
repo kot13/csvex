@@ -7,10 +7,15 @@ license.workspace = true
 
 [features]
 default = ["bundled-duckdb"]
-bundled-duckdb = ["csvx-engine/bundled-duckdb", "csvx-service/bundled-duckdb"]
+bundled-duckdb = [
+    "csvx-engine/bundled-duckdb",
+    "csvx-service/bundled-duckdb",
+    "csvx-assistant/bundled-duckdb",
+]
 
 [dependencies]
 anyhow = "1"
+csvx-assistant = { path = "../assistant", default-features = false }
 csvx-engine = { path = "../engine", default-features = false }
 csvx-ipc = { path = "../ipc" }
 csvx-service = { path = "../service", default-features = false }

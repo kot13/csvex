@@ -101,7 +101,7 @@ struct ColumnStats {
     q75: Option<String>,
 }
 
-/// The single data API used by the grid and, later, by MCP.
+/// The single data API used by the grid, MCP, and the local AI assistant.
 pub struct QueryService {
     engine: EngineHandle,
     results: Mutex<ResultStore>,
@@ -315,6 +315,12 @@ impl QueryService {
             stats_omitted: include_stats && columns.len() > MAX_STATS_COLUMNS,
             stats_error,
         })
+    }
+
+    /// Column schema for a saved dataset or a registered result without the
+    /// notes and statistics gathered by [`QueryService::describe_dataset`].
+    pub async fn schema_columns(&self, id: &str) -> Result<Vec<ColumnSpec>, ServiceError> {
+        Ok(self.resolve(id).await?.columns().to_vec())
     }
 
     pub async fn preview_rows(

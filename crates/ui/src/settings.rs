@@ -63,10 +63,18 @@ pub struct Settings {
     pub mcp_allow_write_sql: bool,
     #[serde(default)]
     pub mcp_allow_write_dashboards: bool,
+    /// Selected downloadable model id. The model file itself lives in the
+    /// workspace data directory, never in the app bundle.
+    #[serde(default)]
+    pub local_model_id: Option<String>,
+    #[serde(default = "default_local_context_tokens")]
+    pub local_context_tokens: u32,
+    #[serde(default = "default_local_max_output_tokens")]
+    pub local_max_output_tokens: u32,
 }
 
 fn default_version() -> u32 {
-    2
+    3
 }
 
 fn default_page_size() -> u32 {
@@ -77,10 +85,18 @@ fn default_memory_limit() -> u8 {
     4
 }
 
+fn default_local_context_tokens() -> u32 {
+    16_384
+}
+
+fn default_local_max_output_tokens() -> u32 {
+    2_048
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: 3,
             locale: LocaleSetting::System,
             theme: ThemeSetting::System,
             density: Density::Comfortable,
@@ -89,6 +105,9 @@ impl Default for Settings {
             mcp_enabled: false,
             mcp_allow_write_sql: false,
             mcp_allow_write_dashboards: false,
+            local_model_id: None,
+            local_context_tokens: 16_384,
+            local_max_output_tokens: 2_048,
         }
     }
 }
@@ -111,9 +130,10 @@ impl Settings {
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(mut settings) => {
-                    if settings.version < 2 {
-                        settings.version = 2;
+                    if settings.version < 3 {
+                        settings.version = 3;
                     }
+                    settings.normalize_model_selection();
                     settings
                 }
                 Err(error) => {
@@ -139,17 +159,12 @@ impl Settings {
             return;
         }
         let mut settings = self.clone();
-        settings.version = 2;
+        settings.version = 3;
         let Ok(text) = serde_json::to_string_pretty(&settings) else {
             return;
         };
-        let temp = path.with_extension("json.tmp");
-        if let Err(error) = std::fs::write(&temp, text) {
-            tracing::warn!("failed to write settings: {error}");
-            return;
-        }
-        if let Err(error) = std::fs::rename(&temp, &path) {
-            tracing::warn!("failed to replace settings: {error}");
+        if let Err(error) = crate::atomic::write_atomic(&path, text.as_bytes()) {
+            tracing::warn!("failed to save settings: {error}");
         }
     }
 
@@ -159,6 +174,18 @@ impl Settings {
         let appearance = cx.window_appearance();
         Theme::change(self.theme_mode(appearance), None, cx);
         cx.refresh_windows();
+    }
+
+    /// A model removed from the catalogue should not stay selected. The file
+    /// may remain on disk; the user can delete it manually.
+    fn normalize_model_selection(&mut self) {
+        if self
+            .local_model_id
+            .as_deref()
+            .is_some_and(|id| csvx_assistant::model(id).is_none())
+        {
+            self.local_model_id = None;
+        }
     }
 
     pub fn theme_mode(&self, appearance: WindowAppearance) -> ThemeMode {
@@ -195,5 +222,54 @@ mod tests {
         let text = serde_json::to_string(&settings).expect("json");
         let parsed: Settings = serde_json::from_str(&text).expect("parse");
         assert!(parsed.mcp_allow_write_dashboards);
+    }
+
+    #[test]
+    fn old_settings_get_local_ai_defaults() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"version":2,"locale":"ru","mcp_enabled":true,"mcp_allow_write_sql":true}"#,
+        )
+        .expect("old settings");
+        assert_eq!(settings.locale, LocaleSetting::Ru);
+        assert!(settings.mcp_enabled);
+        assert!(settings.local_model_id.is_none());
+        assert_eq!(settings.local_context_tokens, 16_384);
+        assert_eq!(settings.local_max_output_tokens, 2_048);
+    }
+
+    #[test]
+    fn local_ai_settings_round_trip() {
+        let settings = Settings {
+            local_model_id: Some("qwen3.5-2b-q4_k_m".into()),
+            local_context_tokens: 32_768,
+            local_max_output_tokens: 4_096,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).expect("json");
+        let parsed: Settings = serde_json::from_str(&text).expect("parse");
+        assert_eq!(parsed.local_model_id.as_deref(), Some("qwen3.5-2b-q4_k_m"));
+        assert_eq!(parsed.local_context_tokens, 32_768);
+        assert_eq!(parsed.local_max_output_tokens, 4_096);
+        assert_eq!(parsed.version, 3);
+    }
+
+    #[test]
+    fn unknown_model_selection_is_cleared_on_load() {
+        let mut settings = Settings {
+            local_model_id: Some("qwen3.5-0.8b-q4_k_m".into()),
+            ..Settings::default()
+        };
+        settings.normalize_model_selection();
+        assert!(settings.local_model_id.is_none());
+
+        let mut selected = Settings {
+            local_model_id: Some("qwen3.5-2b-q4_k_m".into()),
+            ..Settings::default()
+        };
+        selected.normalize_model_selection();
+        assert_eq!(
+            selected.local_model_id.as_deref(),
+            Some("qwen3.5-2b-q4_k_m")
+        );
     }
 }

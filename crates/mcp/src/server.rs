@@ -21,6 +21,11 @@ use serde_json::{Value, json};
 use crate::client::{ClientError, IpcClient};
 use crate::skills;
 
+/// Public access to the MCP tool catalogue for the in-process local assistant.
+pub fn tool_catalog() -> Vec<rmcp::model::Tool> {
+    CsvExplorerMcp::tool_catalog()
+}
+
 #[derive(Clone)]
 pub struct CsvExplorerMcp {
     client: Arc<IpcClient>,
@@ -35,6 +40,13 @@ impl CsvExplorerMcp {
             skills,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Returns the complete MCP tool contract: names, descriptions, schemas
+    /// and annotations. The local assistant uses the same catalogue so its
+    /// capabilities cannot drift from MCP.
+    pub fn tool_catalog() -> Vec<rmcp::model::Tool> {
+        Self::tool_router().list_all()
     }
 
     async fn call(
@@ -276,7 +288,7 @@ struct DashboardWidgetArgs {
     /// Saved dataset view id. Mutually exclusive with sql and analytics.
     #[serde(default)]
     view_id: Option<String>,
-    /// Use the exact aggregate alias. Omit for a row count on a saved view without analytics.
+    /// Use an aggregate alias. Omit to select the first numeric aggregate; omit on a saved view without analytics to count rows.
     #[serde(default)]
     measure: Option<String>,
     /// Pinned analysis over the dashboard dataset. Mutually exclusive with sql and view_id.
@@ -1197,11 +1209,10 @@ impl ServerHandler for CsvExplorerMcp {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::io::BufReader;
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
     use std::path::Path;
+
+    use csvx_ipc::transport::Listener;
 
     use super::*;
 
@@ -1228,24 +1239,28 @@ mod tests {
         assert!(error["message"].as_str().unwrap().contains("mcp.sock"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn list_datasets_reports_a_socket_with_no_listener() {
         let directory = tempfile::tempdir().expect("socket directory");
         let endpoint = directory.path().join("mcp.sock");
-        drop(UnixListener::bind(&endpoint).expect("bind socket"));
+        drop(Listener::bind(&endpoint).expect("bind socket"));
         let error = list_datasets_error(&endpoint).await;
         assert_eq!(error["reason"], "connection_refused");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn list_datasets_reports_denied_socket_access() {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = tempfile::tempdir().expect("socket directory");
         let endpoint = directory.path().join("mcp.sock");
-        let _listener = UnixListener::bind(&endpoint).expect("bind socket");
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o600))
+        let _listener = Listener::bind(&endpoint).expect("bind socket");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o600))
             .expect("deny directory traversal");
         let error = list_datasets_error(&endpoint).await;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .expect("restore directory permissions");
         assert_eq!(error["reason"], "permission_denied");
     }
@@ -1254,7 +1269,7 @@ mod tests {
     async fn list_datasets_times_out_if_the_gui_does_not_answer_hello() {
         let directory = tempfile::tempdir().expect("socket directory");
         let endpoint = directory.path().join("mcp.sock");
-        let _listener = UnixListener::bind(&endpoint).expect("bind socket");
+        let _listener = Listener::bind(&endpoint).expect("bind socket");
         let error = list_datasets_error(&endpoint).await;
         assert_eq!(error["reason"], "handshake_timeout");
     }
@@ -1263,9 +1278,9 @@ mod tests {
     async fn list_datasets_reports_the_gui_protocol_mismatch() {
         let directory = tempfile::tempdir().expect("socket directory");
         let endpoint = directory.path().join("mcp.sock");
-        let listener = UnixListener::bind(&endpoint).expect("bind socket");
+        let mut listener = Listener::bind(&endpoint).expect("bind socket");
         let gui = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept IPC client");
+            let stream = listener.accept().expect("accept IPC client");
             let hello = csvx_ipc::read_frame(&mut BufReader::new(&stream))
                 .expect("read IPC hello")
                 .expect("hello frame");
@@ -1275,7 +1290,8 @@ mod tests {
                 csvx_ipc::codes::PROTOCOL_MISMATCH,
                 "unsupported IPC protocol 1; expected 2",
             );
-            csvx_ipc::write_frame(&mut stream, &csvx_ipc::Response::err(hello.id, mismatch))
+            let mut writer = &stream;
+            csvx_ipc::write_frame(&mut writer, &csvx_ipc::Response::err(hello.id, mismatch))
                 .expect("write protocol mismatch");
         });
         let error = list_datasets_error(&endpoint).await;

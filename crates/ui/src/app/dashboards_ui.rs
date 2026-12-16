@@ -28,9 +28,9 @@ use rust_i18n::t;
 
 use super::{Screen, Workspace, dashboard_chart::render_chart, library::Destination};
 use crate::dashboards::{
-    WidgetOption, format_metric_value, new_dashboard_id, new_widget_id, pinned_options,
-    row_count_option, sql_widget_options, unique_title, widget_layouts, widget_options,
-    widget_reading_order,
+    WidgetOption, default_sql_widget_option, format_metric_value, new_dashboard_id, new_widget_id,
+    pinned_options, row_count_option, sql_widget_options, unique_title, widget_layouts,
+    widget_options, widget_source_sql,
 };
 use crate::virtual_table::VirtualTable;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -97,6 +97,7 @@ pub(super) struct EditWidgetDialog {
     pub title: Entity<InputState>,
     pub options: Vec<WidgetOption>,
     pub option: WidgetOption,
+    pub sql_available: bool,
     pub error: Option<String>,
 }
 
@@ -107,7 +108,15 @@ pub(super) struct NewSqlWidgetDialog {
     pub sql: Entity<EditorState>,
     pub columns: Option<Vec<ColumnSpec>>,
     pub checked_sql: Option<String>,
+    /// Metric or chart chosen from the checked SQL result.
+    pub option: Option<WidgetOption>,
+    /// Binding of an existing SQL widget, restored when it still fits.
+    pub preferred: Option<WidgetOption>,
+    /// The widget kind a converted widget keeps when nothing fits exactly.
+    pub preferred_kind: DashboardWidgetKind,
     pub checking: bool,
+    /// The dialog is replacing the analysis or view of an existing widget.
+    pub converting: bool,
     pub error: Option<String>,
 }
 
@@ -1119,64 +1128,6 @@ impl Workspace {
         self.request_dashboard_refresh(dashboard_id, window, cx);
     }
 
-    pub(super) fn move_dashboard_widget(
-        &mut self,
-        dashboard_id: &str,
-        widget_id: &str,
-        delta: isize,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(index) = self
-            .dashboard_tabs
-            .iter()
-            .position(|tab| tab.dashboard.id == dashboard_id)
-        else {
-            return;
-        };
-        if dashboard_has_saved_layout(&self.dashboard_tabs[index].dashboard) {
-            let board = &self.dashboard_tabs[index].dashboard;
-            let layouts = widget_layouts(board);
-            let mut order = board
-                .widgets
-                .iter()
-                .zip(layouts)
-                .map(|(widget, layout)| (widget.id.clone(), layout))
-                .collect::<Vec<_>>();
-            order.sort_by_key(|(_, layout)| (layout.row, layout.col));
-            let Some(position) = order.iter().position(|(id, _)| id == widget_id) else {
-                return;
-            };
-            let target = position as isize + delta;
-            if target < 0 || target >= order.len() as isize {
-                return;
-            }
-            let target = target as usize;
-            let (other_id, other_layout) = order[target].clone();
-            let (_, own_layout) = order[position].clone();
-            for widget in &mut self.dashboard_tabs[index].dashboard.widgets {
-                if widget.id == widget_id {
-                    widget.layout = Some(other_layout);
-                } else if widget.id == other_id {
-                    widget.layout = Some(own_layout);
-                }
-            }
-            self.sync_dashboard_layout(index, cx);
-            self.persist_dashboard_layout_from_state(index, cx);
-        } else {
-            let widgets = &mut self.dashboard_tabs[index].dashboard.widgets;
-            let Some(position) = widgets.iter().position(|widget| widget.id == widget_id) else {
-                return;
-            };
-            let target = position as isize + delta;
-            if target < 0 || target >= widgets.len() as isize {
-                return;
-            }
-            widgets.swap(position, target as usize);
-            self.sync_dashboard_layout(index, cx);
-        }
-        self.commit_dashboard(dashboard_id, cx);
-    }
-
     pub(super) fn set_dashboard_columns(
         &mut self,
         dashboard_id: &str,
@@ -1349,7 +1300,11 @@ impl Workspace {
             sql,
             columns: None,
             checked_sql: None,
+            option: None,
+            preferred: None,
+            preferred_kind: DashboardWidgetKind::Metric,
             checking: false,
+            converting: false,
             error: None,
         });
         self.dashboard_notice = None;
@@ -1373,6 +1328,18 @@ impl Workspace {
         };
         let widget_title = widget.title.clone();
         let widget_sql = widget.sql.clone().unwrap_or_default();
+        let widget_kind = widget.kind;
+        let preferred = WidgetOption {
+            view_id: String::new(),
+            title: String::new(),
+            analytics: None,
+            kind: widget.kind,
+            measure: String::new(),
+            column: widget.column.clone(),
+            label_column: widget.label.clone(),
+            value_column: widget.value.clone(),
+            label: String::new(),
+        };
         let title = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("dashboards.widget_name").to_string())
         });
@@ -1392,7 +1359,11 @@ impl Workspace {
             sql,
             columns: None,
             checked_sql: None,
+            option: None,
+            preferred: Some(preferred),
+            preferred_kind: widget_kind,
             checking: false,
+            converting: false,
             error: None,
         });
         self.dashboard_notice = None;
@@ -1438,6 +1409,18 @@ impl Workspace {
                 dialog.checking = false;
                 match result {
                     Ok(columns) => {
+                        let options = sql_widget_options(&columns);
+                        dialog.option = dialog
+                            .option
+                            .clone()
+                            .filter(|option| options.contains(option))
+                            .or_else(|| {
+                                default_sql_widget_option(
+                                    &options,
+                                    dialog.preferred.as_ref(),
+                                    dialog.preferred_kind,
+                                )
+                            });
                         dialog.columns = Some(columns);
                         dialog.checked_sql = Some(sql);
                         dialog.error = None;
@@ -1445,6 +1428,7 @@ impl Workspace {
                     Err(error) => {
                         dialog.columns = None;
                         dialog.checked_sql = None;
+                        dialog.option = None;
                         dialog.error = Some(error.to_string());
                     }
                 }
@@ -1455,33 +1439,56 @@ impl Workspace {
         cx.notify();
     }
 
-    fn add_sql_widget_option(
-        &mut self,
-        option: WidgetOption,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_sql_widget_option(&mut self, option: WidgetOption, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.new_sql_widget.as_mut() {
+            dialog.option = Some(option);
+            dialog.error = None;
+            cx.notify();
+        }
+    }
+
+    fn confirm_sql_widget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.new_sql_widget.as_ref() else {
             return;
         };
         let sql = dialog.sql.read(cx).value().trim().to_string();
-        if sql.is_empty() || dialog.checked_sql.as_deref() != Some(sql.as_str()) {
-            if let Some(dialog) = self.new_sql_widget.as_mut() {
-                dialog.error = Some(t!("dashboards.sql_check_required").to_string());
-            }
-            cx.notify();
-            return;
-        }
+        let checked = !sql.is_empty() && dialog.checked_sql.as_deref() == Some(sql.as_str());
+        let option = dialog.option.clone();
         let dashboard_id = dialog.dashboard_id.clone();
         let widget_id = dialog.widget_id.clone();
         let title = dialog.title.read(cx).value().trim().to_string();
-        if title.chars().count() > 200 {
+        let columns = dialog.columns.clone();
+        let mut error = if !checked {
+            Some(t!("dashboards.sql_check_required").to_string())
+        } else if option.is_none() {
+            Some(t!("dashboards.sql_option_required").to_string())
+        } else if title.chars().count() > 200 {
+            Some(t!("dashboards.name_too_long").to_string())
+        } else {
+            None
+        };
+        if error.is_none()
+            && let Some(widget_id) = widget_id.as_deref()
+            && !title.is_empty()
+            && self.dashboard_tabs.iter().any(|tab| {
+                tab.dashboard.id == dashboard_id
+                    && tab.dashboard.widgets.iter().any(|other| {
+                        other.id != widget_id && other.title.eq_ignore_ascii_case(&title)
+                    })
+            })
+        {
+            error = Some(t!("dashboards.widget_name_taken").to_string());
+        }
+        if let Some(message) = error {
             if let Some(dialog) = self.new_sql_widget.as_mut() {
-                dialog.error = Some(t!("dashboards.name_too_long").to_string());
+                dialog.error = Some(message);
             }
             cx.notify();
             return;
         }
+        let Some(option) = option else {
+            return;
+        };
         let Some(index) = self
             .dashboard_tabs
             .iter()
@@ -1491,19 +1498,6 @@ impl Workspace {
             return;
         };
         if let Some(widget_id) = widget_id {
-            if !title.is_empty()
-                && self.dashboard_tabs[index]
-                    .dashboard
-                    .widgets
-                    .iter()
-                    .any(|other| other.id != widget_id && other.title.eq_ignore_ascii_case(&title))
-            {
-                if let Some(dialog) = self.new_sql_widget.as_mut() {
-                    dialog.error = Some(t!("dashboards.widget_name_taken").to_string());
-                }
-                cx.notify();
-                return;
-            }
             let Some(widget) = self.dashboard_tabs[index]
                 .dashboard
                 .widgets
@@ -1516,7 +1510,7 @@ impl Workspace {
             widget.kind = option.kind;
             if option.kind == DashboardWidgetKind::Metric {
                 widget.chart = DashboardChart::default();
-            } else if let Some(columns) = &dialog.columns {
+            } else if let Some(columns) = &columns {
                 widget.chart.extra_series.retain(|name| {
                     !name.eq_ignore_ascii_case(&option.value_column)
                         && columns.iter().any(|column| {
@@ -1584,6 +1578,14 @@ impl Workspace {
         let current_sql = dialog.sql.read(cx).value().trim().to_string();
         let checked = dialog.checked_sql.as_deref() == Some(current_sql.as_str());
         let columns = dialog.columns.clone().filter(|_| checked);
+        let options = columns.as_ref().map(|columns| sql_widget_options(columns));
+        let can_save = !dialog.checking
+            && options.as_ref().is_some_and(|options| {
+                dialog
+                    .option
+                    .as_ref()
+                    .is_some_and(|option| options.contains(option))
+            });
         let mut panel = div()
             .id("new-sql-widget")
             .flex()
@@ -1601,7 +1603,9 @@ impl Workspace {
                     .gap_2()
                     .child(
                         div().text_sm().font_weight(FontWeight::MEDIUM).child(
-                            if dialog.widget_id.is_some() {
+                            if dialog.converting {
+                                t!("dashboards.edit_sql")
+                            } else if dialog.widget_id.is_some() {
                                 t!("dashboards.edit_sql_widget")
                             } else {
                                 t!("dashboards.new_sql_widget")
@@ -1620,7 +1624,7 @@ impl Workspace {
                     .child(
                         Button::new("sql-widget-check")
                             .small()
-                            .primary()
+                            .outline()
                             .label(
                                 if dialog.checking {
                                     t!("dashboards.checking")
@@ -1637,6 +1641,16 @@ impl Workspace {
                             ),
                     )
                     .child(
+                        Button::new("sql-widget-save")
+                            .small()
+                            .primary()
+                            .label(t!("dashboards.save").to_string())
+                            .disabled(!can_save)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_sql_widget(window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("sql-widget-cancel")
                             .small()
                             .ghost()
@@ -1651,9 +1665,16 @@ impl Workspace {
                 div()
                     .h(px(150.))
                     .child(Editor::new(&dialog.sql).h(px(150.))),
-            );
-        if let Some(columns) = columns {
-            let options = sql_widget_options(&columns);
+            )
+            .when(dialog.converting, |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("dashboards.edit_sql_hint").to_string()),
+                )
+            });
+        if let Some(options) = options {
             if options.is_empty() {
                 panel = panel.child(
                     div()
@@ -1664,6 +1685,16 @@ impl Workspace {
             } else {
                 let mut row = div().flex().flex_wrap().gap_2();
                 for (index, option) in options.into_iter().enumerate() {
+                    let selected = dialog.option.as_ref().is_some_and(|chosen| {
+                        chosen.kind == option.kind
+                            && chosen.column.eq_ignore_ascii_case(&option.column)
+                            && chosen
+                                .label_column
+                                .eq_ignore_ascii_case(&option.label_column)
+                            && chosen
+                                .value_column
+                                .eq_ignore_ascii_case(&option.value_column)
+                    });
                     let label = if option.kind == csvx_service::DashboardWidgetKind::Metric {
                         t!("dashboards.sql_metric", column = option.column.clone()).to_string()
                     } else {
@@ -1675,15 +1706,17 @@ impl Workspace {
                         .to_string()
                     };
                     let chosen = option.clone();
-                    row = row.child(
-                        Button::new(("sql-widget-option", index))
-                            .small()
-                            .ghost()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.add_sql_widget_option(chosen.clone(), window, cx)
-                            })),
-                    );
+                    let button = Button::new(("sql-widget-option", index))
+                        .small()
+                        .label(label);
+                    let button = if selected {
+                        button.primary()
+                    } else {
+                        button.ghost()
+                    };
+                    row = row.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_sql_widget_option(chosen.clone(), cx)
+                    })));
                 }
                 panel = panel.child(row);
             }
@@ -1756,14 +1789,80 @@ impl Workspace {
             })
             .cloned()
             .unwrap_or_else(|| options[0].clone());
+        let sql_available =
+            widget_source_sql(&tab.dashboard, &tab.columns, widget, &self.views).is_some();
         self.edit_widget = Some(EditWidgetDialog {
             dashboard_id: dashboard_id.to_string(),
             widget_id: widget_id.to_string(),
             title,
             options,
             option: current,
+            sql_available,
             error: None,
         });
+        cx.notify();
+    }
+
+    fn open_edit_widget_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.edit_widget.as_ref() else {
+            return;
+        };
+        let dashboard_id = dialog.dashboard_id.clone();
+        let widget_id = dialog.widget_id.clone();
+        let Some(tab) = self
+            .dashboard_tabs
+            .iter()
+            .find(|tab| tab.dashboard.id == dashboard_id)
+        else {
+            self.edit_widget = None;
+            cx.notify();
+            return;
+        };
+        let Some(widget) = tab
+            .dashboard
+            .widgets
+            .iter()
+            .find(|widget| widget.id == widget_id)
+        else {
+            self.edit_widget = None;
+            cx.notify();
+            return;
+        };
+        let Some(sql_text) = widget_source_sql(&tab.dashboard, &tab.columns, widget, &self.views)
+        else {
+            self.dashboard_notice = Some(t!("dashboards.sql_unavailable").to_string());
+            cx.notify();
+            return;
+        };
+        let widget_title = widget.title.clone();
+        let preferred_kind = widget.kind;
+        let title = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("dashboards.name_hint").to_string())
+        });
+        title.update(cx, |input, cx| input.set_value(widget_title, window, cx));
+        let sql = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .default_value(sql_text)
+        });
+        title.focus_handle(cx).focus(window, cx);
+        self.edit_widget = None;
+        self.chart_settings = None;
+        self.new_sql_widget = Some(NewSqlWidgetDialog {
+            dashboard_id,
+            widget_id: Some(widget_id),
+            title,
+            sql,
+            columns: None,
+            checked_sql: None,
+            option: None,
+            preferred: None,
+            preferred_kind,
+            checking: false,
+            converting: true,
+            error: None,
+        });
+        self.dashboard_notice = None;
         cx.notify();
     }
 
@@ -2362,27 +2461,39 @@ impl Workspace {
                 cx.notify();
             })));
         }
-        bar = bar
-            .child(div().flex_1())
-            .child(
-                Button::new("edit-widget-save")
-                    .small()
-                    .primary()
-                    .label(t!("dashboards.save").to_string())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.confirm_edit_widget(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("edit-widget-cancel")
-                    .small()
-                    .ghost()
-                    .label(t!("app.cancel").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_edit_widget(cx))),
-            )
-            .when_some(dialog.error.clone(), |this, error| {
-                this.child(div().text_xs().text_color(danger).child(error))
-            });
+        let sql_available = dialog.sql_available;
+        bar =
+            bar.child(div().flex_1())
+                .when(sql_available, |bar| {
+                    bar.child(
+                        Button::new("edit-widget-sql")
+                            .small()
+                            .outline()
+                            .label(t!("dashboards.edit_sql").to_string())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_edit_widget_sql(window, cx)
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("edit-widget-save")
+                        .small()
+                        .primary()
+                        .label(t!("dashboards.save").to_string())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.confirm_edit_widget(window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("edit-widget-cancel")
+                        .small()
+                        .ghost()
+                        .label(t!("app.cancel").to_string())
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_edit_widget(cx))),
+                )
+                .when_some(dialog.error.clone(), |this, error| {
+                    this.child(div().text_xs().text_color(danger).child(error))
+                });
         Some(bar.into_any_element())
     }
 
@@ -3072,13 +3183,6 @@ impl Workspace {
         let updated = updated_text(run.and_then(|run| run.updated_at_ms));
         let widget_id = widget.id.clone();
         let view_id = widget.view.clone();
-        let order = widget_reading_order(&tab.dashboard);
-        let order_position = order
-            .iter()
-            .position(|id| id == &widget.id)
-            .unwrap_or(position);
-        let can_move_left = order_position > 0;
-        let can_move_right = order_position + 1 < order.len();
         let measure = if !widget.column.is_empty() {
             widget.column.clone()
         } else if !widget.label.is_empty() || !widget.value.is_empty() {
@@ -3138,10 +3242,7 @@ impl Workspace {
                         let chart_widget = widget_id.clone();
                         let open_dashboard = dashboard_id.clone();
                         let open_view = view_id.clone();
-                        let left_dashboard = dashboard_id.clone();
-                        let left_widget = widget_id.clone();
-                        let right_dashboard = dashboard_id.clone();
-                        let right_widget = widget_id.clone();
+                        let copy_widget = widget_id.clone();
                         let remove_dashboard = dashboard_id.clone();
                         let remove_widget = widget_id.clone();
                         this.child(
@@ -3195,35 +3296,21 @@ impl Workspace {
                             },
                         )
                         .child(
-                            Button::new(("dashboard-widget-left", position))
+                            Button::new(("dashboard-widget-copy", position))
                                 .xsmall()
                                 .ghost()
-                                .label("←".to_string())
-                                .disabled(!can_move_left)
-                                .tooltip(t!("dashboards.move_left").to_string())
+                                .icon(IconName::Copy)
+                                .tooltip(t!("dashboards.copy_widget_id").to_string())
+                                .accessibility_label(t!("dashboards.copy_widget_id").to_string())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.move_dashboard_widget(
-                                        &left_dashboard,
-                                        &left_widget,
-                                        -1,
-                                        cx,
-                                    )
-                                })),
-                        )
-                        .child(
-                            Button::new(("dashboard-widget-right", position))
-                                .xsmall()
-                                .ghost()
-                                .label("→".to_string())
-                                .disabled(!can_move_right)
-                                .tooltip(t!("dashboards.move_right").to_string())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.move_dashboard_widget(
-                                        &right_dashboard,
-                                        &right_widget,
-                                        1,
-                                        cx,
-                                    )
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_widget.clone(),
+                                    ));
+                                    this.dashboard_notice = Some(
+                                        t!("dashboards.widget_id_copied", id = copy_widget.clone())
+                                            .to_string(),
+                                    );
+                                    cx.notify();
                                 })),
                         )
                         .child(

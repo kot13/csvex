@@ -1,8 +1,9 @@
 //! Local IPC contract shared by the GUI process and the MCP subprocess.
 //!
-//! The transport is a Unix domain socket carrying one JSON object per line
-//! (NDJSON). This crate deliberately has no dependency on DuckDB or GPUI: the
-//! MCP process must not be able to open the workspace database.
+//! The transport is a local IPC channel carrying one JSON object per line
+//! (NDJSON): a Unix domain socket on macOS and a named pipe on Windows. This
+//! crate deliberately has no dependency on DuckDB or GPUI: the MCP process
+//! must not be able to open the workspace database.
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
@@ -11,12 +12,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod transport;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const SOCKET_DIR: &str = "run";
 pub const SOCKET_NAME: &str = "mcp.sock";
 const INSTANCE_LOCK_NAME: &str = "instance.lock";
 /// macOS `sockaddr_un.sun_path` is 104 bytes including the terminating NUL.
+#[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
 
 pub mod methods {
@@ -218,21 +222,31 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
-/// Socket path for the given data directory.
+/// Logical endpoint path for the given data directory.
 ///
-/// macOS limits `sun_path` to 104 bytes, so a long custom `CSVX_DATA_DIR`
-/// falls back to a short per-user path in `/tmp`. The fallback is derived from
-/// a stable hash, not from `TMPDIR`, so both processes agree even when their
-/// environments differ.
+/// On Unix this is the socket path. macOS limits `sun_path` to 104 bytes, so
+/// a long custom `CSVX_DATA_DIR` falls back to a short per-user path in
+/// `/tmp`. The fallback is derived from a stable hash, not from `TMPDIR`, so
+/// both processes agree even when their environments differ.
+///
+/// On Windows the path is not opened directly: the transport derives a named
+/// pipe name (`\\.\pipe\csvx-ipc-<hash>`) from it.
 pub fn endpoint_path(data_dir: &Path) -> PathBuf {
     let candidate = data_dir.join(SOCKET_DIR).join(SOCKET_NAME);
-    if path_len(&candidate) <= MAX_SOCKET_PATH {
-        return candidate;
-    }
+    #[cfg(unix)]
+    {
+        if path_len(&candidate) <= MAX_SOCKET_PATH {
+            return candidate;
+        }
 
-    let uid = current_uid();
-    let hash = stable_hash(data_dir.as_os_str());
-    PathBuf::from(format!("/tmp/csvx-{uid}-{hash:016x}")).join(SOCKET_NAME)
+        let uid = current_uid();
+        let hash = stable_hash(data_dir.as_os_str());
+        PathBuf::from(format!("/tmp/csvx-{uid}-{hash:016x}")).join(SOCKET_NAME)
+    }
+    #[cfg(not(unix))]
+    {
+        candidate
+    }
 }
 
 pub fn socket_dir(endpoint: &Path) -> PathBuf {
@@ -286,6 +300,42 @@ pub fn acquire_instance_lock(data_dir: &Path) -> io::Result<Option<InstanceLock>
         }
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        // SAFETY: a zeroed OVERLAPPED is a valid input for a synchronous
+        // byte-range lock. Lock a byte far beyond the PID text: Windows locks
+        // are mandatory, and a lock at offset 0 would make the diagnostics
+        // file unreadable through any other handle.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.Anonymous.Anonymous.Offset = 1 << 20;
+        let result = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if result == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+                // Another instance holds the lock.
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    }
+
     let _ = file.set_len(0);
     let _ = writeln!(file, "{}", std::process::id());
     let _ = file.flush();
@@ -322,6 +372,8 @@ pub fn restrict_socket(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -333,15 +385,47 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// PowerShell literal quoting for a single argument.
+#[cfg(windows)]
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(unix)]
 fn codex_launcher_path(data_dir: &Path) -> PathBuf {
     data_dir.join("mcp").join("csv-explorer-mcp")
 }
 
-pub fn codex_add_command(data_dir: &Path) -> String {
-    format!(
-        "codex mcp add csv-explorer -- {}",
-        shell_quote(&codex_launcher_path(data_dir).to_string_lossy())
-    )
+/// The Codex registration command.
+///
+/// On Unix it points at the workspace launcher script that pins the current
+/// executable. Windows registers the executable directly because `.cmd`
+/// scripts are not executable images for every MCP host; `--env` carries a
+/// custom data directory there.
+pub fn codex_add_command(executable: &Path, data_dir: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let mut command = String::from("codex mcp add csv-explorer");
+        if data_dir != default_data_dir() {
+            command.push_str(" --env ");
+            command.push_str(&powershell_quote(&format!(
+                "CSVX_DATA_DIR={}",
+                data_dir.display()
+            )));
+        }
+        command.push_str(" -- ");
+        command.push_str(&powershell_quote(&executable.to_string_lossy()));
+        command.push_str(" mcp");
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = executable;
+        format!(
+            "codex mcp add csv-explorer -- {}",
+            shell_quote(&codex_launcher_path(data_dir).to_string_lossy())
+        )
+    }
 }
 
 /// Refreshes the workspace's launcher once this app owns the MCP socket.
@@ -383,12 +467,39 @@ exec "$csvx_executable" mcp
     Ok(())
 }
 
+/// Installs the Codex launcher on Unix.
+///
+/// Windows registers the executable directly (see [`codex_add_command`]) and
+/// keeps this as a no-op so the shared controller can call it everywhere.
+#[cfg(windows)]
+pub fn install_codex_launcher(_executable: &Path, _data_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn claude_add_command(executable: &Path, data_dir: &Path) -> String {
-    format!(
-        "claude mcp add --transport stdio --scope user csv-explorer -- {}{} mcp",
-        env_prefix(data_dir),
-        shell_quote(&executable.to_string_lossy())
-    )
+    #[cfg(windows)]
+    {
+        let mut command = String::from("claude mcp add --transport stdio --scope user");
+        if data_dir != default_data_dir() {
+            command.push_str(" --env ");
+            command.push_str(&powershell_quote(&format!(
+                "CSVX_DATA_DIR={}",
+                data_dir.display()
+            )));
+        }
+        command.push_str(" csv-explorer -- ");
+        command.push_str(&powershell_quote(&executable.to_string_lossy()));
+        command.push_str(" mcp");
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "claude mcp add --transport stdio --scope user csv-explorer -- {}{} mcp",
+            env_prefix(data_dir),
+            shell_quote(&executable.to_string_lossy())
+        )
+    }
 }
 
 pub fn dsh_patch(executable: &Path, data_dir: &Path) -> String {
@@ -422,6 +533,7 @@ fn yaml_path(path: &Path) -> String {
     Value::String(path.to_string_lossy().into_owned()).to_string()
 }
 
+#[cfg(not(windows))]
 fn env_prefix(data_dir: &Path) -> String {
     if data_dir == default_data_dir() {
         String::new()
@@ -433,11 +545,12 @@ fn env_prefix(data_dir: &Path) -> String {
     }
 }
 
+#[cfg(unix)]
 fn path_len(path: &Path) -> usize {
     path.as_os_str().as_encoded_bytes().len()
 }
 
-fn stable_hash(value: &OsStr) -> u64 {
+pub(crate) fn stable_hash(value: &OsStr) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in value.as_encoded_bytes() {
         hash ^= u64::from(*byte);
@@ -450,11 +563,6 @@ fn stable_hash(value: &OsStr) -> u64 {
 fn current_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and does not fail.
     unsafe { libc::geteuid() }
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> u32 {
-    0
 }
 
 #[cfg(test)]
@@ -496,11 +604,16 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_path_is_short_and_deterministic() {
+    fn endpoint_path_is_deterministic() {
         let dir = PathBuf::from("/tmp/csvx-data");
         let endpoint = endpoint_path(&dir);
         assert_eq!(endpoint, dir.join(SOCKET_DIR).join(SOCKET_NAME));
+        assert_eq!(endpoint, endpoint_path(&dir));
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn long_endpoint_path_falls_back_to_a_short_path() {
         let long = PathBuf::from(format!("/tmp/{}", "x".repeat(120)));
         let first = endpoint_path(&long);
         let second = endpoint_path(&long);
@@ -551,13 +664,16 @@ mod tests {
         assert!(patch.contains("name: '@deepseek-ai/dsh-mcp-client'"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn codex_command_uses_the_workspace_launcher() {
+        let exe = Path::new("/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer");
         let data_dir = Path::new("/tmp/csvx data");
         let expected = "codex mcp add csv-explorer -- '/tmp/csvx data/mcp/csv-explorer-mcp'";
-        assert_eq!(codex_add_command(data_dir), expected);
+        assert_eq!(codex_add_command(exe, data_dir), expected);
     }
 
+    #[cfg(unix)]
     #[test]
     fn claude_uses_the_current_executable() {
         let exe = Path::new("/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer");
@@ -568,6 +684,71 @@ mod tests {
         assert!(
             claude.ends_with("'/Applications/CSV Explorer.app/Contents/MacOS/csv-explorer' mcp")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_command_registers_the_executable_with_the_data_dir() {
+        let exe = Path::new(r"C:\build\CSV Explorer\csv-explorer.exe");
+        let data_dir = Path::new(r"C:\Users\Team's data");
+        let command = codex_add_command(exe, data_dir);
+        assert_eq!(
+            command,
+            r"codex mcp add csv-explorer --env 'CSVX_DATA_DIR=C:\Users\Team''s data' -- 'C:\build\CSV Explorer\csv-explorer.exe' mcp"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claude_uses_the_current_executable() {
+        let exe = Path::new(r"C:\build\CSV Explorer\csv-explorer.exe");
+        let custom = Path::new(r"C:\Users\Team's data");
+        let claude = claude_add_command(exe, custom);
+        assert!(claude.contains("--scope user"));
+        assert!(claude.contains(r"--env 'CSVX_DATA_DIR=C:\Users\Team''s data'"));
+        assert!(claude.ends_with(r"-- 'C:\build\CSV Explorer\csv-explorer.exe' mcp"));
+    }
+
+    #[test]
+    fn transport_accepts_and_exchanges_ndjson_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = dir.path().join("mcp.sock");
+        let mut listener = transport::Listener::bind(&endpoint).expect("bind");
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().expect("accept");
+            let mut reader = std::io::BufReader::new(&stream);
+            let frame = read_frame(&mut reader).expect("read").expect("frame");
+            assert_eq!(frame["id"], 1);
+            let mut writer = &stream;
+            write_frame(
+                &mut writer,
+                &Response::ok(1, serde_json::json!({"ok": true})),
+            )
+            .expect("write");
+        });
+
+        let stream = transport::Stream::connect(&endpoint).expect("connect");
+        let mut writer = &stream;
+        write_frame(&mut writer, &Request::new(1, methods::PING, Value::Null))
+            .expect("write request");
+        let mut reader = std::io::BufReader::new(&stream);
+        let frame = read_frame(&mut reader).expect("read").expect("frame");
+        let response: Response = serde_json::from_value(frame).expect("response");
+        assert_eq!(response.id, 1);
+        assert_eq!(response.result.expect("result")["ok"], true);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn a_live_listener_owns_the_endpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = dir.path().join("mcp.sock");
+        let _listener = transport::Listener::bind(&endpoint).expect("bind");
+        let error = match transport::Listener::bind(&endpoint) {
+            Ok(_) => panic!("a live listener must keep the endpoint"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
     }
 }
 

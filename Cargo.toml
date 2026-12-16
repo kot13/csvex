@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/engine", "crates/ipc", "crates/service", "crates/mcp", "crates/ui", "crates/app", "xtask"]
+members = ["crates/engine", "crates/ipc", "crates/service", "crates/mcp", "crates/assistant", "crates/ui", "crates/app", "xtask"]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"

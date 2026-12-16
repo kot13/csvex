@@ -14,7 +14,7 @@ use rmcp::ServiceExt;
 use rmcp::transport::stdio;
 
 pub use client::{ClientError, IpcClient};
-pub use server::CsvExplorerMcp;
+pub use server::{CsvExplorerMcp, tool_catalog};
 
 pub fn run() -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()

@@ -40,6 +40,7 @@ pub(super) struct Library {
     pub(super) loading: bool,
     pub(super) operation: bool,
     pub(super) error: Option<String>,
+    pub(super) notice: Option<String>,
 }
 
 impl Workspace {
@@ -56,6 +57,7 @@ impl Workspace {
         }
         self.library.loading = true;
         self.library.error = None;
+        self.library.notice = None;
         self.views = crate::views::ViewStore::load();
         self.dashboards = crate::dashboards::DashboardStore::load();
         let query = self.query.clone();
@@ -374,6 +376,7 @@ impl Workspace {
             .search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.library.error = None;
+        self.library.notice = None;
         self.save_session(cx);
         cx.notify();
     }
@@ -693,6 +696,30 @@ impl Workspace {
             .flex_col()
             .child(tabs)
             .child(toolbar)
+            .when_some(self.library.notice.clone(), |root, notice| {
+                root.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_1()
+                        .bg(cx.theme().primary.opacity(0.12))
+                        .text_xs()
+                        .child(div().flex_1().child(notice))
+                        .child(
+                            Button::new("library-notice-close")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::X)
+                                .accessibility_label(t!("app.close").to_string())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.library.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(self.library.error.clone(), |root, error| {
                 root.child(div().px_4().text_color(cx.theme().danger).child(error))
             })
@@ -834,6 +861,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let workspace = cx.weak_entity();
+        let target_id = target.id().to_string();
         Button::new(("library-more", index))
             .small()
             .ghost()
@@ -857,6 +885,27 @@ impl Workspace {
                         }
                         _ => None,
                     };
+                let copy_ws = workspace.clone();
+                let copy_id = target_id.clone();
+                menu = menu
+                    .label(target_id.clone())
+                    .item(
+                        PopupMenuItem::new(t!("library.copy_id").to_string()).on_click(
+                            move |_, _, cx| {
+                                let copy_id = copy_id.clone();
+                                let _ = copy_ws.update(cx, |this, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_id.clone(),
+                                    ));
+                                    this.library.notice =
+                                        Some(t!("library.id_copied", id = copy_id).to_string());
+                                    this.library.error = None;
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    )
+                    .separator();
                 if let Target::Table(table) = &target {
                     let ws = workspace.clone();
                     let t = table.clone();
@@ -865,7 +914,6 @@ impl Workspace {
                     let ws_rename = workspace.clone();
                     let t_rename = table.clone();
                     menu = menu
-                        .label(table.name.clone())
                         .item(
                             PopupMenuItem::new(t!("library.update").to_string()).on_click(
                                 move |_, window, cx| {
@@ -1001,6 +1049,14 @@ enum Target {
     View(String),
     Board(String),
 }
+impl Target {
+    fn id(&self) -> &str {
+        match self {
+            Self::Table(table) => &table.name,
+            Self::View(id) | Self::Board(id) => id,
+        }
+    }
+}
 impl<'a> Entry<'a> {
     fn title(self) -> &'a str {
         match self {
@@ -1073,6 +1129,7 @@ impl Library {
             loading: false,
             operation: false,
             error: None,
+            notice: None,
         }
     }
 }
@@ -1080,6 +1137,34 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::{Dashboard, Entry, LibraryState, Section};
+
+    #[test]
+    fn entry_targets_expose_the_ids_used_for_copying() {
+        let table = csvx_engine::SavedTable {
+            name: "ds_sales".into(),
+            title: "Sales".into(),
+            description: String::new(),
+        };
+        let view = crate::views::SavedView {
+            id: "view_1".into(),
+            title: "Top regions".into(),
+            kind: crate::views::SavedViewKind::Sql {
+                sql: "SELECT 1".into(),
+            },
+        };
+        let board = Dashboard {
+            id: "dash_1".into(),
+            title: "Sales board".into(),
+            dataset: "ds_sales".into(),
+            columns: 2,
+            filters: vec![],
+            widgets: vec![],
+        };
+        assert_eq!(Entry::Table(&table).target().id(), "ds_sales");
+        assert_eq!(Entry::View(&view).target().id(), "view_1");
+        assert_eq!(Entry::Board(&board).target().id(), "dash_1");
+    }
+
     #[test]
     fn search_matches_source_and_respects_dataset_selection() {
         let board = Dashboard {

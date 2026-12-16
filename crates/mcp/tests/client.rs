@@ -1,7 +1,7 @@
 use std::io::BufReader;
-use std::os::unix::net::UnixListener;
 use std::thread;
 
+use csvx_ipc::transport::Listener;
 use csvx_ipc::{HelloResult, Limits, PROTOCOL_VERSION, Request, Response, methods};
 use csvx_mcp::IpcClient;
 use serde_json::json;
@@ -10,10 +10,10 @@ use serde_json::json;
 fn ipc_client_handshakes_and_calls() {
     let dir = tempfile::tempdir().expect("tempdir");
     let endpoint = dir.path().join("mcp.sock");
-    let listener = UnixListener::bind(&endpoint).expect("bind");
+    let mut listener = Listener::bind(&endpoint).expect("bind");
     let server = thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("accept");
-        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let stream = listener.accept().expect("accept");
+        let mut reader = BufReader::new(&stream);
         let hello: Request = serde_json::from_value(
             csvx_ipc::read_frame(&mut reader)
                 .expect("read")
@@ -21,8 +21,9 @@ fn ipc_client_handshakes_and_calls() {
         )
         .expect("hello");
         assert_eq!(hello.method, methods::HELLO);
+        let mut writer = &stream;
         csvx_ipc::write_frame(
-            &mut stream.try_clone().expect("writer"),
+            &mut writer,
             &Response::ok(
                 hello.id,
                 serde_json::to_value(HelloResult {
@@ -43,8 +44,9 @@ fn ipc_client_handshakes_and_calls() {
         )
         .expect("list");
         assert_eq!(list.method, methods::DATASETS_LIST);
+        let mut writer = &stream;
         csvx_ipc::write_frame(
-            &mut stream.try_clone().expect("writer"),
+            &mut writer,
             &Response::ok(
                 list.id,
                 json!({"datasets": [], "total": 0, "next_cursor": null}),

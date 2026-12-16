@@ -16,6 +16,7 @@ pub enum DatasetKind {
 pub enum ResultSource {
     Console,
     Mcp,
+    Assistant,
     Analysis,
 }
 

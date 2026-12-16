@@ -1,0 +1,30 @@
+[package]
+name = "csvx-assistant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["bundled-duckdb"]
+bundled-duckdb = ["csvx-service/bundled-duckdb"]
+
+[dependencies]
+async-channel.workspace = true
+csvx-ipc = { path = "../ipc" }
+csvx-mcp = { path = "../mcp" }
+csvx-service = { path = "../service", default-features = false }
+encoding_rs = "0.8"
+llama-cpp-2 = { version = "=0.1.161", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror = "2"
+tracing.workspace = true
+ureq = "2.12"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["metal"] }

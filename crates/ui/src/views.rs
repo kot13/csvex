@@ -117,9 +117,7 @@ impl ViewStore {
         };
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, text).map_err(|error| error.to_string())?;
-        std::fs::rename(&temp, path).map_err(|error| error.to_string())
+        crate::atomic::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
     }
 
     pub fn list(&self, offset: usize, limit: usize) -> SavedViewPage {

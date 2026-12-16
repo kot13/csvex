@@ -38,7 +38,7 @@ pub use dataset::{
     MAX_CELL_CHARS, MAX_DESCRIBE_COLUMNS, MAX_PAGE_COLUMNS, MAX_PREVIEW_ROWS, MAX_STATS_COLUMNS,
     ProfileValue, ResultId, ResultPage, ResultSource, RowPage, SampleRows, SqlOutcome,
 };
-pub use ipc::{IpcServer, IpcStartError, TabHost, TabInfo};
+pub use ipc::{IpcServer, IpcStartError, LocalToolHost, TabHost, TabInfo};
 pub use query::{MAX_RESULT_ROWS, QueryService};
 pub use views::{
     SavedViewDetails, SavedViewKind, SavedViewPage, SavedViewSummary, analysis_source,

@@ -31,7 +31,9 @@
 - Use `gpui_kit::*` and `gpui_kit::component` as the entry points to GPUI.
   Declare GPUI dependencies and features through `gpui-kit` in
   [Cargo.toml](Cargo.toml), which also documents the patches used for stable Rust.
-- Keep the app local-only, with no network calls, telemetry, auto-update or cloud sync.
+- Keep the app local-only. The only network access is an explicit
+  user-requested local model download from Settings; no telemetry, auto-update,
+  cloud sync or background network calls.
 - Keep changes focused. Let Cargo update `Cargo.lock` and keep build output,
   local workspaces and DuckDB files out of commits.
 

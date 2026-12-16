@@ -4,6 +4,13 @@ Use stable Rust and the Xcode Command Line Tools on macOS. CI targets macOS
 12.0. The first build compiles DuckDB from source. Reuse an existing
 `target/` directory when possible.
 
+For Windows builds use stable Rust with the Visual Studio Build Tools
+(**Desktop development with C++**), CMake, and LLVM (for the `libclang` that
+`bindgen` loads). Run the commands from a Developer PowerShell or a shell where
+MSVC is on `PATH`. Windows 10 or later x64 is the supported target. Named pipes
+replace the Unix socket on Windows; no extra service or firewall rule is
+needed.
+
 ## Run and build
 
 ```sh
@@ -11,8 +18,16 @@ cargo run -p csvx-app
 ```
 
 By default, the app stores `workspace.duckdb`, `settings.json`, and
-`workspace.json` in `~/Library/Application Support/dev.csvx.CSV-Explorer/`.
-Use an isolated workspace when testing.
+`workspace.json` in `~/Library/Application Support/dev.csvx.CSV-Explorer/` on
+macOS and `%APPDATA%\csvx\CSV Explorer\data\` on Windows. Use an isolated
+workspace when testing.
+
+On Windows PowerShell:
+
+```powershell
+$env:CSVX_DATA_DIR = "$PWD\tmp\data"
+cargo run -p csvx-app
+```
 
 ```sh
 CSVX_DATA_DIR="$PWD/tmp/data" cargo run -p csvx-app
@@ -23,7 +38,15 @@ the same `CSVX_DATA_DIR` exits before opening DuckDB. Use separate data
 directories to run builds in parallel.
 
 To open the settings screen on startup for a visual check, set
-`CSVX_OPEN_SETTINGS=general` or `CSVX_OPEN_SETTINGS=mcp`.
+`CSVX_OPEN_SETTINGS=general`, `CSVX_OPEN_SETTINGS=mcp`, or
+`CSVX_OPEN_SETTINGS=ai`. Set `CSVX_OPEN_ASSISTANT=1` to open the Ask AI side
+panel directly on startup.
+
+The Ask AI feature builds `llama.cpp` through `llama-cpp-sys-2` and therefore
+needs CMake and the Xcode Command Line Tools. The model is not part of the
+build; download it from **Settings → Ask AI**. The default data directory
+stores models under `models/`. A downloaded `Qwen3.5-2B-Q4_K_M.gguf` is about
+1.28 GB; allow time for the first download and model load.
 
 To verify MCP setup, enable MCP in Settings and send the copied connection
 prompt in a local Codex or Claude Code chat. For DSH, add the copied YAML to
@@ -45,7 +68,9 @@ definitions with `list_saved_views` and `get_saved_view`.
 In **Library**, verify the four tab counts, case-insensitive search, links
 from a dataset to its views and dashboards, the source picker, and the row
 menu. Switch languages and restart to check the selected section and search.
-Use the menu of a saved SQL query to prefill a dashboard widget.
+Use the menu of a saved SQL query to prefill a dashboard widget. Copy the ID
+from the row menu of a dataset, view, SQL query, and dashboard and paste it
+elsewhere to compare with the displayed source or dashboard ID.
 
 To check dashboards, run a grouped analysis in a saved dataset and click
 **Add to dashboard**. Check the chart in the Dashboard section, add a row
@@ -56,15 +81,17 @@ Add a SQL widget from **Add widget** → **From SQL…**, check the query, then 
 a metric and chart and compare them with the query. Open **Chart settings** on
 a card with at least 15 categories. Increase the category limit and scroll
 through the horizontal bars. Switch to columns and check that the last
-category fits in the card. Choose lines for a query with two
+category fits in the card. The card header has **Copy widget ID** instead of
+the move arrows; the notice and clipboard must contain the widget ID from
+`dashboards.json`. Also check that cards still move by dragging and with
+keyboard arrows. Choose lines for a query with two
 numeric columns, add a second line, and check its legend and a gap where its
 value is `NULL`. For a pie chart, hover a slice and check its value and share.
 Switch to **100% stacked columns** and check that each tooltip gives the
 original segment values and shares for its own category. Try an empty day
 and a negative segment to check the empty column and the error message.
 Reopen the dashboard and check the saved settings in both languages.
-With **Allow MCP to create
-and edit dashboards** enabled, exercise `create_dashboard`,
+With **Allow MCP and Ask AI to create and edit dashboards** enabled, exercise `create_dashboard`,
 `update_dashboard`, and `delete_dashboard`, including a widget-level `sql`;
 disable it and check `dashboard_write_not_allowed`. After import, create a
 dashboard without opening Library. Preview a patch via `validate_dashboard`,
@@ -73,6 +100,48 @@ unchanged IDs. Check that bad SQL bindings and invalid filters leave the saved
 definition unchanged. Compare `applied_filters` and `ignored_filters` for a
 dataset aggregate and a SQL widget with no matching output column. Verify
 `open_dashboard`, `get_active_dashboard`, and `duplicate_dashboard` in the app.
+
+To check Ask AI, open **Settings → Ask AI** and confirm that no
+download starts until you press **Download**. Download a model, check progress
+and **Cancel**, then download again and select the model. Open the **Ask AI**
+panel, ask a question about a dataset, and verify the streamed answer and the
+`list_datasets` / `describe_dataset` tool cards. Check that assistant Markdown
+renders bold text, lists and code blocks, that message text can be selected and
+copied, and that a large tool result is shown in full. While the model is
+generating, the status text must shimmer; after it finishes, a telemetry line
+must show the elapsed time and total prompt-plus-response tokens. Type `@` in
+the composer and check that the autocomplete lists datasets, widgets, views,
+SQL queries, and dashboards. Filter by ID and title, choose an entry with the
+arrow keys and Enter/Tab or the mouse, and check that the composer contains
+`@<id>` with a single trailing space; Esc must close the list without
+inserting anything. The panel
+must overlay the current tab without replacing it, its tool cards must start
+collapsed, and the chat must follow new content automatically. Expand the
+`execute_sql` card and check that **Allow** runs the query through the same
+result store and **Reject** sends the rejection back to the model. While a
+response is running, check that the circular arrow button becomes a stop
+button. After a model is selected, its settings shortcut must disappear; the
+panel must never show an SQL console button. Turn MCP off and repeat to verify
+Ask AI does not depend on the IPC socket. Toggle
+**Allow MCP and Ask AI to modify data**, test `CREATE TEMP TABLE` with
+confirmation, then turn it off and check the write is rejected. Switch models,
+restart the app, and confirm the selected model, limits, and chat messages
+survive; check that a follow-up question still has the earlier model context
+and that the tool cards show their previous arguments and results. Use **New
+chat**, restart again, and confirm the chat is empty and `chat.json` is gone.
+Download chat history before and after **New chat** and check that the
+suggested `ask-ai-chat-<chat_id>.json` names carry different chat IDs; the ID
+must stay the same across restarts for the same chat.
+Inspect both languages for the new settings and chat strings.
+
+For a headless check of the real model and tool prompt budget, use the
+assistant probe. It downloads only the model you name, prints the prompt token
+count, and generates against the full MCP tool catalogue:
+
+```sh
+cargo run -p csvx-assistant --example probe -- --download qwen3.5-2b-q4_k_m tmp/models
+cargo run -p csvx-assistant --example probe -- tmp/models/models/qwen3.5-2b-q4_k_m.gguf 16384
+```
 
 To smoke-test the GUI import flow without the file picker, open a fixture on
 startup and confirm the import automatically.
@@ -101,6 +170,20 @@ cargo run -p xtask -- bundle --debug --no-dmg
 open "dist/CSV Explorer.app"
 ```
 
+On Windows the same command creates a debug ZIP and folder:
+
+```powershell
+cargo build -p csvx-app
+cargo run -p xtask -- bundle --debug
+```
+
+With a prebuilt shared DuckDB library, pass its path explicitly:
+
+```powershell
+cargo build -p csvx-app --no-default-features
+cargo run -p xtask -- bundle --duckdb-library "$env:DUCKDB_LIB_DIR\duckdb.dll"
+```
+
 ## Checks
 
 ```sh
@@ -118,12 +201,15 @@ free of DuckDB:
 ```
 
 The [CI workflow](../.github/workflows/ci.yml) runs the workspace checks and a
-debug bundle smoke test on macOS for pull requests and pushes to `main`.
-CI passes `--no-default-features` and uses `DUCKDB_LIB_DIR` to link the official
-DuckDB v2.0.1 library. CI and Release share the installer, which verifies the
+debug bundle smoke test on macOS and Windows for pull requests and pushes to
+`main`. CI passes `--no-default-features` and uses `DUCKDB_LIB_DIR` to link the
+official DuckDB v2.0.1 library. CI and Release share the installers
+(`.github/scripts/install-release-duckdb.sh` for macOS and
+`.github/scripts/install-release-duckdb.ps1` for Windows), which verify the
 archive checksum on download. The bundle smoke test runs the packaged app
-without build-time library paths. Local builds without flags use the default
-`bundled-duckdb` feature to build DuckDB from source.
+without build-time library paths; on Windows it extracts the ZIP and runs
+`csv-explorer.exe --help` next to `duckdb.dll`. Local builds without flags use
+the default `bundled-duckdb` feature to build DuckDB from source.
 The [spec index](specs/README.md) points to feature-specific tests and manual
 checks. See the [release guide](releasing.md) for distribution builds.
 
@@ -180,6 +266,7 @@ build profile. Measure database and DMG sizes from the resulting files.
 | [`crates/ipc`](../crates/ipc) | Local Unix-socket contract, NDJSON framing, data directory, and MCP connection commands |
 | [`crates/service`](../crates/service) | Query Service, dataset catalog, result store, profiling, analysis, saved-view bridge, IPC server, description, preview, and export |
 | [`crates/mcp`](../crates/mcp) | MCP stdio server on `rmcp`, IPC client, and SEP-2640 skills |
+| [`crates/assistant`](../crates/assistant) | Local model catalogue and downloads, llama.cpp engine, prompt/tool protocol, agent loop, and the worker used by the app |
 | [`crates/ui`](../crates/ui) | GPUI Kit workspace, virtualized grid, Table/Details/Analysis/Dashboard sections, saved views, SQL console, settings, and session state |
 | [`crates/app`](../crates/app) | Application entry point |
 | [`xtask`](../xtask) | Fixture generation and packaging |

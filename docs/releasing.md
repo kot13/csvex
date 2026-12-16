@@ -18,12 +18,14 @@
 
 The [release workflow](../.github/workflows/release.yml) validates the tag
 against the workspace version, tests the engine and application targets in the
-release profile, and builds DMGs on macOS for Apple Silicon and Intel. It
-downloads the official DuckDB v2.0.1 library, verifies its SHA-256, and signs the
-architecture-specific library inside each app bundle. The workflow mounts each
-DMG and runs the packaged executable without build-time library paths. Historical
+release profile, and builds DMGs on macOS for Apple Silicon and Intel plus a
+Windows x64 ZIP. It downloads the official DuckDB v2.0.1 library, verifies its
+SHA-256, and copies the architecture-specific library into each package: it is
+signed inside the macOS bundle and shipped as `duckdb.dll` next to
+`csv-explorer.exe` on Windows. The workflow mounts each DMG, extracts the ZIP,
+and runs the packaged executable without build-time library paths. Historical
 tags use the DuckDB build supported by their checkout. The workflow publishes
-the available DMGs and `SHA256SUMS` to GitHub Releases.
+the available DMGs, the Windows ZIP, and `SHA256SUMS` to GitHub Releases.
 Re-running it updates the existing release.
 
 GitHub release notes combine installation instructions with the changelog
@@ -43,13 +45,39 @@ cargo build --release -p csvx-app
 cargo run -p xtask -- bundle
 ```
 
+The Ask AI feature builds `llama.cpp` from source, so release builds need
+CMake and the Xcode Command Line Tools. Model weights are downloaded by the
+user at runtime and are not part of the release artifacts.
+
 The bundle and disk image appear in `dist/`. The DMG name follows
 `CSV-Explorer-<version>-<arch>.dmg`, where the architecture is `arm64` or
 `x86_64`. The workspace version sets `CFBundleShortVersionString` and
 `BUILD_NUMBER` sets `CFBundleVersion` (default `1`). The DMG includes an
 Applications shortcut. `xtask` also copies `skills/` into
 `Contents/Resources/skills`; keep that directory in the repository and verify
-it after packaging. Use `--no-dmg` to build only the app bundle.
+it after packaging. It also copies `assets/llama.cpp-LICENSE.txt` into
+`Contents/Resources`; downloaded local models are not part of the bundle. Use
+`--no-dmg` to build only the app bundle.
+
+## Build a Windows ZIP locally
+
+```powershell
+cargo build --release -p csvx-app
+cargo run -p xtask -- bundle
+```
+
+The archive and its unpacked folder appear in `dist/`:
+`CSV-Explorer-<version>-x64.zip` and `CSV-Explorer-<version>-x64/` (or
+`-debug` for debug builds). The ZIP contains `csv-explorer.exe`, `duckdb.dll`
+when `--duckdb-library` points at a prebuilt shared library, the MCP `skills/`
+directory, and the DuckDB and llama.cpp license files. With the default
+`bundled-duckdb` feature the DuckDB library is linked from source and no extra
+DLL is needed. Use `--duckdb-library "$env:DUCKDB_LIB_DIR\duckdb.dll"` to
+bundle the official DuckDB shared library instead.
+
+Windows builds are currently unsigned. Release notes warn about the SmartScreen
+prompt, and users choose **More info → Run anyway**. Code signing for Windows
+is not configured in the workflow yet.
 
 ## Signing and notarization
 

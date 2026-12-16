@@ -3,5 +3,7 @@
 .DS_Store
 *.duckdb
 *.duckdb.wal
+*.gguf
+*.gguf.part
 /tmp
 /dist
