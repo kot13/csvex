@@ -66,7 +66,8 @@ Models for Ask AI are not included in the ZIP; download one from
   profiles, structured analysis, saved views, SQL, result tabs, and CSV export
   without sending large results through the model.
 - Run a local Qwen3.5 model for questions and SQL generation without an external
-  AI client. Download models from **Settings → Ask AI**, switch between them,
+  AI client. Download models from **Settings → Ask AI**, choose your own GGUF
+  file, switch between them,
   stream answers in the Ask AI side panel, approve SQL, exports, or dashboard
   changes before they run, keep the current chat across launches, and download
   the chat history as JSON for debugging.

@@ -1,8 +1,8 @@
 //! Development probe for a real GGUF model and token budget.
 //!
 //! ```sh
-//! cargo run -p csvx-assistant --example probe -- --download qwen3.5-2b-q4_k_m tmp/models
-//! cargo run -p csvx-assistant --example probe -- tmp/models/qwen3.5-2b-q4_k_m.gguf 16384
+//! cargo run -p csvx-assistant --example probe -- --download qwen3.5-4b-q4_k_m tmp/models
+//! cargo run -p csvx-assistant --example probe -- tmp/models/qwen3.5-4b-q4_k_m.gguf 16384
 //! ```
 
 use std::path::Path;

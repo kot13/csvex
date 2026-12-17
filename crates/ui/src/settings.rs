@@ -67,6 +67,10 @@ pub struct Settings {
     /// workspace data directory, never in the app bundle.
     #[serde(default)]
     pub local_model_id: Option<String>,
+    /// Path to a user-selected GGUF file. Takes precedence over the built-in
+    /// model id; the file stays where the user chose it.
+    #[serde(default)]
+    pub local_model_path: Option<String>,
     #[serde(default = "default_local_context_tokens")]
     pub local_context_tokens: u32,
     #[serde(default = "default_local_max_output_tokens")]
@@ -74,7 +78,7 @@ pub struct Settings {
 }
 
 fn default_version() -> u32 {
-    3
+    4
 }
 
 fn default_page_size() -> u32 {
@@ -96,7 +100,7 @@ fn default_local_max_output_tokens() -> u32 {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: 4,
             locale: LocaleSetting::System,
             theme: ThemeSetting::System,
             density: Density::Comfortable,
@@ -106,6 +110,7 @@ impl Default for Settings {
             mcp_allow_write_sql: false,
             mcp_allow_write_dashboards: false,
             local_model_id: None,
+            local_model_path: None,
             local_context_tokens: 16_384,
             local_max_output_tokens: 2_048,
         }
@@ -130,8 +135,8 @@ impl Settings {
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(mut settings) => {
-                    if settings.version < 3 {
-                        settings.version = 3;
+                    if settings.version < 4 {
+                        settings.version = 4;
                     }
                     settings.normalize_model_selection();
                     settings
@@ -159,7 +164,7 @@ impl Settings {
             return;
         }
         let mut settings = self.clone();
-        settings.version = 3;
+        settings.version = 4;
         let Ok(text) = serde_json::to_string_pretty(&settings) else {
             return;
         };
@@ -185,6 +190,13 @@ impl Settings {
             .is_some_and(|id| csvx_assistant::model(id).is_none())
         {
             self.local_model_id = None;
+        }
+        if self
+            .local_model_path
+            .as_deref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            self.local_model_path = None;
         }
     }
 
@@ -233,6 +245,7 @@ mod tests {
         assert_eq!(settings.locale, LocaleSetting::Ru);
         assert!(settings.mcp_enabled);
         assert!(settings.local_model_id.is_none());
+        assert!(settings.local_model_path.is_none());
         assert_eq!(settings.local_context_tokens, 16_384);
         assert_eq!(settings.local_max_output_tokens, 2_048);
     }
@@ -240,17 +253,36 @@ mod tests {
     #[test]
     fn local_ai_settings_round_trip() {
         let settings = Settings {
-            local_model_id: Some("qwen3.5-2b-q4_k_m".into()),
+            local_model_id: Some("qwen3.5-9b-q4_k_m".into()),
             local_context_tokens: 32_768,
             local_max_output_tokens: 4_096,
             ..Settings::default()
         };
         let text = serde_json::to_string(&settings).expect("json");
         let parsed: Settings = serde_json::from_str(&text).expect("parse");
-        assert_eq!(parsed.local_model_id.as_deref(), Some("qwen3.5-2b-q4_k_m"));
+        assert_eq!(parsed.local_model_id.as_deref(), Some("qwen3.5-9b-q4_k_m"));
         assert_eq!(parsed.local_context_tokens, 32_768);
         assert_eq!(parsed.local_max_output_tokens, 4_096);
-        assert_eq!(parsed.version, 3);
+        assert_eq!(parsed.version, 4);
+    }
+
+    #[test]
+    fn custom_model_path_round_trips_and_blank_paths_are_cleared() {
+        let settings = Settings {
+            local_model_path: Some("/models/own.gguf".into()),
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).expect("json");
+        let parsed: Settings = serde_json::from_str(&text).expect("parse");
+        assert_eq!(parsed.local_model_path.as_deref(), Some("/models/own.gguf"));
+        assert_eq!(parsed.version, 4);
+
+        let mut blank = Settings {
+            local_model_path: Some("  ".into()),
+            ..Settings::default()
+        };
+        blank.normalize_model_selection();
+        assert!(blank.local_model_path.is_none());
     }
 
     #[test]
@@ -263,13 +295,20 @@ mod tests {
         assert!(settings.local_model_id.is_none());
 
         let mut selected = Settings {
-            local_model_id: Some("qwen3.5-2b-q4_k_m".into()),
+            local_model_id: Some("qwen3.5-9b-q4_k_m".into()),
             ..Settings::default()
         };
         selected.normalize_model_selection();
         assert_eq!(
             selected.local_model_id.as_deref(),
-            Some("qwen3.5-2b-q4_k_m")
+            Some("qwen3.5-9b-q4_k_m")
         );
+
+        let mut removed = Settings {
+            local_model_id: Some("qwen3.5-2b-q4_k_m".into()),
+            ..Settings::default()
+        };
+        removed.normalize_model_selection();
+        assert!(removed.local_model_id.is_none());
     }
 }

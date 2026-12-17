@@ -829,6 +829,9 @@ settings:
     selected_model_ready:
       en: "%{model} is ready."
       ru: "Модель %{model} готова."
+    selected_custom_missing:
+      en: The selected model file is missing. Choose the file again.
+      ru: Файл выбранной модели отсутствует. Выберите его снова.
     no_model:
       en: No model selected
       ru: Модель не выбрана
@@ -856,9 +859,57 @@ settings:
     delete_failed:
       en: "Could not delete model: %{message}"
       ru: "Не удалось удалить модель: %{message}"
+    remove:
+      en: Remove
+      ru: Убрать
     selected:
       en: Selected
       ru: Выбрана
+    recommended:
+      en: Recommended for this computer
+      ru: Рекомендовано для этого компьютера
+    model_details:
+      en: "Alibaba Cloud (GGUF by Unsloth) · %{download} download · needs %{memory} of memory"
+      ru: "Alibaba Cloud (GGUF от Unsloth) · загрузка %{download} · нужно %{memory} памяти"
+    below_minimum:
+      en: "Below the recommended minimum: it can make mistakes."
+      ru: "Ниже рекомендуемого минимума: модель может ошибаться."
+    insufficient_memory:
+      en: "Not enough memory: needs %{needed}; this computer has %{available}."
+      ru: "Недостаточно памяти: нужно %{needed}, на этом компьютере %{available}."
+    device_memory:
+      en: This computer has %{memory} of memory.
+      ru: На этом компьютере %{memory} памяти.
+    choose_model_file:
+      en: Choose a Model File…
+      ru: Выбрать файл модели…
+    choose_model_hint:
+      en: Use your own GGUF file. It stays in its current folder and is not copied or deleted.
+      ru: Используйте собственный GGUF-файл. Он остаётся в своей папке, не копируется и не удаляется.
+    custom_model:
+      en: Custom model
+      ru: Своя модель
+    custom_badge:
+      en: Custom file
+      ru: Свой файл
+    imported_details:
+      en: "Custom GGUF file · %{size} on disk · needs about %{memory} of memory"
+      ru: "Свой файл GGUF · %{size} на диске · нужно около %{memory} памяти"
+    imported_missing:
+      en: The selected file is no longer available at this path.
+      ru: Выбранный файл больше недоступен по этому пути.
+    imported_selected:
+      en: "Custom model %{file} is selected."
+      ru: "Выбрана своя модель %{file}."
+    import_removed:
+      en: Custom model removed from Ask AI. The file itself was not deleted.
+      ru: Своя модель убрана из «Спроси AI». Сам файл не удалён.
+    import_invalid:
+      en: Choose a valid GGUF model file.
+      ru: Выберите корректный файл модели GGUF.
+    import_too_large:
+      en: "This model needs about %{memory}; this computer has %{available}."
+      ru: "Для этой модели нужно около %{memory}; на этом компьютере %{available}."
     downloading:
       en: "Downloading %{done} of %{total}"
       ru: "Скачано %{done} из %{total}"
@@ -890,18 +941,18 @@ settings:
       en: Read-only tools run automatically. SQL, exports, and data changes ask for confirmation first. MCP write settings still apply.
       ru: Инструменты только для чтения запускаются автоматически. Для SQL, экспорта и изменения данных сначала запрашивается подтверждение. Настройки записи MCP продолжают действовать.
     about:
-      balanced:
-        en: Recommended balance of quality and download size.
-        ru: Рекомендуемый баланс качества и размера.
-      quality:
-        en: Better quality than Q4_K_M with a larger download.
-        ru: Лучше качество, чем у Q4_K_M, но файл больше.
-      large:
-        en: Better reasoning, but slower and needs more memory.
-        ru: Лучше рассуждения, но медленнее и требует больше памяти.
-      largest:
-        en: Best reasoning, but the slowest option and needs the most memory.
-        ru: Лучшие рассуждения, но самый медленный вариант и требует больше всего памяти.
+      qwen_4b:
+        en: Small and quick, but it can make mistakes and gets queries wrong too often to be recommended.
+        ru: Небольшая и быстрая, но может ошибаться и слишком часто строит неверные запросы, поэтому не рекомендуется.
+      qwen_9b:
+        en: "The everyday choice: writes careful SQL and answers in a few seconds."
+        ru: "Повседневный выбор: аккуратно пишет SQL и отвечает за несколько секунд."
+      qwen_27b:
+        en: A larger model for a computer with more memory. It is slower than the 9B.
+        ru: Более крупная модель для компьютера с большим объёмом памяти. Отвечает медленнее, чем 9B.
+      qwen_35b:
+        en: The largest model. It uses a mixture of experts, so it answers about as quickly as the 9B.
+        ru: Самая крупная модель. Использует смесь экспертов, поэтому отвечает примерно так же быстро, как 9B.
 
 status:
   ready:

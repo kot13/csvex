@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{MODELS, ModelSpec, model};
+use crate::catalog::{MODELS, ModelSpec, custom_model_memory_bytes, fits_memory, model};
 
 const COPY_BUFFER: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
@@ -25,6 +25,60 @@ pub enum DownloadError {
     SizeMismatch { expected: u64, actual: u64 },
     #[error("model checksum mismatch")]
     ChecksumMismatch,
+}
+
+/// What CSV Explorer measured for a user-selected GGUF file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelFileInfo {
+    pub size_bytes: u64,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ModelFileError {
+    #[error("not a regular file")]
+    NotAFile,
+    #[error("not a GGUF model file")]
+    NotGguf,
+    #[error("not enough memory: needs {required_bytes} bytes, {physical_memory_bytes} available")]
+    NotEnoughMemory {
+        required_bytes: u64,
+        physical_memory_bytes: u64,
+    },
+    #[error("could not read model file: {0}")]
+    Io(String),
+}
+
+/// Checks that `path` is a readable GGUF file and that its conservative memory
+/// estimate fits into physical memory. The file is used in place; nothing is
+/// copied or changed.
+pub fn inspect_custom_model_file(
+    path: &Path,
+    physical_memory_bytes: u64,
+) -> Result<ModelFileInfo, ModelFileError> {
+    let metadata = fs::metadata(path).map_err(|error| ModelFileError::Io(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(ModelFileError::NotAFile);
+    }
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .map_err(|error| ModelFileError::Io(error.to_string()))?;
+    if magic != *b"GGUF" {
+        return Err(ModelFileError::NotGguf);
+    }
+    let size_bytes = metadata.len();
+    let memory_bytes = custom_model_memory_bytes(size_bytes);
+    if !fits_memory(memory_bytes, physical_memory_bytes) {
+        return Err(ModelFileError::NotEnoughMemory {
+            required_bytes: memory_bytes,
+            physical_memory_bytes,
+        });
+    }
+    Ok(ModelFileInfo {
+        size_bytes,
+        memory_bytes,
+    })
 }
 
 /// Models are stored under `<data_dir>/models/`. A model is considered
@@ -354,5 +408,31 @@ mod tests {
         assert!(!path.exists());
         assert!(!part.exists());
         store.remove(spec.id).expect("removing twice is harmless");
+    }
+
+    #[test]
+    fn custom_model_file_is_checked_for_gguf_magic_and_memory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("own-model.gguf");
+        fs::write(&path, b"GGUF fixture").expect("model file");
+
+        let info = inspect_custom_model_file(&path, 16_u64 << 30).expect("valid GGUF");
+        assert_eq!(info.size_bytes, 12);
+        assert_eq!(info.memory_bytes, 1_000_000_014);
+
+        fs::write(&path, b"not a model").expect("bad model file");
+        assert_eq!(
+            inspect_custom_model_file(&path, 16_u64 << 30),
+            Err(ModelFileError::NotGguf)
+        );
+
+        fs::write(&path, b"GGUF fixture").expect("model file");
+        assert_eq!(
+            inspect_custom_model_file(&path, 1),
+            Err(ModelFileError::NotEnoughMemory {
+                required_bytes: 1_000_000_014,
+                physical_memory_bytes: 1,
+            })
+        );
     }
 }

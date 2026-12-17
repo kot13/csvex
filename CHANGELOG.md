@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-17
+
+### Added
+
+- **Settings → Ask AI** now shows the memory each model needs, marks the most
+  capable model that fits into this computer's physical memory as recommended,
+  and shows this computer's memory. Downloads that do not fit are disabled and
+  a download started programmatically is rejected by the same check.
+- Qwen3.5 27B · Q4_K_M and Qwen3.5 35B-A3B · Q4_K_M in the built-in Ask AI
+  catalogue, with pinned Hugging Face revisions, sizes, SHA-256 checksums, and
+  measured memory requirements. Qwen3.5 2B entries were removed.
+- **Choose a Model File…** in **Settings → Ask AI** selects a user-supplied
+  GGUF file without copying it. The GGUF signature and an estimated memory
+  requirement are checked before selection; the file can be removed from Ask
+  AI without deleting it.
+
+### Changed
+
+- Ask AI model descriptions were refreshed. Qwen3.5 4B is explicitly marked
+  as being below the recommended minimum and prone to mistakes.
+- `settings.json` uses format version 4 and adds `local_model_path`, which
+  takes precedence over `local_model_id` while the custom file is selected.
+  Existing settings are preserved.
+
 ## [0.5.1] - 2026-12-17
 
 ### Fixed

@@ -3,7 +3,7 @@ members = ["crates/engine", "crates/ipc", "crates/service", "crates/mcp", "crate
 resolver = "2"
 
 [workspace.package]
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -24,6 +24,7 @@ async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
+sysinfo = "0.31"
 
 [profile.dev]
 opt-level = 1

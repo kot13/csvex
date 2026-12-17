@@ -7,6 +7,7 @@
 mod agent;
 mod catalog;
 mod engine;
+mod hardware;
 mod prompt;
 mod store;
 mod stream;
@@ -17,10 +18,16 @@ pub use agent::{
     AgentConfig, AgentErrorKind, AgentEvent, Confirmation, ModelCallDiagnostics, RunControl, Turn,
     TurnTelemetry,
 };
-pub use catalog::{MODELS, ModelSpec, model};
+pub use catalog::{
+    MODELS, ModelSpec, custom_model_memory_bytes, fits_memory, model, recommended_model,
+};
 pub use engine::{ChatEngine, EngineError, Generation, GenerationUsage, LlamaEngine};
+pub use hardware::total_memory_bytes;
 pub use prompt::{ChatMessage, Role, build_prompt, system_prompt};
-pub use store::{DownloadError, ModelStore, download_model};
+pub use store::{
+    DownloadError, ModelFileError, ModelFileInfo, ModelStore, download_model,
+    inspect_custom_model_file,
+};
 pub use stream::{
     ParsedOutput, ParsedToolCall, StreamFilter, parse_output, render_tool_call,
     render_tool_response,

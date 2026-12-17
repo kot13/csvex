@@ -10,7 +10,7 @@
 | Переименование таблиц в датасеты, MCP-сервер, IPC, инструменты, настройки подключения или skills | [MCP-сервер и датасеты](mcp.md) — v0.2–v0.5.0 | [Рабочая область](../../crates/ui/src/app.rs), [настройки](../../crates/ui/src/settings.rs), [движок](../../crates/engine/src/lib.rs) |
 | Группировку и агрегаты, профиль колонок, описания, предпросмотр графика или формат именованных представлений | [Аналитика](analytics.md) — v0.3–v0.4.1 | [Панель анализа](../../crates/ui/src/virtual_table/analysis.rs), [профиль](../../crates/ui/src/virtual_table/profile.rs), [модель запроса](../../crates/engine/src/analytics.rs) |
 | Дашборды, SQL-виджеты, типы и настройки графиков, сетку и перетаскивание виджетов, общий фильтр, MCP-инструменты или `dashboards.json` | [Дашборды](dashboards.md) — v0.4–v0.5.0 | [Рабочая область](../../crates/ui/src/app.rs), [аналитика](../../crates/ui/src/virtual_table/analysis.rs), [сервис](../../crates/service/src/dashboard.rs), [MCP-сервер](../../crates/mcp/src/server.rs) |
-| Локальную LLM, загрузку и выбор моделей, настройки Ask AI, чат, подтверждения инструментов или использование QueryService локальной моделью | [Локальная LLM](local-ai.md) — v0.5.0 | [Ассистент](../../crates/assistant/src/lib.rs), [настройки](../../crates/ui/src/settings.rs), [интерфейс](../../crates/ui/src/app/assistant_ui.rs), [QueryService](../../crates/service/src/query.rs) |
+| Локальную LLM, загрузку и выбор моделей, настройки Ask AI, чат, подтверждения инструментов или использование QueryService локальной моделью | [Локальная LLM](local-ai.md) — v0.5.0–v0.5.2 | [Ассистент](../../crates/assistant/src/lib.rs), [настройки](../../crates/ui/src/settings.rs), [интерфейс](../../crates/ui/src/app/assistant_ui.rs), [QueryService](../../crates/service/src/query.rs) |
 
 Спеки описывают текущее поведение, ограничения и способы проверки.
 [mcp.md](mcp.md) покрывает датасеты, `csvx-ipc`, Query Service, IPC-сервер,
@@ -44,6 +44,11 @@ MCP; реализовано в v0.4. В v0.4.1 добавлены перетас
 сохранением и скачиванием истории чата и тот же набор из 23 инструментов, что
 у MCP. Локальная модель вызывает общий `handle_request` и `QueryService`; MCP
 при этом может быть выключен.
+
+В v0.5.2 каталог Ask AI заменяет Qwen3.5 2B на 27B и 35B-A3B, показывает
+требования к памяти и рекомендует самую мощную модель, помещающуюся на
+компьютере, блокирует загрузку при недостатке памяти и позволяет выбрать
+собственный GGUF-файл. Формат `settings.json` обновлён до версии 4.
 
 В v0.5.0 входит сборка под Windows 10/11 x64: named pipe вместо Unix-сокета,
 команды подключения Codex и Claude Code для Windows, Windows-пакет

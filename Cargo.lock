@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "csvx-app"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "csvx-ipc",
  "csvx-mcp",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "csvx-assistant"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-channel",
  "csvx-ipc",
@@ -1601,6 +1601,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -1609,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "csvx-engine"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-channel",
  "duckdb",
@@ -1624,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "csvx-ipc"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "directories",
  "libc",
@@ -1638,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "csvx-mcp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1656,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "csvx-service"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "csvx-engine",
  "csvx-ipc",
@@ -1672,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "csvx-ui"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -9540,7 +9541,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "tempfile",
  "zip",

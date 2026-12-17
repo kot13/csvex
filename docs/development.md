@@ -139,8 +139,8 @@ assistant probe. It downloads only the model you name, prints the prompt token
 count, and generates against the full MCP tool catalogue:
 
 ```sh
-cargo run -p csvx-assistant --example probe -- --download qwen3.5-2b-q4_k_m tmp/models
-cargo run -p csvx-assistant --example probe -- tmp/models/models/qwen3.5-2b-q4_k_m.gguf 16384
+cargo run -p csvx-assistant --example probe -- --download qwen3.5-4b-q4_k_m tmp/models
+cargo run -p csvx-assistant --example probe -- tmp/models/qwen3.5-4b-q4_k_m.gguf 16384
 ```
 
 To smoke-test the GUI import flow without the file picker, open a fixture on

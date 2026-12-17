@@ -9,8 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use csvx_assistant::{
     AssistantConfig, AssistantErrorKind, AssistantEvent, ChatMessage, DownloadError,
-    ModelCallDiagnostics, ModelStore, RunState, Turn, TurnTelemetry, all_tools, download_model,
-    model, system_prompt,
+    ModelCallDiagnostics, ModelFileError, ModelStore, RunState, Turn, TurnTelemetry, all_tools,
+    custom_model_memory_bytes, download_model, inspect_custom_model_file, model, recommended_model,
+    system_prompt,
 };
 use csvx_engine::SavedTable;
 use csvx_service::Dashboard;
@@ -116,6 +117,16 @@ pub(super) struct LocalDownload {
     pub downloaded: u64,
     pub total: u64,
     pub cancel: Arc<AtomicBool>,
+}
+
+/// The model currently chosen in Settings, with the path and whether its file
+/// is usable. A custom file takes precedence over the built-in selection.
+#[derive(Debug, Clone)]
+struct SelectedLocalModel {
+    id: String,
+    name: String,
+    path: PathBuf,
+    available: bool,
 }
 
 enum DownloadEvent {
@@ -726,6 +737,45 @@ fn snapshot_from_saved(saved: SavedAssistantChat) -> AssistantChatSnapshot {
 }
 
 impl Workspace {
+    fn selected_local_model(&self) -> Option<SelectedLocalModel> {
+        if let Some(path) = self.settings.local_model_path.as_deref() {
+            let path = PathBuf::from(path);
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| t!("settings.ai.custom_model").to_string());
+            let stem = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_lowercase())
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or_else(|| "custom".to_string());
+            let available = std::fs::metadata(&path)
+                .ok()
+                .filter(|metadata| metadata.is_file())
+                .is_some_and(|metadata| {
+                    csvx_assistant::fits_memory(
+                        custom_model_memory_bytes(metadata.len()),
+                        self.local_memory_bytes,
+                    )
+                });
+            return Some(SelectedLocalModel {
+                id: format!("file-{stem}"),
+                name,
+                available,
+                path,
+            });
+        }
+        let spec = self.settings.local_model_id.as_deref().and_then(model)?;
+        let store = ModelStore::new(&Settings::data_dir());
+        Some(SelectedLocalModel {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            path: store.path(spec.id),
+            available: store.installed(spec.id) && spec.fits_memory(self.local_memory_bytes),
+        })
+    }
+
     pub(super) fn open_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.assistant_panel_open = true;
@@ -873,7 +923,7 @@ impl Workspace {
         if text.is_empty() {
             return;
         }
-        let Some(selected) = self.settings.local_model_id.as_deref() else {
+        let Some(selected) = self.selected_local_model() else {
             self.assistant_messages.push(ChatItem::Error(
                 t!("assistant.no_model_selected").to_string(),
             ));
@@ -882,8 +932,7 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let store = ModelStore::new(&Settings::data_dir());
-        if !store.installed(selected) {
+        if !selected.available {
             self.assistant_messages
                 .push(ChatItem::Error(t!("assistant.not_installed").to_string()));
             self.persist_assistant_chat();
@@ -891,10 +940,6 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let model_path = store.path(selected);
-        let model_name = model(selected)
-            .map(|spec| spec.name.to_string())
-            .unwrap_or_else(|| selected.to_string());
         let context_tokens = self.settings.local_context_tokens;
         let max_output_tokens = self.settings.local_max_output_tokens;
         let config = AssistantConfig {
@@ -902,7 +947,7 @@ impl Workspace {
             max_output_tokens: max_output_tokens as usize,
         };
         let started_at_ms = now_ms();
-        if let Err(error) = self.assistant.run(model_path, config, text.clone()) {
+        if let Err(error) = self.assistant.run(selected.path, config, text.clone()) {
             self.assistant_messages.push(ChatItem::Error(
                 t!("assistant.start_error", message = error).to_string(),
             ));
@@ -922,8 +967,8 @@ impl Workspace {
             finished_at_ms: None,
             cancelled: false,
             user: text.clone(),
-            model_id: selected.to_string(),
-            model_name,
+            model_id: selected.id,
+            model_name: selected.name,
             context_tokens,
             max_output_tokens,
             model_calls: Vec::new(),
@@ -999,12 +1044,10 @@ impl Workspace {
         }
         self.assistant_exporting = true;
         self.assistant_notice = None;
-        let selected = self
-            .settings
-            .local_model_id
-            .as_deref()
-            .and_then(model)
-            .map(|spec| (spec.id, spec.name));
+        let selected_model = self.selected_local_model();
+        let selected = selected_model
+            .as_ref()
+            .map(|selected| (selected.id.as_str(), selected.name.as_str()));
         let exported_at_ms = now_ms();
         let mut trace = self.assistant_trace.clone();
         if trace.system_prompt.is_none() {
@@ -1274,7 +1317,7 @@ impl Workspace {
         spec: &'static csvx_assistant::ModelSpec,
         cx: &mut Context<Self>,
     ) {
-        if self.local_download.is_some() {
+        if self.local_download.is_some() || !spec.fits_memory(self.local_memory_bytes) {
             return;
         }
         let store = ModelStore::new(&Settings::data_dir());
@@ -1326,14 +1369,12 @@ impl Workspace {
                         let name = model(&id).map(|spec| spec.name).unwrap_or(&id);
                         self.local_ai_notice =
                             Some(t!("settings.ai.downloaded", model = name).to_string());
-                        let store = ModelStore::new(&Settings::data_dir());
                         let needs_selection = self
-                            .settings
-                            .local_model_id
-                            .as_deref()
-                            .is_none_or(|selected| !store.installed(selected));
+                            .selected_local_model()
+                            .is_none_or(|selected| !selected.available);
                         if needs_selection {
                             self.settings.local_model_id = Some(id);
+                            self.settings.local_model_path = None;
                             self.settings.save();
                         }
                     }
@@ -1360,8 +1401,86 @@ impl Workspace {
 
     pub(super) fn select_local_model(&mut self, id: &str, cx: &mut Context<Self>) {
         self.settings.local_model_id = Some(id.to_string());
+        self.settings.local_model_path = None;
         self.settings.save();
         self.local_ai_notice = None;
+        cx.notify();
+    }
+
+    pub(super) fn choose_custom_local_model(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.assistant_running || self.local_download.is_some() {
+            return;
+        }
+        let memory_bytes = self.local_memory_bytes;
+        let executor = cx.background_executor().clone();
+        let title = t!("settings.ai.choose_model_file").to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .add_filter("GGUF", &["gguf"])
+                .pick_file()
+                .await
+            else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            let inspected = executor
+                .spawn({
+                    let path = path.clone();
+                    async move { inspect_custom_model_file(&path, memory_bytes) }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                match inspected {
+                    Ok(_) => {
+                        if let Some(stored) = path.to_str() {
+                            let name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| t!("settings.ai.custom_model").to_string());
+                            this.settings.local_model_path = Some(stored.to_string());
+                            this.settings.save();
+                            this.local_ai_notice =
+                                Some(t!("settings.ai.imported_selected", file = name).to_string());
+                        } else {
+                            this.local_ai_notice =
+                                Some(t!("settings.ai.import_invalid").to_string());
+                        }
+                    }
+                    Err(ModelFileError::NotEnoughMemory {
+                        required_bytes,
+                        physical_memory_bytes,
+                    }) => {
+                        this.local_ai_notice = Some(
+                            t!(
+                                "settings.ai.import_too_large",
+                                memory = format_gigabytes(required_bytes),
+                                available = format_system_memory(physical_memory_bytes),
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Err(_) => {
+                        this.local_ai_notice = Some(t!("settings.ai.import_invalid").to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn remove_custom_local_model(&mut self, cx: &mut Context<Self>) {
+        if self.assistant_running || self.local_download.is_some() {
+            return;
+        }
+        self.settings.local_model_path = None;
+        self.settings.save();
+        self.local_ai_notice = Some(t!("settings.ai.import_removed").to_string());
         cx.notify();
     }
 
@@ -1414,10 +1533,8 @@ impl Workspace {
     }
 
     fn local_model_available(&self) -> bool {
-        self.settings
-            .local_model_id
-            .as_deref()
-            .is_some_and(|id| ModelStore::new(&Settings::data_dir()).installed(id))
+        self.selected_local_model()
+            .is_some_and(|selected| selected.available)
     }
 
     fn assistant_status(&self) -> String {
@@ -1436,11 +1553,8 @@ impl Workspace {
     ) -> impl IntoElement {
         let available = self.local_model_available();
         let selected_name = self
-            .settings
-            .local_model_id
-            .as_deref()
-            .and_then(model)
-            .map(|spec| spec.name.to_string())
+            .selected_local_model()
+            .map(|selected| selected.name)
             .unwrap_or_else(|| t!("assistant.no_model").to_string());
         let status = self.assistant_status();
         let messages = self
@@ -2040,21 +2154,109 @@ impl Workspace {
     pub(super) fn render_ask_ai_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = ModelStore::new(&Settings::data_dir());
         let selected_name = self
-            .settings
-            .local_model_id
-            .as_deref()
-            .and_then(model)
-            .map(|spec| spec.name.to_string())
+            .selected_local_model()
+            .map(|selected| selected.name)
             .unwrap_or_else(|| t!("settings.ai.no_model").to_string());
+        let recommended_id = recommended_model(self.local_memory_bytes).map(|spec| spec.id);
+        let downloads_busy = self.local_download.is_some();
+        let custom_path = self.settings.local_model_path.as_deref().map(PathBuf::from);
+        let custom_size = custom_path.as_deref().and_then(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .filter(|metadata| metadata.is_file())
+                .map(|metadata| metadata.len())
+        });
         let mut rows = Vec::new();
+
+        if let Some(path) = custom_path.as_deref() {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| t!("settings.ai.custom_model").to_string());
+            let details = custom_size.map(|size| {
+                t!(
+                    "settings.ai.imported_details",
+                    size = format_gigabytes(size),
+                    memory = format_gigabytes(custom_model_memory_bytes(size)),
+                )
+                .to_string()
+            });
+            let mut details_view = div().flex().flex_col().gap_1().min_w_0().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().primary)
+                            .child(t!("settings.ai.custom_badge").to_string()),
+                    ),
+            );
+            if let Some(details) = details {
+                details_view = details_view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(details),
+                );
+            } else {
+                details_view = details_view.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(t!("settings.ai.imported_missing").to_string()),
+                );
+            }
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_6()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(details_view)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().primary)
+                                    .child(t!("settings.ai.selected").to_string()),
+                            )
+                            .child(
+                                Button::new("settings-ai-remove-custom")
+                                    .small()
+                                    .outline()
+                                    .label(t!("settings.ai.remove").to_string())
+                                    .disabled(self.assistant_running || downloads_busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.remove_custom_local_model(cx)
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         for spec in csvx_assistant::MODELS {
             let installed = store.installed(spec.id);
-            let selected = self.settings.local_model_id.as_deref() == Some(spec.id);
+            let selected = self.settings.local_model_path.is_none()
+                && self.settings.local_model_id.as_deref() == Some(spec.id);
+            let recommended = recommended_id == Some(spec.id);
+            let fits = spec.fits_memory(self.local_memory_bytes);
             let downloading = self
                 .local_download
                 .as_ref()
                 .is_some_and(|download| download.id == spec.id);
-            let downloads_busy = self.local_download.is_some();
             let control: AnyElement = if downloading {
                 let download = self.local_download.as_ref().expect("active download");
                 let percent = if download.total == 0 {
@@ -2106,6 +2308,7 @@ impl Workspace {
                             .small()
                             .outline()
                             .label(t!("settings.ai.use").to_string())
+                            .disabled(self.assistant_running || downloads_busy || !fits)
                             .on_click(cx.listener({
                                 let id = spec.id;
                                 move |this, _, _, cx| this.select_local_model(id, cx)
@@ -2129,28 +2332,121 @@ impl Workspace {
                     .small()
                     .primary()
                     .label(t!("settings.ai.download").to_string())
-                    .disabled(downloads_busy)
+                    .disabled(downloads_busy || !fits)
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.start_local_download(spec, cx)),
                     )
                     .into_any_element()
             };
-            rows.push(
-                self.settings_row(
-                    spec.name.to_string(),
-                    format!(
-                        "{} · {}",
-                        model_description(spec.id),
-                        format_bytes(spec.size_bytes)
-                    ),
-                    control,
-                    cx,
+
+            let mut title_row = div().flex().items_center().gap_2().flex_wrap().child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(spec.name.to_string()),
+            );
+            if recommended {
+                title_row = title_row.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().primary)
+                        .child(t!("settings.ai.recommended").to_string()),
+                );
+            }
+            let mut model_details = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .child(title_row)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(model_description(spec.id)),
                 )
-                .into_any_element(),
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            t!(
+                                "settings.ai.model_details",
+                                download = format_gigabytes(spec.size_bytes),
+                                memory = format_gigabytes(spec.memory_bytes),
+                            )
+                            .to_string(),
+                        ),
+                );
+            if spec.id == "qwen3.5-4b-q4_k_m" {
+                model_details = model_details.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .child(t!("settings.ai.below_minimum").to_string()),
+                );
+            }
+            if !fits {
+                model_details = model_details.child(
+                    div().text_xs().text_color(cx.theme().danger).child(
+                        t!(
+                            "settings.ai.insufficient_memory",
+                            needed = format_gigabytes(spec.memory_bytes),
+                            available = format_system_memory(self.local_memory_bytes),
+                        )
+                        .to_string(),
+                    ),
+                );
+            }
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_6()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(model_details)
+                    .child(control)
+                    .into_any_element(),
             );
         }
 
-        div()
+        let selected_subtitle = if self.local_model_available() {
+            t!("settings.ai.selected_model_ready", model = selected_name).to_string()
+        } else if self.settings.local_model_path.is_some() {
+            t!("settings.ai.selected_custom_missing").to_string()
+        } else {
+            t!("settings.ai.selected_model_hint").to_string()
+        };
+        let mut import_controls = div().flex().items_center().gap_3().child(
+            Button::new("settings-ai-choose-file")
+                .small()
+                .outline()
+                .label(t!("settings.ai.choose_model_file").to_string())
+                .disabled(self.assistant_running || downloads_busy)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.choose_custom_local_model(window, cx)),
+                ),
+        );
+        if self.local_memory_bytes > 0 {
+            import_controls = import_controls.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        t!(
+                            "settings.ai.device_memory",
+                            memory = format_system_memory(self.local_memory_bytes),
+                        )
+                        .to_string(),
+                    ),
+            );
+        }
+
+        let mut content = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -2169,11 +2465,7 @@ impl Workspace {
             .child(
                 self.settings_row(
                     t!("settings.ai.selected_model").to_string(),
-                    if self.local_model_available() {
-                        t!("settings.ai.selected_model_ready", model = selected_name).to_string()
-                    } else {
-                        t!("settings.ai.selected_model_hint").to_string()
-                    },
+                    selected_subtitle,
                     Button::new("settings-ai-open-assistant")
                         .small()
                         .outline()
@@ -2186,6 +2478,14 @@ impl Workspace {
                 ),
             )
             .children(rows)
+            .child(import_controls)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("settings.ai.choose_model_hint").to_string()),
+            );
+        content = content
             .when_some(self.local_ai_notice.clone(), |this, notice| {
                 this.child(
                     div()
@@ -2248,7 +2548,8 @@ impl Workspace {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(t!("settings.ai.tools_hint").to_string()),
-            )
+            );
+        content
     }
 }
 
@@ -2383,11 +2684,28 @@ fn chat_item_export(item: &ChatItem) -> Value {
 
 fn model_description(id: &str) -> String {
     match id {
-        "qwen3.5-2b-q4_k_m" => t!("settings.ai.about.balanced").to_string(),
-        "qwen3.5-2b-q5_k_m" => t!("settings.ai.about.quality").to_string(),
-        "qwen3.5-4b-q4_k_m" => t!("settings.ai.about.large").to_string(),
-        "qwen3.5-9b-q4_k_m" => t!("settings.ai.about.largest").to_string(),
+        "qwen3.5-4b-q4_k_m" => t!("settings.ai.about.qwen_4b").to_string(),
+        "qwen3.5-9b-q4_k_m" => t!("settings.ai.about.qwen_9b").to_string(),
+        "qwen3.5-27b-q4_k_m" => t!("settings.ai.about.qwen_27b").to_string(),
+        "qwen3.5-35b-a3b-q4_k_m" => t!("settings.ai.about.qwen_35b").to_string(),
         _ => String::new(),
+    }
+}
+
+fn format_gigabytes(bytes: u64) -> String {
+    let gigabytes = bytes as f64 / 1_000_000_000.0;
+    let formatted = format!("{gigabytes:.1}");
+    let trimmed = formatted.strip_suffix(".0").unwrap_or(&formatted);
+    format!("{trimmed} GB")
+}
+
+fn format_system_memory(bytes: u64) -> String {
+    let gibibytes = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let rounded = gibibytes.round();
+    if (gibibytes - rounded).abs() < 0.1 {
+        format!("{rounded:.0} GB")
+    } else {
+        format!("{gibibytes:.1} GB")
     }
 }
 
@@ -2500,9 +2818,10 @@ mod tests {
     use super::{
         AssistantChatSnapshot, ChatItem, ChatMessage, ChatTrace, ErrorTrace, ModelCallTrace,
         ToolState, TurnTelemetry, TurnTrace, build_chat_export, export_chat_file_name, fenced_code,
-        format_count, format_seconds, format_value, load_assistant_chat_file, mention_candidates,
-        mention_insertion, mention_span, model_description, new_chat_id, plain_text_html,
-        remove_assistant_chat_file, save_assistant_chat_file,
+        format_count, format_gigabytes, format_seconds, format_system_memory, format_value,
+        load_assistant_chat_file, mention_candidates, mention_insertion, mention_span,
+        model_description, new_chat_id, plain_text_html, remove_assistant_chat_file,
+        save_assistant_chat_file,
     };
 
     #[test]
@@ -2657,8 +2976,8 @@ mod tests {
                 finished_at_ms: Some(5_000),
                 cancelled: false,
                 user: "Question".into(),
-                model_id: "qwen3.5-2b-q5_k_m".into(),
-                model_name: "Qwen3.5 2B · Q5_K_M".into(),
+                model_id: "qwen3.5-9b-q4_k_m".into(),
+                model_name: "Qwen3.5 9B · Q4_K_M".into(),
                 context_tokens: 32_768,
                 max_output_tokens: 4_096,
                 model_calls: vec![ModelCallTrace {
@@ -2693,14 +3012,14 @@ mod tests {
         );
         assert_eq!(export["version"], 2);
         assert_eq!(export["session_started_at_ms"], 1_000);
-        assert_eq!(export["model"]["id"], "qwen3.5-2b-q5_k_m");
+        assert_eq!(export["model"]["id"], "qwen3.5-9b-q4_k_m");
         assert_eq!(export["context_tokens"], 32_768);
         assert_eq!(export["max_output_tokens"], 4_096);
         assert_eq!(export["system_prompt"], "captured prompt");
         assert_eq!(export["turns"][0]["started_at_ms"], 1_000);
         assert_eq!(export["turns"][0]["finished_at_ms"], 5_000);
         assert_eq!(export["turns"][0]["user"], "Question");
-        assert_eq!(export["turns"][0]["model"]["name"], "Qwen3.5 2B · Q5_K_M");
+        assert_eq!(export["turns"][0]["model"]["name"], "Qwen3.5 9B · Q4_K_M");
         assert_eq!(export["turns"][0]["error"]["kind"], "tool_step_limit");
         assert_eq!(export["turns"][0]["telemetry"]["prompt_tokens"], 7_000);
         assert_eq!(export["turns"][0]["model_calls"][0]["step"], 0);
@@ -2876,8 +3195,8 @@ mod tests {
                     finished_at_ms: Some(2_000),
                     cancelled: false,
                     user: "Show sales".into(),
-                    model_id: "qwen3.5-2b-q4_k_m".into(),
-                    model_name: "Qwen3.5 2B · Q4_K_M".into(),
+                    model_id: "qwen3.5-4b-q4_k_m".into(),
+                    model_name: "Qwen3.5 4B · Q4_K_M".into(),
                     context_tokens: 16_384,
                     max_output_tokens: 2048,
                     model_calls: vec![ModelCallTrace {
@@ -3064,5 +3383,16 @@ mod tests {
         );
         assert_eq!(export_chat_file_name("a/b c"), "ask-ai-chat-a_b_c.json");
         assert_eq!(export_chat_file_name(""), "ask-ai-chat-chat.json");
+    }
+
+    #[test]
+    fn model_sizes_and_device_memory_are_formatted_for_settings() {
+        assert_eq!(format_gigabytes(5_680_522_464), "5.7 GB");
+        assert_eq!(format_gigabytes(2_740_937_888), "2.7 GB");
+        assert_eq!(format_gigabytes(7_500_000_000), "7.5 GB");
+        assert_eq!(format_gigabytes(20_500_000_000), "20.5 GB");
+        assert_eq!(format_gigabytes(24_000_000_000), "24 GB");
+        assert_eq!(format_system_memory(16_u64 << 30), "16 GB");
+        assert_eq!(format_system_memory(32_u64 << 30), "32 GB");
     }
 }
