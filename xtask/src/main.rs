@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
-#[cfg(target_os = "macos")]
 const APP_NAME: &str = "CSV Explorer";
 const PACKAGE_NAME: &str = "CSV-Explorer";
 #[cfg(target_os = "macos")]
@@ -257,27 +256,7 @@ fn bundle(debug: bool, create_dmg: bool, duckdb_library: Option<&Path>) {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "1".to_string());
 
-    let info = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>{APP_NAME}</string>
-  <key>CFBundleDisplayName</key><string>{APP_NAME}</string>
-  <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
-  <key>CFBundleExecutable</key><string>csv-explorer</string>
-  <key>CFBundleIconFile</key><string>CSVExplorer.icns</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>{VERSION}</string>
-  <key>CFBundleVersion</key><string>{build_number}</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
-  <key>LSMinimumSystemVersion</key><string>12.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-</dict>
-</plist>
-"#
-    );
+    let info = macos_info_plist(&build_number);
     std::fs::write(contents.join("Info.plist"), info).expect("write Info.plist");
 
     // Ad-hoc signing keeps the bundle launchable on the build machine;
@@ -397,6 +376,100 @@ fn bundle(debug: bool, create_dmg: bool, duckdb_library: Option<&Path>) {
     } else {
         println!("signed ad-hoc (set CODESIGN_IDENTITY for distribution)");
     }
+}
+
+fn macos_info_plist(build_number: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>{APP_NAME}</string>
+  <key>CFBundleDisplayName</key><string>{APP_NAME}</string>
+  <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
+  <key>CFBundleExecutable</key><string>csv-explorer</string>
+  <key>CFBundleIconFile</key><string>CSVExplorer.icns</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{VERSION}</string>
+  <key>CFBundleVersion</key><string>{build_number}</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>CSV Document</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.comma-separated-values-text</string>
+      </array>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>csv</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>TSV Document</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.tab-separated-values-text</string>
+      </array>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>tsv</string>
+      </array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>public.comma-separated-values-text</string>
+      <key>UTTypeDescription</key><string>Comma-Separated Values</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.plain-text</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>csv</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>text/csv</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>public.tab-separated-values-text</string>
+      <key>UTTypeDescription</key><string>Tab-Separated Values</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.plain-text</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>tsv</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>text/tab-separated-values</string>
+        </array>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>
+"#
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -522,5 +595,21 @@ mod tests {
             .read_to_string(&mut contents)
             .expect("skill text");
         assert_eq!(contents, "# Skill");
+    }
+
+    #[test]
+    fn macos_info_plist_declares_csv_and_tsv_open_with_support() {
+        let info = macos_info_plist("17");
+        for expected in [
+            "<key>CFBundleDocumentTypes</key>",
+            "<string>public.comma-separated-values-text</string>",
+            "<string>public.tab-separated-values-text</string>",
+            "<string>csv</string>",
+            "<string>tsv</string>",
+            "<key>LSHandlerRank</key><string>Alternate</string>",
+            "<key>CFBundleVersion</key><string>17</string>",
+        ] {
+            assert!(info.contains(expected), "missing {expected} in Info.plist");
+        }
     }
 }

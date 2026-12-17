@@ -5,7 +5,7 @@ mod import;
 mod library;
 mod views_ui;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -277,6 +277,7 @@ pub struct Workspace {
     subscriptions: Vec<Subscription>,
     _assistant_shutdown: Option<Subscription>,
     imports: import::Imports,
+    pending_external_paths: VecDeque<PathBuf>,
     error: Option<String>,
     settings_open: bool,
     picker_open: bool,
@@ -320,7 +321,12 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        settings: Settings,
+        startup_files: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (engine, temporary_workspace) = match EngineHandle::open(Settings::db_path()) {
             Ok(engine) => (engine, false),
             Err(error) => {
@@ -568,6 +574,7 @@ impl Workspace {
             subscriptions: Vec::new(),
             _assistant_shutdown: None,
             imports: import::Imports::default(),
+            pending_external_paths: VecDeque::new(),
             error: None,
             settings_open: false,
             picker_open: false,
@@ -666,7 +673,9 @@ impl Workspace {
         workspace.subscriptions.push(sql_console_events);
 
         workspace.show_library(window, cx);
-        if let Ok(path) = std::env::var("CSVX_OPEN_FILE") {
+        if !startup_files.is_empty() {
+            workspace.open_external_paths(startup_files, window, cx);
+        } else if let Ok(path) = std::env::var("CSVX_OPEN_FILE") {
             workspace.inspect_path(PathBuf::from(path), window, cx);
         } else if let Some(session) = session
             && !session.tabs.is_empty()
@@ -970,6 +979,9 @@ impl Workspace {
             desktop::Command::OpenCsv => {
                 self.settings_open = false;
                 self.open_file(window, cx);
+            }
+            desktop::Command::OpenFiles(paths) => {
+                self.open_external_paths(paths, window, cx);
             }
             desktop::Command::Preferences => {
                 self.settings_open = true;
@@ -2112,6 +2124,24 @@ mod tests {
     use rust_i18n::t;
 
     use super::McpClient;
+
+    #[test]
+    fn unsupported_external_file_string_exists_in_both_locales() {
+        let en = t!(
+            "preview.unsupported_file",
+            locale = "en",
+            file = "notes.txt"
+        );
+        let ru = t!(
+            "preview.unsupported_file",
+            locale = "ru",
+            file = "notes.txt"
+        );
+        assert!(en.contains("CSV and TSV"));
+        assert!(en.contains("notes.txt"));
+        assert!(ru.contains("CSV и TSV"));
+        assert!(ru.contains("notes.txt"));
+    }
 
     #[test]
     fn local_ai_strings_exist_in_both_locales() {

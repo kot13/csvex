@@ -93,6 +93,7 @@ impl Workspace {
                 if let Some(file) = file {
                     this.inspect_path(file.path().to_path_buf(), window, cx);
                 }
+                this.open_next_pending_path(window, cx);
                 cx.notify();
             });
         })
@@ -128,6 +129,7 @@ impl Workspace {
                         cx,
                     );
                 }
+                this.open_next_pending_path(window, cx);
                 cx.notify();
             });
         })
@@ -141,6 +143,48 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.inspect_path_with_target(path, None, window, cx);
+    }
+
+    /// Opens paths supplied by a file association, Finder, or Explorer.
+    ///
+    /// Only one preview is inspected or imported at a time, so additional
+    /// paths wait in their original order until the current operation ends.
+    pub(super) fn open_external_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        self.settings_open = false;
+        let mut unsupported = None;
+        for path in paths {
+            if csvx_ipc::is_csv_or_tsv(&path) {
+                self.pending_external_paths.push_back(path);
+            } else {
+                unsupported = Some(path);
+            }
+        }
+        if let Some(path) = unsupported {
+            let file = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            self.error = Some(t!("preview.unsupported_file", file = file).to_string());
+        }
+        self.open_next_pending_path(window, cx);
+        cx.notify();
+    }
+
+    fn open_next_pending_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.imports.busy() || self.picker_open {
+            return;
+        }
+        if let Some(path) = self.pending_external_paths.pop_front() {
+            self.inspect_path(path, window, cx);
+        }
     }
 
     fn inspect_path_with_target(
@@ -239,6 +283,7 @@ impl Workspace {
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 }
+                this.open_next_pending_path(window, cx);
                 cx.notify();
             });
         })
@@ -325,6 +370,7 @@ impl Workspace {
                         });
                     }
                 }
+                this.open_next_pending_path(window, cx);
                 cx.notify();
             });
         })

@@ -57,7 +57,9 @@ Applications shortcut. `xtask` also copies `skills/` into
 `Contents/Resources/skills`; keep that directory in the repository and verify
 it after packaging. It also copies `assets/llama.cpp-LICENSE.txt` into
 `Contents/Resources`; downloaded local models are not part of the bundle. Use
-`--no-dmg` to build only the app bundle.
+`--no-dmg` to build only the app bundle. `Info.plist` declares CSV and TSV as
+alternate `Viewer` document types so Finder offers the standard **Open With**
+entry without taking over the default handler.
 
 ## Build a Windows ZIP locally
 
@@ -77,7 +79,9 @@ bundle the official DuckDB shared library instead.
 
 Windows builds are currently unsigned. Release notes warn about the SmartScreen
 prompt, and users choose **More info → Run anyway**. Code signing for Windows
-is not configured in the workflow yet.
+is not configured in the workflow yet. The GUI registers its CSV/TSV **Open
+with** entries under the current user's registry hive when it starts; there is
+no installer step and no administrator requirement.
 
 ## Signing and notarization
 

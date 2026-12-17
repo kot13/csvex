@@ -33,7 +33,7 @@ define_class!(
         #[unsafe(method(runCsvExplorerCommand:))]
         fn run_command(&self, item: &NSMenuItem) {
             if let Some(command) = COMMANDS.get(item.tag() as usize) {
-                let _ = self.ivars().try_send(*command);
+                let _ = self.ivars().try_send(command.clone());
             }
         }
     }

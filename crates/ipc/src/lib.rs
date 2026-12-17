@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod activation;
 pub mod transport;
+pub use activation::{ActivationServer, activation_endpoint, forward_open_files};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -49,6 +51,7 @@ pub mod methods {
     pub const RESULTS_OPEN_TAB: &str = "results/open_tab";
     pub const RESULTS_EXPORT: &str = "results/export";
     pub const RESULTS_RELEASE: &str = "results/release";
+    pub const OPEN_FILES: &str = "app/open_files";
 }
 
 pub mod codes {
@@ -220,6 +223,15 @@ pub fn default_data_dir() -> PathBuf {
     } else {
         std::env::temp_dir().join("csv-explorer")
     }
+}
+
+/// Whether a path has the `.csv` or `.tsv` extension, ignoring ASCII case.
+pub fn is_csv_or_tsv(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("csv") || extension.eq_ignore_ascii_case("tsv")
+        })
 }
 
 /// Logical endpoint path for the given data directory.
@@ -601,6 +613,14 @@ mod tests {
         );
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn csv_and_tsv_extensions_are_case_insensitive() {
+        assert!(is_csv_or_tsv(Path::new("table.csv")));
+        assert!(is_csv_or_tsv(Path::new("TABLE.TSV")));
+        assert!(!is_csv_or_tsv(Path::new("table.txt")));
+        assert!(!is_csv_or_tsv(Path::new("csv")));
     }
 
     #[test]

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-17
+
+### Added
+
+- CSV and TSV files can be opened from Finder's or Explorer's context-menu
+  **Open With** entry. The macOS bundle declares both document types as an
+  alternate viewer; on Windows the portable build registers per-user file
+  associations when it starts. A running app receives newly selected files
+  through a workspace-local activation channel, so opening a file with the
+  app already open uses the existing window even when MCP is disabled.
+  Multiple files are queued one after another and the app also accepts
+  `csv-explorer FILE.csv [FILE.tsv ...]` on the command line.
+
 ## [0.5.3] - 2026-12-17
 
 ### Added

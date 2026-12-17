@@ -22,6 +22,10 @@ scroll.
 If macOS blocks an ad-hoc-signed build on first launch, use
 **System Settings → Privacy & Security → Open Anyway**.
 
+CSV Explorer is offered in Finder's **Open With** menu for `.csv` and `.tsv`
+files. It is registered as an alternate viewer rather than taking over the
+default association.
+
 Models for Ask AI are not included in the DMG. Download a model from
 **Settings → Ask AI** after launch; no model download starts until you press
 **Download**.
@@ -34,12 +38,18 @@ Models for Ask AI are not included in the DMG. Download a model from
 3. If SmartScreen warns about the unsigned build, choose **More info → Run
    anyway**.
 
+Starting CSV Explorer registers its CSV and TSV **Open with** entries for the
+current Windows user. Launch it again after moving the extracted folder so the
+registered command follows the new path; administrator rights are not needed.
+
 Models for Ask AI are not included in the ZIP; download one from
 **Settings → Ask AI** after launch.
 
 ## Features
 
 - Preview and import CSV/TSV with automatic type detection and cancellable progress.
+- Open CSV/TSV files from Finder or Explorer's **Open with** menu, including
+  while CSV Explorer is already running; multiple selected files are queued.
 - Reopen saved datasets and restore tabs, filters, and sort order between launches.
 - Search, filter, sort, and copy cells from large datasets. Choose visible
   columns, reorder them by dragging, or clear them all. Export the current view

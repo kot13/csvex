@@ -153,6 +153,38 @@ CSVX_AUTO_IMPORT=1 \
 cargo run -p csvx-app
 ```
 
+The app also accepts CSV/TSV paths directly:
+`csv-explorer FILE.csv [FILE.tsv ...]`. If a GUI is already running for the
+same data directory, the second process forwards the paths to that window
+through the activation channel and exits. This is the same path Finder and
+Explorer use.
+
+To check the macOS Open With integration, build the app bundle and launch its
+executable with an isolated data directory:
+
+```sh
+cargo run -p xtask -- bundle --debug --no-dmg
+CSVX_DATA_DIR="$PWD/tmp/open-with" \
+  CSVX_AUTO_IMPORT=1 \
+  "$PWD/dist/CSV Explorer.app/Contents/MacOS/csv-explorer"
+```
+
+From another shell, send a fixture through the bundle to that running window.
+This is the same file-open URL event as Finder's **Open With → CSV Explorer**:
+
+```sh
+open -a "$PWD/dist/CSV Explorer.app" "$PWD/tests/fixtures/basic.csv"
+```
+
+Repeat with `semicolon.csv` while the first window is open and check that a
+second preview opens in the same window. Move the bundle and check Finder's
+**Open With** menu for both `.csv` and `.tsv`; CSV Explorer uses `Alternate`
+rank and must not become the default handler. On Windows, extract the ZIP, run
+`csv-explorer.exe` once, and verify **Open with → CSV Explorer** for both
+extensions. Launch the moved executable again after moving the folder to refresh
+the per-user registration. Also check that forwarding works with MCP disabled
+in Settings.
+
 To check dataset updates, import a fixture, create a dashboard on the dataset,
 then use **Update file…** from the dataset toolbar or library row menu with a
 copy of the CSV that has extra rows. The preview should report a matching

@@ -248,6 +248,9 @@ preview:
   update_failed:
     en: "Could not update the dataset; its data was not changed: %{message}"
     ru: "Не удалось обновить датасет; его данные не изменились: %{message}"
+  unsupported_file:
+    en: "Only CSV and TSV files can be opened: %{file}"
+    ru: "Можно открыть только файлы CSV и TSV: %{file}"
 
 table:
   section_table:

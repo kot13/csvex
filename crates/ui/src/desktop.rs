@@ -1,6 +1,8 @@
 use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::*;
 use rust_i18n::t;
+use std::path::PathBuf;
+use url::Url;
 
 use crate::{Workspace, settings::Settings};
 
@@ -12,7 +14,7 @@ actions!(
     [OpenCsv, Preferences, ShowTables, ToggleFullscreen, Quit]
 );
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Command {
     ShowWindow,
     OpenCsv,
@@ -20,6 +22,7 @@ pub(super) enum Command {
     ShowTables,
     ToggleFullscreen,
     Quit,
+    OpenFiles(Vec<PathBuf>),
 }
 
 #[derive(Default)]
@@ -27,6 +30,7 @@ struct Desktop {
     window: Option<(AnyWindowHandle, WeakEntity<Workspace>)>,
     opening: bool,
     pending: Vec<Command>,
+    startup_files: Vec<PathBuf>,
 }
 
 impl Global for Desktop {}
@@ -83,9 +87,12 @@ const SHORTCUTS: [&str; 5] = [
     QUIT_KEY,
 ];
 
-pub fn init(cx: &mut App) {
+pub fn init(cx: &mut App, startup_files: Vec<PathBuf>) {
     Settings::load().apply(cx);
-    cx.set_global(Desktop::default());
+    cx.set_global(Desktop {
+        startup_files,
+        ..Desktop::default()
+    });
     cx.bind_keys([
         KeyBinding::new(OPEN_KEY, OpenCsv, None),
         KeyBinding::new(PREFERENCES_KEY, Preferences, None),
@@ -125,13 +132,21 @@ pub(super) fn update_menus(cx: &App) {
     macos::update_menu(cx);
 }
 
+/// Converts the file URLs delivered by the macOS open-files event into paths.
+pub(crate) fn paths_from_file_urls(urls: Vec<String>) -> Vec<PathBuf> {
+    urls.into_iter()
+        .filter_map(|url| Url::parse(&url).ok())
+        .filter_map(|url| url.to_file_path().ok())
+        .collect()
+}
+
 pub(super) fn dispatch(command: Command, cx: &mut App) {
     cx.spawn(async move |cx| cx.update(|cx| deliver(command, cx)))
         .detach();
 }
 
 fn deliver(command: Command, cx: &mut App) {
-    if matches!(command, Command::Quit) {
+    if matches!(&command, Command::Quit) {
         cx.quit();
         return;
     }
@@ -141,17 +156,22 @@ fn deliver(command: Command, cx: &mut App) {
     };
     if let Some((handle, workspace)) = desktop.window.clone()
         && let Some(workspace) = workspace.upgrade()
-        && handle
+    {
+        let command_for_window = command.clone();
+        if handle
             .update(cx, |_, window, cx| {
                 cx.activate(true);
                 if !window.is_fullscreen() {
                     window.activate_window();
                 }
-                workspace.update(cx, |view, cx| view.desktop_command(command, window, cx));
+                workspace.update(cx, |view, cx| {
+                    view.desktop_command(command_for_window, window, cx)
+                });
             })
             .is_ok()
-    {
-        return;
+        {
+            return;
+        }
     }
 
     let desktop = cx.global_mut::<Desktop>();
@@ -161,9 +181,10 @@ fn deliver(command: Command, cx: &mut App) {
     }
     desktop.opening = true;
     let settings = Settings::load();
+    let startup_files = std::mem::take(&mut desktop.startup_files);
     let task = open_window(WindowOptions::default(), cx, move |window, cx| {
         window.set_window_title("CSV Explorer");
-        cx.new(|cx| Workspace::new(settings, window, cx))
+        cx.new(|cx| Workspace::new(settings, startup_files, window, cx))
     });
     cx.spawn(async move |cx| {
         let opened = task.await;
@@ -190,7 +211,7 @@ fn deliver(command: Command, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fullscreen_shortcut, primary_modifier};
+    use super::{fullscreen_shortcut, paths_from_file_urls, primary_modifier};
 
     #[test]
     fn shortcut_bindings_parse_statically_on_the_host_platform() {
@@ -211,5 +232,18 @@ mod tests {
         };
         assert_eq!(primary_modifier(), modifier);
         assert_eq!(fullscreen_shortcut(), fullscreen);
+    }
+
+    #[test]
+    fn file_urls_become_paths_and_non_file_urls_are_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("table with spaces.tsv");
+        let url = url::Url::from_file_path(&path)
+            .expect("file URL")
+            .to_string();
+        assert_eq!(
+            paths_from_file_urls(vec![url, "https://example.com/table.csv".to_string()]),
+            vec![path]
+        );
     }
 }
