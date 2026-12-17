@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-17
+
+### Fixed
+
+- The app starts again: static key bindings use explicit platform modifiers
+  (`cmd-*` on macOS, `ctrl-*` on Windows) instead of the OS-dependent
+  `secondary-*` alias, which `KeyBinding::new` does not resolve and rejected at
+  startup.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added

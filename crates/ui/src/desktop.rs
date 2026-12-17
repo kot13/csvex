@@ -49,20 +49,49 @@ pub(crate) fn fullscreen_shortcut() -> &'static str {
     }
 }
 
+/// Keystrokes for the workspace shortcuts.
+///
+/// `KeyBinding::new` parses these statically and does not resolve the
+/// OS-dependent `secondary-` alias, so spell the platform modifier out.
+const OPEN_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-o"
+} else {
+    "ctrl-o"
+};
+const PREFERENCES_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-,"
+} else {
+    "ctrl-,"
+};
+const FULLSCREEN_KEY: &str = if cfg!(target_os = "macos") {
+    "ctrl-cmd-f"
+} else {
+    "f11"
+};
+const COMPLETIONS_KEY: &str = "ctrl-space";
+const QUIT_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-q"
+} else {
+    "ctrl-q"
+};
+#[cfg(test)]
+const SHORTCUTS: [&str; 5] = [
+    OPEN_KEY,
+    PREFERENCES_KEY,
+    FULLSCREEN_KEY,
+    COMPLETIONS_KEY,
+    QUIT_KEY,
+];
+
 pub fn init(cx: &mut App) {
     Settings::load().apply(cx);
     cx.set_global(Desktop::default());
-    let fullscreen = if cfg!(target_os = "macos") {
-        "ctrl-cmd-f"
-    } else {
-        "f11"
-    };
     cx.bind_keys([
-        KeyBinding::new("secondary-o", OpenCsv, None),
-        KeyBinding::new("secondary-,", Preferences, None),
-        KeyBinding::new(fullscreen, ToggleFullscreen, None),
-        KeyBinding::new("ctrl-space", ShowCompletions, Some("mode == editor")),
-        KeyBinding::new("secondary-q", Quit, None),
+        KeyBinding::new(OPEN_KEY, OpenCsv, None),
+        KeyBinding::new(PREFERENCES_KEY, Preferences, None),
+        KeyBinding::new(FULLSCREEN_KEY, ToggleFullscreen, None),
+        KeyBinding::new(COMPLETIONS_KEY, ShowCompletions, Some("mode == editor")),
+        KeyBinding::new(QUIT_KEY, Quit, None),
     ]);
     cx.on_action(|_: &OpenCsv, cx| dispatch(Command::OpenCsv, cx));
     cx.on_action(|_: &Preferences, cx| dispatch(Command::Preferences, cx));
@@ -162,6 +191,16 @@ fn deliver(command: Command, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{fullscreen_shortcut, primary_modifier};
+
+    #[test]
+    fn shortcut_bindings_parse_statically_on_the_host_platform() {
+        for source in super::SHORTCUTS {
+            assert!(
+                gpui_kit::Keystroke::parse(source).is_ok(),
+                "invalid static keystroke: {source}"
+            );
+        }
+    }
 
     #[test]
     fn shortcut_labels_follow_the_platform() {
