@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(any(target_os = "macos", test))]
 const APP_NAME: &str = "CSV Explorer";
 const PACKAGE_NAME: &str = "CSV-Explorer";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const BUNDLE_ID: &str = "dev.csvx.csv-explorer";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -378,6 +379,7 @@ fn bundle(debug: bool, create_dmg: bool, duckdb_library: Option<&Path>) {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn macos_info_plist(build_number: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
