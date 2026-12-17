@@ -41,8 +41,12 @@ Models for Ask AI are not included in the ZIP; download one from
 
 - Preview and import CSV/TSV with automatic type detection and cancellable progress.
 - Reopen saved datasets and restore tabs, filters, and sort order between launches.
-- Search, filter, sort, and copy cells from large datasets. Export the current view to CSV.
-- Run SQL in an editor with schema-aware autocomplete and export full query results.
+- Search, filter, sort, and copy cells from large datasets. Choose visible
+  columns, reorder them by dragging, or clear them all. Export the current view
+  to CSV.
+- Run SQL in a per-table SQL section with its own saved query and last result,
+  execute only a selected fragment, and export full query results. Autocomplete
+  and formatted `TIMESTAMPTZ` values are included.
 - Group and aggregate a dataset in the Analysis section without writing SQL,
   preview the first aggregate as a resizable chart, and open the result in its
   own tab.

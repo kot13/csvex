@@ -202,6 +202,7 @@ impl Workspace {
                             title: title.clone(),
                             table: String::new(),
                             widths: fit_column_widths(window, &spec.columns, &preview),
+                            all_columns: spec.columns.clone(),
                             columns: spec.columns.clone(),
                             query: GridQuery::default(),
                             filter_column: String::new(),
@@ -245,7 +246,7 @@ impl Workspace {
     }
 
     fn import_preview(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.imports.busy() || self.sql_running || self.sql_exporting {
+        if self.imports.busy() || self.sql_busy(cx) {
             return;
         }
         let Some(Some(preview)) = self.imports.tabs.get(&id) else {
@@ -298,6 +299,7 @@ impl Workspace {
                             let tab = SessionTab {
                                 title,
                                 table: info.name,
+                                all_columns: info.columns.clone(),
                                 columns: info.columns,
                                 query: GridQuery::default(),
                                 filter_column: String::new(),
@@ -358,6 +360,7 @@ impl Workspace {
             let tab = SessionTab {
                 title: title.to_string(),
                 table: table.to_string(),
+                all_columns: columns.to_vec(),
                 columns: columns.to_vec(),
                 query: GridQuery::default(),
                 filter_column: String::new(),
@@ -580,12 +583,7 @@ impl Workspace {
                             Button::new("preview-import")
                                 .label(label.to_string())
                                 .primary()
-                                .disabled(
-                                    self.imports.busy()
-                                        || self.sql_running
-                                        || self.sql_exporting
-                                        || incompatible,
-                                )
+                                .disabled(self.imports.busy() || self.sql_busy(cx) || incompatible)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.import_preview(id, window, cx);
                                 })),

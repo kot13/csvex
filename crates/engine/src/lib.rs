@@ -1,5 +1,6 @@
 mod actor;
 pub mod analytics;
+mod arrow_display;
 pub mod error;
 pub mod schema;
 pub mod sql;

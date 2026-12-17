@@ -11,6 +11,7 @@ use csvx_engine::{ColumnSpec, Filter, FilterOp, GridQuery, Page, ResultTable, So
 use csvx_service::{ActiveDatasetContext, DatasetKind, QueryService};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::resizable::ResizablePanelEvent;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -27,7 +28,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 
-use crate::{delimited, session::SessionTab, settings::Density};
+use crate::sql_console::{SqlConsole, SqlConsoleEvent};
+use crate::{delimited, session::SessionTab, settings::Density, views::prune_query};
 use analysis::{AnalysisState, Choice, clamp_chart_width};
 
 pub(crate) use csvx_service::analysis_source;
@@ -85,6 +87,248 @@ impl SearchableListItem for FilterColumn {
     }
 }
 
+fn column_key(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// Places the visible columns first in their display order, followed by the
+/// remaining schema columns. Used when a persisted view stores only the
+/// visible subset.
+pub(crate) fn columns_in_display_order(
+    all: &[ColumnSpec],
+    visible: &[ColumnSpec],
+) -> Vec<ColumnSpec> {
+    let mut ordered = Vec::with_capacity(all.len());
+    let mut seen = HashSet::new();
+    for shown in visible {
+        if let Some(column) = all
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(&shown.name))
+            && seen.insert(column_key(&column.name))
+        {
+            ordered.push(column.clone());
+        }
+    }
+    for column in all {
+        if seen.insert(column_key(&column.name)) {
+            ordered.push(column.clone());
+        }
+    }
+    ordered
+}
+
+/// All dataset columns in display order, including the hidden ones.
+///
+/// Hidden columns stay in the list so they can be shown again without losing
+/// their configured order. The grid's visible columns are always
+/// [`Self::visible`] in this same order.
+#[derive(Clone, Debug)]
+struct ColumnSelection {
+    all: Vec<ColumnSpec>,
+    hidden: HashSet<String>,
+}
+
+impl ColumnSelection {
+    fn new(mut all: Vec<ColumnSpec>, visible: &[ColumnSpec]) -> Self {
+        if all.is_empty() {
+            all = visible.to_vec();
+        }
+        let visible_keys: HashSet<String> = visible
+            .iter()
+            .map(|column| column_key(&column.name))
+            .collect();
+        let has_visible_match = all
+            .iter()
+            .any(|column| visible_keys.contains(&column_key(&column.name)));
+        let hidden = if all.is_empty() {
+            HashSet::new()
+        } else if visible.is_empty() {
+            all.iter().map(|column| column_key(&column.name)).collect()
+        } else if has_visible_match {
+            all.iter()
+                .filter(|column| !visible_keys.contains(&column_key(&column.name)))
+                .map(|column| column_key(&column.name))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        Self { all, hidden }
+    }
+
+    fn visible(&self) -> Vec<ColumnSpec> {
+        self.all
+            .iter()
+            .filter(|column| !self.hidden.contains(&column_key(&column.name)))
+            .cloned()
+            .collect()
+    }
+
+    fn visible_count(&self) -> usize {
+        self.all
+            .iter()
+            .filter(|column| !self.hidden.contains(&column_key(&column.name)))
+            .count()
+    }
+
+    fn is_visible(&self, name: &str) -> bool {
+        let key = column_key(name);
+        self.all
+            .iter()
+            .any(|column| column_key(&column.name) == key)
+            && !self.hidden.contains(&key)
+    }
+
+    /// Returns whether the selection changed.
+    fn set_visible(&mut self, name: &str, visible: bool) -> bool {
+        let key = column_key(name);
+        if !self
+            .all
+            .iter()
+            .any(|column| column_key(&column.name) == key)
+            || self.is_visible(name) == visible
+        {
+            return false;
+        }
+        if visible {
+            self.hidden.remove(&key);
+        } else {
+            self.hidden.insert(key);
+        }
+        true
+    }
+
+    fn hide_all(&mut self) -> bool {
+        if self.all.is_empty() || self.hidden.len() == self.all.len() {
+            return false;
+        }
+        self.hidden = self
+            .all
+            .iter()
+            .map(|column| column_key(&column.name))
+            .collect();
+        true
+    }
+
+    fn show_all(&mut self) -> bool {
+        if self.hidden.is_empty() {
+            false
+        } else {
+            self.hidden.clear();
+            true
+        }
+    }
+
+    fn move_column(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.all.len() || to >= self.all.len() || from == to {
+            return false;
+        }
+        let column = self.all.remove(from);
+        self.all.insert(to, column);
+        true
+    }
+
+    /// Reconciles a replaced dataset schema while keeping the configured
+    /// order for columns that still exist. Added columns are visible.
+    fn replace(&mut self, fresh: &[ColumnSpec]) {
+        let mut ordered = Vec::with_capacity(fresh.len());
+        let mut used = vec![false; fresh.len()];
+        for old in &self.all {
+            if let Some(index) = fresh
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(&old.name))
+                && !used[index]
+            {
+                ordered.push(fresh[index].clone());
+                used[index] = true;
+            }
+        }
+        for (index, column) in fresh.iter().enumerate() {
+            if !used[index] {
+                ordered.push(column.clone());
+            }
+        }
+        let present: HashSet<String> = ordered
+            .iter()
+            .map(|column| column_key(&column.name))
+            .collect();
+        self.hidden.retain(|key| present.contains(key));
+        self.all = ordered;
+        if self.visible_count() == 0 {
+            self.hidden.clear();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ColumnDrag {
+    index: usize,
+    name: String,
+    shown: bool,
+}
+
+struct ColumnDragPreview {
+    index: usize,
+    name: String,
+    shown: bool,
+    width: Pixels,
+}
+
+impl Render for ColumnDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(self.width)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Icon::new(IconName::GripVertical).small())
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .text_xs()
+                            .child(format!("{}.", self.index + 1)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if self.shown {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().muted_foreground.opacity(0.7)
+                    })
+                    .when(self.shown, |this| {
+                        this.bg(cx.theme().primary).child(
+                            Icon::new(IconName::Check)
+                                .small()
+                                .text_color(cx.theme().primary_foreground),
+                        )
+                    })
+                    .when(!self.shown, |this| this.bg(cx.theme().input_background())),
+            )
+            .child(self.name.clone())
+    }
+}
+
 fn format_filter(filter: &Filter) -> String {
     let column = &filter.column;
     let value = &filter.value;
@@ -113,10 +357,9 @@ fn format_filter(filter: &Filter) -> String {
     format!("{column} {comparison} {value}")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum TableChanged {
     Query,
-    OpenSql,
     OpenTab,
     /// Open the analysis preview result in a full tab.
     OpenAnalysis,
@@ -126,6 +369,16 @@ pub enum TableChanged {
     SaveView,
     /// Choose a replacement CSV file for this saved dataset.
     UpdateFile,
+    /// Save the SQL editor contents as a named query.
+    SaveSql {
+        sql: String,
+        title: String,
+    },
+    /// Open a SQL result snapshot in a new workspace tab.
+    OpenResultTab {
+        table: Arc<ResultTable>,
+        title: String,
+    },
 }
 
 #[derive(Default)]
@@ -675,25 +928,33 @@ impl TableDelegate for GridDelegate {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DatasetSection {
     #[default]
     Table,
+    Sql,
     Details,
     Analysis,
     Dashboard,
 }
 
 impl DatasetSection {
-    const ALL: [Self; 4] = [Self::Table, Self::Details, Self::Analysis, Self::Dashboard];
+    const ALL: [Self; 5] = [
+        Self::Table,
+        Self::Sql,
+        Self::Details,
+        Self::Analysis,
+        Self::Dashboard,
+    ];
 
     fn available(saved: bool) -> &'static [Self] {
-        if saved { &Self::ALL } else { &Self::ALL[..3] }
+        if saved { &Self::ALL } else { &Self::ALL[..4] }
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Table => "table.section_table",
+            Self::Sql => "table.section_sql",
             Self::Details => "table.details",
             Self::Analysis => "analysis.title",
             Self::Dashboard => "dashboards.section",
@@ -704,6 +965,8 @@ impl DatasetSection {
 pub struct VirtualTable {
     pub title: String,
     table_name: String,
+    column_selection: ColumnSelection,
+    /// Visible columns in display order.
     columns: Vec<ColumnSpec>,
     service: Arc<QueryService>,
     pub result_table: Option<Arc<ResultTable>>,
@@ -715,10 +978,12 @@ pub struct VirtualTable {
     table: Entity<TableState<GridDelegate>>,
     filter_input: Entity<InputState>,
     filter_column: Entity<SelectState<Vec<FilterColumn>>>,
+    column_picker_open: bool,
     details_open: bool,
     copying: bool,
     exporting: bool,
     notice: Option<(String, bool)>,
+    sql_console: Option<Entity<SqlConsole>>,
     analysis: AnalysisState,
     profile: ProfileState,
 }
@@ -745,6 +1010,7 @@ impl VirtualTable {
             title,
             table: table_name,
             columns,
+            all_columns,
             mut query,
             filter_column,
             widths,
@@ -752,6 +1018,13 @@ impl VirtualTable {
             chart_width,
             ..
         } = tab;
+        let all_columns = if all_columns.is_empty() {
+            columns.clone()
+        } else {
+            all_columns
+        };
+        let column_selection = ColumnSelection::new(all_columns, &columns);
+        let columns = column_selection.visible();
         let preview = matches!(data, GridData::Preview(_));
         let embedded = !matches!(data, GridData::Table { .. });
         let analysis_preview = matches!(data, GridData::AnalysisResult(_));
@@ -785,6 +1058,10 @@ impl VirtualTable {
                 .filters
                 .insert(0, Filter::all_columns(std::mem::take(&mut query.search)));
         }
+        let sql_console = (!embedded).then(|| {
+            let source_table = table_name.clone();
+            cx.new(|cx| SqlConsole::new(service.clone(), Some(source_table), false, window, cx))
+        });
         let choices = std::iter::once(FilterColumn(String::new()))
             .chain(
                 columns
@@ -919,6 +1196,7 @@ impl VirtualTable {
         let mut virtual_table = Self {
             title,
             table_name,
+            column_selection,
             columns,
             service,
             result_table,
@@ -930,21 +1208,54 @@ impl VirtualTable {
             table,
             filter_input,
             filter_column,
+            column_picker_open: false,
             details_open: false,
             copying: false,
             exporting: false,
             notice: None,
+            sql_console,
             analysis,
             profile,
         };
+        if let Some(console) = virtual_table.sql_console.clone() {
+            cx.subscribe_in(&console, window, Self::sql_console_event)
+                .detach();
+        }
         if let Some(analytics) = analytics {
             virtual_table.restore_analytics(&analytics, window, cx);
         }
         virtual_table
     }
 
+    fn sql_console_event(
+        &mut self,
+        _: &Entity<SqlConsole>,
+        event: &SqlConsoleEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SqlConsoleEvent::SaveQuery { sql } => cx.emit(TableChanged::SaveSql {
+                sql: sql.clone(),
+                title: self.title.clone(),
+            }),
+            SqlConsoleEvent::OpenResultTab { table, title } => {
+                cx.emit(TableChanged::OpenResultTab {
+                    table: table.clone(),
+                    title: title.clone(),
+                })
+            }
+        }
+    }
+
     pub fn total_rows(&self) -> u64 {
         self.shared.lock().expect("grid state").total_rows
+    }
+
+    pub(crate) fn sql_busy(&self, cx: &App) -> bool {
+        self.sql_console
+            .as_ref()
+            .is_some_and(|console| console.read(cx).busy())
     }
 
     pub fn active_dataset_context(&self) -> ActiveDatasetContext {
@@ -979,17 +1290,68 @@ impl VirtualTable {
         &self.table_name
     }
 
-    /// Reloads the tab after its dataset was replaced from a new CSV file.
-    pub fn refresh_dataset(
+    fn set_column_visible(
         &mut self,
-        columns: Vec<ColumnSpec>,
-        rows: u64,
+        name: &str,
+        visible: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.result_table.is_some() {
-            return;
+        if self.column_selection.set_visible(name, visible) {
+            self.column_selection_changed(window, cx);
+            cx.emit(TableChanged::Query);
         }
+    }
+
+    fn show_all_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column_selection.show_all() {
+            self.column_selection_changed(window, cx);
+            cx.emit(TableChanged::Query);
+        }
+    }
+
+    fn clear_all_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column_selection.hide_all() {
+            self.column_selection_changed(window, cx);
+            cx.emit(TableChanged::Query);
+        }
+    }
+
+    fn move_column(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.column_selection.move_column(from, to) {
+            self.column_selection_changed(window, cx);
+            cx.emit(TableChanged::Query);
+        }
+    }
+
+    fn column_selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let columns = self.column_selection.visible();
+        if columns != self.columns {
+            self.apply_column_layout(columns, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Applies the visible column list to the grid and every dependent
+    /// picker, filter, sort and stored tab state.
+    fn apply_column_layout(
+        &mut self,
+        columns: Vec<ColumnSpec>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_names: HashSet<String> = self
+            .columns
+            .iter()
+            .map(|column| column_key(&column.name))
+            .collect();
+        let next_names: HashSet<String> = columns
+            .iter()
+            .map(|column| column_key(&column.name))
+            .collect();
+        let visibility_changed = previous_names != next_names;
+
         let old_columns = self.columns.clone();
         let old_widths = self.table.read(cx).delegate().widths.clone();
         let default_widths = fit_column_widths(window, &columns, &[]);
@@ -1005,34 +1367,69 @@ impl VirtualTable {
             })
             .collect::<Vec<_>>();
         self.columns = columns.clone();
-        {
-            let mut shared = self.shared.lock().expect("grid state");
-            shared.total_rows = rows;
+
+        let mut dropped_references = false;
+        if visibility_changed {
+            {
+                let mut shared = self.shared.lock().expect("grid state");
+                let before = shared.query.clone();
+                let pruned = prune_query(&before, &columns);
+                dropped_references = pruned != before;
+                shared.query = pruned;
+            }
+            let analytics_before = self.current_analytics();
+            self.prune_analysis_columns(window, cx);
+            dropped_references |= analytics_before != self.current_analytics();
+            self.reset_profile_state();
         }
-        self.table.update(cx, |state, cx| {
-            let delegate = state.delegate_mut();
-            delegate.columns = columns.clone();
-            delegate.widths = widths;
-            delegate.restart(cx);
-        });
-        let choices = std::iter::once(FilterColumn(String::new()))
+
+        self.notice = if dropped_references {
+            Some((t!("table.columns_pruned").to_string(), false))
+        } else {
+            None
+        };
+
+        let filter_choices = std::iter::once(FilterColumn(String::new()))
             .chain(
                 columns
                     .iter()
                     .map(|column| FilterColumn(column.name.clone())),
             )
             .collect::<Vec<_>>();
-        self.filter_column
-            .update(cx, |state, cx| state.set_items(choices, window, cx));
-        let choices = analysis::column_choices(&columns);
-        self.analysis
-            .group_select
-            .update(cx, |state, cx| state.set_items(choices.clone(), window, cx));
+        self.filter_column.update(cx, |state, cx| {
+            state.set_items(filter_choices, window, cx);
+            if state.selected_value().is_none() {
+                state.set_selected_index(Some(IndexPath::new(0)), window, cx);
+            }
+        });
+
+        let column_choices = analysis::column_choices(&columns);
+        self.analysis.group_select.update(cx, |state, cx| {
+            state.set_items(column_choices.clone(), window, cx)
+        });
         self.analysis
             .column_select
-            .update(cx, |state, cx| state.set_items(choices, window, cx));
-        self.analysis.result = None;
-        self.analysis.error = None;
+            .update(cx, |state, cx| state.set_items(column_choices, window, cx));
+
+        self.table.update(cx, |state, cx| {
+            {
+                let delegate = state.delegate_mut();
+                delegate.columns = columns;
+                delegate.widths = widths;
+            }
+            // TableState caches header cells and column bounds from the
+            // delegate. Without this refresh, the next frame still renders
+            // the old columns after the visible column list shrinks.
+            state.refresh(cx);
+            state.delegate_mut().restart(cx);
+            state.clear_selection(cx);
+            state.scroll_to_row(0, cx);
+            state.scroll_to_col(0, cx);
+        });
+        cx.notify();
+    }
+
+    fn reset_profile_state(&mut self) {
         self.profile.profile = None;
         self.profile.detail = None;
         self.profile.selected = None;
@@ -1040,6 +1437,29 @@ impl VirtualTable {
         self.profile.detail_error = None;
         self.profile.loading = false;
         self.profile.detail_loading = false;
+    }
+
+    /// Reloads the tab after its dataset was replaced from a new CSV file.
+    pub fn refresh_dataset(
+        &mut self,
+        columns: Vec<ColumnSpec>,
+        rows: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.result_table.is_some() {
+            return;
+        }
+        self.column_selection.replace(&columns);
+        let visible = self.column_selection.visible();
+        {
+            let mut shared = self.shared.lock().expect("grid state");
+            shared.total_rows = rows;
+        }
+        self.apply_column_layout(visible, window, cx);
+        self.analysis.result = None;
+        self.analysis.error = None;
+        self.reset_profile_state();
         if self.section == DatasetSection::Details {
             self.load_profile(window, cx);
         }
@@ -1108,6 +1528,7 @@ impl VirtualTable {
             title: self.title.clone(),
             table: self.table_name.clone(),
             columns: self.columns.clone(),
+            all_columns: self.column_selection.all.clone(),
             query: shared.query.clone(),
             filter_column: self
                 .filter_column
@@ -1228,6 +1649,11 @@ impl VirtualTable {
         // both scroll handles, so showing it again uses the same position.
         self.section = section;
         cx.emit(TableChanged::Section);
+        if section == DatasetSection::Sql
+            && let Some(console) = self.sql_console.clone()
+        {
+            console.update(cx, |console, cx| console.activate(window, cx));
+        }
         if section == DatasetSection::Details {
             if self.profile.profile.is_none() && self.profile.error.is_none() {
                 self.load_profile(window, cx);
@@ -1557,19 +1983,6 @@ impl VirtualTable {
                                 })),
                         )
                     })
-                    .when(!self.embedded, |this| {
-                        this.child(
-                            Button::new("table-sql")
-                                .small()
-                                .ghost()
-                                .icon(IconName::SquareTerminal)
-                                .label(t!("sql.jump").to_string())
-                                .tooltip(t!("sql.open_table").to_string())
-                                .on_click(
-                                    cx.listener(|_, _, _, cx| cx.emit(TableChanged::OpenSql)),
-                                ),
-                        )
-                    })
                     .child(
                         Button::new("table-open-tab")
                             .small()
@@ -1617,7 +2030,7 @@ impl VirtualTable {
                                     .to_string(),
                                 )
                                 .tooltip(t!("table.export_hint").to_string())
-                                .disabled(self.exporting)
+                                .disabled(self.exporting || self.columns.is_empty())
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.export_csv(window, cx)),
                                 ),
@@ -1688,8 +2101,32 @@ impl VirtualTable {
                                     }),
                                 ),
                         )
-                    }),
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("table-columns")
+                            .small()
+                            .outline()
+                            .icon(IconName::Columns3)
+                            .label(
+                                t!(
+                                    "table.choose_columns_count",
+                                    shown = self.columns.len(),
+                                    total = self.column_selection.all.len(),
+                                )
+                                .to_string(),
+                            )
+                            .tooltip(t!("table.choose_columns_hint").to_string())
+                            .selected(self.column_picker_open)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.column_picker_open = !this.column_picker_open;
+                                cx.notify();
+                            })),
+                    ),
             )
+            .when(self.column_picker_open, |this| {
+                this.child(self.render_column_picker(cx))
+            })
             .when(!applied.is_empty(), |this| {
                 this.child(
                     div()
@@ -1729,6 +2166,137 @@ impl VirtualTable {
                         })),
                 )
             })
+    }
+
+    fn render_column_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .id("table-columns-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(240.))
+            .overflow_y_scrollbar();
+
+        for (index, column) in self.column_selection.all.iter().enumerate() {
+            let shown = self.column_selection.is_visible(&column.name);
+            let checkbox_name = column.name.clone();
+            let drag_name = column.name.clone();
+            let view = cx.entity().downgrade();
+            let drop_background = cx.theme().table_active;
+            list = list.child(
+                div()
+                    .id(("table-column-row", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .cursor_move()
+                    .on_drag(
+                        ColumnDrag {
+                            index,
+                            name: drag_name,
+                            shown,
+                        },
+                        |drag, _, window, cx| {
+                            let width = (window.viewport_size().width - px(80.)).max(px(260.));
+                            cx.new(|_| ColumnDragPreview {
+                                index: drag.index,
+                                name: drag.name.clone(),
+                                shown: drag.shown,
+                                width,
+                            })
+                        },
+                    )
+                    .drag_over::<ColumnDrag>(move |style, drag, _, _| {
+                        if drag.index == index {
+                            style
+                        } else {
+                            style.bg(drop_background)
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, drag: &ColumnDrag, window, cx| {
+                        this.move_column(drag.index, index, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Icon::new(IconName::GripVertical).small())
+                            .child(div().w(px(24.)).text_xs().child(format!("{}.", index + 1))),
+                    )
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Checkbox::new(("table-column-visible", index))
+                                .small()
+                                .checked(shown)
+                                .label(column.name.clone())
+                                .on_change(move |checked, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.set_column_visible(
+                                            &checkbox_name,
+                                            *checked,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("table.choose_columns_hint").to_string()),
+                    )
+                    .when(!self.column_selection.hidden.is_empty(), |this| {
+                        this.child(
+                            Button::new("table-show-all-columns")
+                                .xsmall()
+                                .ghost()
+                                .label(t!("table.show_all_columns").to_string())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_all_columns(window, cx)
+                                })),
+                        )
+                    })
+                    .when(!self.columns.is_empty(), |this| {
+                        this.child(
+                            Button::new("table-clear-all-columns")
+                                .xsmall()
+                                .ghost()
+                                .label(t!("table.clear_all_columns").to_string())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_all_columns(window, cx)
+                                })),
+                        )
+                    }),
+            )
+            .child(list)
     }
 
     fn render_details(
@@ -2039,6 +2607,10 @@ impl Render for VirtualTable {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.section {
             DatasetSection::Table => self.render_grid(window, cx).into_any_element(),
+            DatasetSection::Sql => match &self.sql_console {
+                Some(console) => console.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             DatasetSection::Details => self.render_profile(window, cx).into_any_element(),
             DatasetSection::Analysis => self.render_analysis(window, cx).into_any_element(),
             // Workspace owns the shared dashboard body, this entity keeps the section bar.
@@ -2116,15 +2688,175 @@ fn format_number(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use csvx_engine::{Filter, GridQuery, SortKey};
+    use std::sync::Arc;
 
-    use super::analysis_source;
+    use super::{
+        ColumnSelection, GridData, SessionTab, VirtualTable, analysis_source,
+        columns_in_display_order,
+    };
+    use csvx_engine::EngineHandle;
+    use csvx_engine::{ColumnSpec, Filter, GridQuery, SortKey};
+    use csvx_service::QueryService;
+
+    fn column(name: &str) -> ColumnSpec {
+        ColumnSpec {
+            name: name.into(),
+            duck_type: "VARCHAR".into(),
+        }
+    }
+
+    fn names(columns: &[ColumnSpec]) -> Vec<&str> {
+        columns.iter().map(|column| column.name.as_str()).collect()
+    }
 
     #[test]
-    fn dashboard_section_is_exclusive_to_saved_datasets() {
-        assert!(super::DatasetSection::available(true).contains(&super::DatasetSection::Dashboard));
-        assert!(
-            !super::DatasetSection::available(false).contains(&super::DatasetSection::Dashboard)
+    fn column_selection_defaults_to_all_and_can_clear_all_columns() {
+        let all = vec![column("region"), column("amount"), column("note")];
+        let mut selection = ColumnSelection::new(all.clone(), &all);
+        assert_eq!(selection.visible(), all);
+
+        assert!(selection.set_visible("amount", false));
+        assert_eq!(names(&selection.visible()), ["region", "note"]);
+        assert!(!selection.is_visible("AMOUNT"));
+
+        assert!(selection.set_visible("region", false));
+        assert!(selection.set_visible("note", false));
+        assert!(selection.visible().is_empty());
+        assert_eq!(selection.visible_count(), 0);
+        assert!(!selection.set_visible("note", false));
+
+        assert!(selection.set_visible("amount", true));
+        assert_eq!(names(&selection.visible()), ["amount"]);
+        assert!(selection.show_all());
+        assert_eq!(selection.visible(), all);
+
+        assert!(selection.hide_all());
+        assert!(selection.visible().is_empty());
+        assert!(!selection.hide_all());
+        assert!(selection.show_all());
+        assert_eq!(selection.visible(), all);
+    }
+
+    #[test]
+    fn column_selection_restores_when_all_columns_are_hidden() {
+        let all = vec![column("region"), column("amount"), column("note")];
+        let selection = ColumnSelection::new(all.clone(), &[]);
+        assert_eq!(names(&selection.all), ["region", "amount", "note"]);
+        assert!(selection.visible().is_empty());
+        assert!(!selection.is_visible("region"));
+    }
+
+    #[test]
+    fn column_selection_reorders_visible_and_hidden_columns() {
+        let all = vec![column("region"), column("amount"), column("note")];
+        let mut selection = ColumnSelection::new(all.clone(), &all);
+        assert!(selection.set_visible("amount", false));
+
+        assert!(selection.move_column(2, 1));
+        assert_eq!(names(&selection.all), ["region", "note", "amount"]);
+        assert_eq!(names(&selection.visible()), ["region", "note"]);
+
+        assert!(selection.move_column(1, 0));
+        assert_eq!(names(&selection.visible()), ["note", "region"]);
+        assert!(!selection.move_column(0, 0));
+        assert!(!selection.move_column(3, 0));
+
+        assert!(selection.show_all());
+        assert_eq!(names(&selection.visible()), ["note", "region", "amount"]);
+        assert!(selection.move_column(0, 2));
+        assert_eq!(names(&selection.all), ["region", "amount", "note"]);
+        assert!(!selection.show_all());
+    }
+
+    #[test]
+    fn column_selection_restores_saved_visible_order() {
+        let all = vec![column("region"), column("amount"), column("note")];
+        let saved = [column("note"), column("region")];
+        let ordered = columns_in_display_order(&all, &saved);
+        assert_eq!(names(&ordered), ["note", "region", "amount"]);
+        let selection = ColumnSelection::new(ordered, &saved);
+        assert_eq!(names(&selection.all), ["note", "region", "amount"]);
+        assert_eq!(names(&selection.visible()), ["note", "region"]);
+        assert!(!selection.is_visible("amount"));
+    }
+
+    #[test]
+    fn column_selection_preserves_hidden_column_order_in_the_full_list() {
+        let all = vec![column("note"), column("amount"), column("region")];
+        let visible = [column("note"), column("region")];
+        let mut selection = ColumnSelection::new(all, &visible);
+        assert_eq!(names(&selection.all), ["note", "amount", "region"]);
+        assert_eq!(names(&selection.visible()), ["note", "region"]);
+        assert!(selection.set_visible("amount", true));
+        assert_eq!(names(&selection.visible()), ["note", "amount", "region"]);
+    }
+
+    #[test]
+    fn column_selection_reconciles_a_replaced_dataset_schema() {
+        let all = vec![column("note"), column("region"), column("amount")];
+        let visible = [column("note"), column("region")];
+        let mut selection = ColumnSelection::new(all, &visible);
+
+        selection.replace(&[column("amount"), column("note"), column("added")]);
+        assert_eq!(names(&selection.all), ["note", "amount", "added"]);
+        assert_eq!(names(&selection.visible()), ["note", "added"]);
+        assert!(!selection.is_visible("amount"));
+        assert!(selection.is_visible("added"));
+    }
+
+    #[gpui_kit::test]
+    fn clearing_columns_refreshes_table_state_column_cache(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings::Settings::default().apply(cx);
+        });
+        let service = Arc::new(QueryService::new(EngineHandle::open_in_memory().unwrap()));
+        let columns = vec![column("region"), column("amount"), column("note")];
+        let tab = SessionTab {
+            title: "test".into(),
+            table: "missing_table".into(),
+            columns: columns.clone(),
+            all_columns: columns,
+            query: GridQuery::default(),
+            filter_column: String::new(),
+            filter_value: String::new(),
+            widths: vec![100., 100., 100.],
+            chart_width: 340.0,
+            analytics: None,
+        };
+        let (grid, cx) = cx.add_window_view(move |window, cx| {
+            VirtualTable::new(
+                service,
+                tab,
+                GridData::Table {
+                    rows: 0,
+                    snapshot: None,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.update(|window, cx| {
+            grid.update(cx, |grid, cx| grid.clear_all_columns(window, cx));
+            window.draw(cx).clear(cx);
+            assert!(grid.read(cx).columns.is_empty());
+        });
+    }
+
+    #[test]
+    fn sections_show_sql_between_table_and_details() {
+        use super::DatasetSection::{Analysis, Dashboard, Details, Sql, Table};
+
+        assert_eq!(
+            super::DatasetSection::available(true),
+            &[Table, Sql, Details, Analysis, Dashboard]
+        );
+        assert_eq!(
+            super::DatasetSection::available(false),
+            &[Table, Sql, Details, Analysis]
         );
     }
 

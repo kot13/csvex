@@ -108,6 +108,7 @@ pub struct QueryService {
     open_tabs: Mutex<HashMap<DatasetId, usize>>,
     catalog: Mutex<Option<CatalogCache>>,
     allow_write: AtomicBool,
+    importing: AtomicBool,
 }
 
 impl QueryService {
@@ -118,6 +119,7 @@ impl QueryService {
             open_tabs: Mutex::new(HashMap::new()),
             catalog: Mutex::new(None),
             allow_write: AtomicBool::new(false),
+            importing: AtomicBool::new(false),
         }
     }
 
@@ -131,6 +133,14 @@ impl QueryService {
 
     pub fn allow_write(&self) -> bool {
         self.allow_write.load(Ordering::Relaxed)
+    }
+
+    pub fn set_importing(&self, busy: bool) {
+        self.importing.store(busy, Ordering::Relaxed);
+    }
+
+    pub fn importing(&self) -> bool {
+        self.importing.load(Ordering::Relaxed)
     }
 
     pub fn invalidate_catalog(&self) {

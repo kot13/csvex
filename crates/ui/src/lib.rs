@@ -11,6 +11,7 @@ mod i18n;
 mod session;
 pub mod settings;
 mod sql_completion;
+mod sql_console;
 mod views;
 mod virtual_table;
 

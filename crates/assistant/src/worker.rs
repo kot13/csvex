@@ -100,6 +100,7 @@ enum Command {
     RestoreHistory {
         turns: Vec<Turn>,
     },
+    Shutdown,
 }
 
 struct WorkerControl {
@@ -166,6 +167,7 @@ pub struct LocalAssistant {
     commands: std::sync::mpsc::Sender<Command>,
     control: Arc<WorkerControl>,
     turns: Arc<Mutex<Vec<Turn>>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl LocalAssistant {
@@ -175,7 +177,7 @@ impl LocalAssistant {
         let worker_control = control.clone();
         let turns = Arc::new(Mutex::new(Vec::new()));
         let worker_turns = turns.clone();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("csvx-local-ai".into())
             .spawn(move || worker_loop(receiver, host, events, worker_control, worker_turns))
             .expect("start Ask AI worker");
@@ -183,6 +185,7 @@ impl LocalAssistant {
             commands,
             control,
             turns,
+            worker: Some(worker),
         }
     }
 
@@ -248,11 +251,25 @@ impl LocalAssistant {
             },
         );
     }
+
+    /// Stop the worker, wait for any llama.cpp/Metal resources to be released,
+    /// and join its thread. This must happen before the process exits: C++
+    /// static destructors would otherwise free the global Metal registry while
+    /// the worker is still using it. Calling it more than once is harmless.
+    pub fn shutdown(&mut self) {
+        self.control.cancel();
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            tracing::warn!("Ask AI worker panicked during shutdown");
+        }
+    }
 }
 
 impl Drop for LocalAssistant {
     fn drop(&mut self) {
-        self.control.cancel();
+        self.shutdown();
     }
 }
 
@@ -280,6 +297,7 @@ fn worker_loop(
                 turns = restored;
                 publish_history(&history, &turns);
             }
+            Command::Shutdown => break,
             Command::Run {
                 model_path,
                 context_tokens,
@@ -480,6 +498,51 @@ mod tests {
         fn call(&self, _tool: &str, _args: &Value) -> Result<Value, crate::tools::ToolCallError> {
             Err(crate::tools::ToolCallError::new("unexpected tool call"))
         }
+    }
+
+    struct DropFlagHost(Arc<AtomicBool>);
+
+    impl ToolHost for DropFlagHost {
+        fn call(&self, _tool: &str, _args: &Value) -> Result<Value, crate::tools::ToolCallError> {
+            Err(crate::tools::ToolCallError::new("unexpected tool call"))
+        }
+    }
+
+    impl Drop for DropFlagHost {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_worker_and_releases_its_resources() {
+        let released = Arc::new(AtomicBool::new(false));
+        let (events, _receiver) = async_channel::unbounded();
+        let mut assistant = LocalAssistant::new(Arc::new(DropFlagHost(released.clone())), events);
+
+        assistant.shutdown();
+        assert!(
+            released.load(Ordering::SeqCst),
+            "shutdown returned before the worker exited"
+        );
+
+        // A second shutdown, including the implicit one from Drop, is a no-op.
+        assistant.shutdown();
+        drop(assistant);
+        assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dropping_the_assistant_also_joins_the_worker() {
+        let released = Arc::new(AtomicBool::new(false));
+        let (events, _receiver) = async_channel::unbounded();
+        let assistant = LocalAssistant::new(Arc::new(DropFlagHost(released.clone())), events);
+
+        drop(assistant);
+        assert!(
+            released.load(Ordering::SeqCst),
+            "dropping LocalAssistant returned before the worker exited"
+        );
     }
 
     #[test]

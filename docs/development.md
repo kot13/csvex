@@ -267,7 +267,7 @@ build profile. Measure database and DMG sizes from the resulting files.
 | [`crates/service`](../crates/service) | Query Service, dataset catalog, result store, profiling, analysis, saved-view bridge, IPC server, description, preview, and export |
 | [`crates/mcp`](../crates/mcp) | MCP stdio server on `rmcp`, IPC client, and SEP-2640 skills |
 | [`crates/assistant`](../crates/assistant) | Local model catalogue and downloads, llama.cpp engine, prompt/tool protocol, agent loop, and the worker used by the app |
-| [`crates/ui`](../crates/ui) | GPUI Kit workspace, virtualized grid, Table/Details/Analysis/Dashboard sections, saved views, SQL console, settings, and session state |
+| [`crates/ui`](../crates/ui) | GPUI Kit workspace, virtualized grid, Table/SQL/Details/Analysis/Dashboard sections, saved views, SQL console, settings, and session state |
 | [`crates/app`](../crates/app) | Application entry point |
 | [`xtask`](../xtask) | Fixture generation and packaging |
 

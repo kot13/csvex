@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-17
+
+### Added
+
+- The table filter panel now has a **Columns** selector to show or hide columns
+  and drag them into a new order with a full row-shaped drag preview.
+  **Clear all columns** hides every column and leaves only row numbers in the
+  grid; **Show all columns** restores them. The chosen set and order are used
+  by the grid, filters, copy, export and analysis, and are restored with the
+  tab or a saved view.
+- Dataset and SQL-result tabs now have their own **SQL** section between
+  **Table** and **Details**, with an independent query and last result per
+  table. **Run selection** executes only the highlighted SQL fragment. The
+  per-table query-console jump button and the workspace SQL / Ask AI buttons
+  inside the SQL view were removed.
+
+### Fixed
+
+- Hiding columns or pressing **Clear all columns** no longer leaves TableState
+  with a stale cached header list. Hiding or clearing the last visible column
+  used to panic with an out-of-bounds index in `render_th`; the table now
+  rebuilds its cached header cells and column bounds after every column change.
+- SQL results with `TIMESTAMPTZ` no longer fail for named IANA timezones such
+  as `UTC`, `Europe/Moscow` and `Europe/Berlin`. Arrow now ships with
+  `chrono-tz` timezone handling, including DST transitions and fixed UTC
+  offsets. Native temporal column types are preserved in result snapshots,
+  temporal `infinity` literals remain usable, and a cell that still cannot
+  be formatted becomes `NULL` instead of discarding the complete query result.
+- Quitting CSV Explorer while the local Ask AI worker was generating or
+  releasing a model no longer aborts in `ggml_metal_rsets_free`. The app now
+  cancels and joins the worker, so llama.cpp releases its Metal context before
+  process-exit static destructors run.
+
 ## [0.5.2] - 2026-12-17
 
 ### Added

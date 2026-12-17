@@ -253,6 +253,9 @@ table:
   section_table:
     en: Table
     ru: Таблица
+  section_sql:
+    en: SQL
+    ru: SQL
   rows:
     en: rows
     ru: строк
@@ -313,6 +316,21 @@ table:
   columns_count:
     en: "Columns: %{count}"
     ru: "Колонок: %{count}"
+  choose_columns_count:
+    en: "Columns: %{shown} of %{total}"
+    ru: "Колонки: %{shown} из %{total}"
+  choose_columns_hint:
+    en: "Check columns to show. Drag rows to change their order. Filters, sorting and analysis of hidden columns are removed."
+    ru: "Отметьте колонки для показа. Перетаскивайте строки, чтобы изменить порядок. Фильтры, сортировка и анализ по скрытым колонкам удаляются."
+  show_all_columns:
+    en: Show all columns
+    ru: Показать все колонки
+  clear_all_columns:
+    en: Clear all columns
+    ru: Очистить все колонки
+  columns_pruned:
+    en: Filters, sorting or analysis for hidden columns were removed.
+    ru: Фильтры, сортировка или анализ по скрытым колонкам удалены.
   filter:
     en: Filter
     ru: Фильтр
@@ -1112,21 +1130,21 @@ sql:
   title:
     en: Query console
     ru: Консоль запросов
-  jump:
-    en: Jump to Query console
-    ru: Перейти в консоль запросов
   result_tab:
     en: SQL result
     ru: Результат SQL
-  open_table:
-    en: Write SQL for this dataset
-    ru: Написать SQL по этому датасету
-  workspace:
-    en: Workspace SQL
-    ru: SQL рабочего пространства
   run:
     en: Run
     ru: Выполнить
+  run_selection:
+    en: Run selection
+    ru: Выполнить выделенное
+  run_selection_hint:
+    en: Run only the selected part of the query.
+    ru: Выполнить только выделенную часть запроса.
+  selection_empty:
+    en: Select part of the query to run.
+    ru: Выделите часть запроса для выполнения.
   export:
     en: Export result…
     ru: Экспорт результата…

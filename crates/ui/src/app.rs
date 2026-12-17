@@ -7,22 +7,19 @@ mod views_ui;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use csvx_assistant::{LocalAssistant, RunState};
-use csvx_engine::{EngineError, EngineHandle, GridQuery, ProgressEvent, QueryResult, ResultTable};
+use csvx_engine::{EngineHandle, GridQuery, ProgressEvent, ResultTable};
 use csvx_service::{
     ActiveDatasetContext, DashboardCommit, DashboardDetails, DashboardExecution, DashboardPage,
-    LocalToolHost, McpController, McpStatus, QueryService, ResultSource, SavedViewDetails,
-    SavedViewPage, ServiceError, TabHost, TabInfo,
+    LocalToolHost, McpController, McpStatus, QueryService, SavedViewDetails, SavedViewPage,
+    ServiceError, TabHost, TabInfo,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{
-    CompletionMenuOptions, Editor, EditorState, InputEvent, TextareaState,
-};
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
@@ -32,13 +29,12 @@ use rust_i18n::t;
 
 use crate::dashboards::DashboardStore;
 use crate::desktop;
+use crate::session::{Session, SessionTab};
 use crate::settings::{Density, LocaleSetting, Settings, ThemeSetting};
-use crate::sql_completion::SqlCompletionProvider;
+use crate::sql_console::{SqlConsole, SqlConsoleEvent};
 use crate::views::{SavedViewKind, ViewStore};
-use crate::virtual_table::{GridData, TableChanged, VirtualTable, fit_column_widths};
-use crate::{
-    delimited,
-    session::{Session, SessionTab},
+use crate::virtual_table::{
+    GridData, TableChanged, VirtualTable, columns_in_display_order, fit_column_widths,
 };
 
 enum Screen {
@@ -47,18 +43,6 @@ enum Screen {
     Table(usize),
     Sql,
     Dashboard(usize),
-}
-
-struct SqlRun {
-    query: String,
-    result: Arc<QueryResult>,
-    can_export_all: bool,
-}
-
-struct SqlSource {
-    table: String,
-    title: String,
-    _snapshot: Option<Arc<ResultTable>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,24 +275,14 @@ pub struct Workspace {
     tables: Vec<Entity<VirtualTable>>,
     tab_scroll: ScrollHandle,
     subscriptions: Vec<Subscription>,
+    _assistant_shutdown: Option<Subscription>,
     imports: import::Imports,
     error: Option<String>,
     settings_open: bool,
     picker_open: bool,
     library: library::Library,
     import_progress: Option<ProgressEvent>,
-    sql_input: Entity<EditorState>,
-    sql_completion: Rc<SqlCompletionProvider>,
-    sql_catalog_generation: u64,
-    sql_run: Option<Arc<SqlRun>>,
-    sql_grid: Option<Entity<VirtualTable>>,
-    sql_subscription: Option<Subscription>,
-    sql_source: Option<SqlSource>,
-    sql_drafts: HashMap<String, String>,
-    sql_error: Option<String>,
-    sql_running: bool,
-    sql_exporting: bool,
-    sql_export_status: Option<String>,
+    sql_console: Entity<SqlConsole>,
     assistant: LocalAssistant,
     assistant_messages: Vec<assistant_ui::ChatItem>,
     assistant_trace: assistant_ui::ChatTrace,
@@ -546,23 +520,7 @@ impl Workspace {
         })
         .detach();
 
-        let sql_completion = SqlCompletionProvider::new();
-        let sql_input = cx.new(|cx| {
-            let mut editor = EditorState::new(window, cx)
-                .language("sql")
-                .default_value("SELECT 1 AS answer;");
-            editor.lsp_mut().completion_menu = CompletionMenuOptions {
-                max_width: px(480.),
-            };
-            editor.lsp_mut().completion_provider = Some(sql_completion.clone());
-            editor
-        });
-        cx.subscribe(&sql_input, |_, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
+        let sql_console = cx.new(|cx| SqlConsole::new(query.clone(), None, true, window, cx));
 
         let assistant_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -608,24 +566,14 @@ impl Workspace {
             tables: Vec::new(),
             tab_scroll: ScrollHandle::new(),
             subscriptions: Vec::new(),
+            _assistant_shutdown: None,
             imports: import::Imports::default(),
             error: None,
             settings_open: false,
             picker_open: false,
             library,
             import_progress: None,
-            sql_input,
-            sql_completion,
-            sql_catalog_generation: 0,
-            sql_run: None,
-            sql_grid: None,
-            sql_subscription: None,
-            sql_source: None,
-            sql_drafts: HashMap::new(),
-            sql_error: None,
-            sql_running: false,
-            sql_exporting: false,
-            sql_export_status: None,
+            sql_console,
             assistant,
             assistant_messages: restored_chat
                 .as_ref()
@@ -684,6 +632,38 @@ impl Workspace {
             }
         });
         workspace.subscriptions.push(mention_keys);
+        workspace._assistant_shutdown = Some(cx.on_app_quit(|this, _cx| {
+            this.assistant.shutdown();
+            async {}
+        }));
+        let sql_console = workspace.sql_console.clone();
+        let sql_console_events = cx.subscribe_in(
+            &sql_console,
+            window,
+            |this, _, event: &SqlConsoleEvent, window, cx| match event {
+                SqlConsoleEvent::SaveQuery { sql } => {
+                    this.open_save_view(
+                        SavedViewKind::Sql { sql: sql.clone() },
+                        t!("views.sql_title").to_string(),
+                        window,
+                        cx,
+                    );
+                }
+                SqlConsoleEvent::OpenResultTab { table, title } => {
+                    let result_id = table.info.name.clone();
+                    if let Err(error) = this.open_result_tab_from_ipc(
+                        result_id,
+                        table.clone(),
+                        title.clone(),
+                        window,
+                        cx,
+                    ) {
+                        tracing::warn!("could not open SQL result tab: {error}");
+                    }
+                }
+            },
+        );
+        workspace.subscriptions.push(sql_console_events);
 
         workspace.show_library(window, cx);
         if let Ok(path) = std::env::var("CSVX_OPEN_FILE") {
@@ -718,6 +698,16 @@ impl Workspace {
                         continue;
                     }
                 };
+                if tab.all_columns.is_empty() {
+                    // Older sessions only stored the displayed columns. Fetch
+                    // the schema so the column selector can also re-enable
+                    // columns hidden by a saved view.
+                    tab.all_columns = engine
+                        .saved_table_info(tab.table.clone())
+                        .await
+                        .map(|info| columns_in_display_order(&info.columns, &tab.columns))
+                        .unwrap_or_default();
+                }
                 let sample = if tab.widths.is_empty() {
                     engine
                         .page(tab.table.clone(), tab.columns.clone(), 0, 100)
@@ -858,6 +848,7 @@ impl Workspace {
         let tab = SessionTab {
             title: title.clone(),
             table: result_id.clone(),
+            all_columns: columns.clone(),
             columns,
             query: GridQuery::default(),
             filter_column: String::new(),
@@ -888,16 +879,6 @@ impl Workspace {
                 if grid.read(cx).result_table.is_none() {
                     this.schedule_session_save(cx);
                 }
-            }
-            TableChanged::OpenSql => {
-                let grid = grid.read(cx);
-                let tab = grid.session_tab(cx);
-                let source = SqlSource {
-                    table: tab.table,
-                    title: tab.title,
-                    _snapshot: grid.result_table.clone(),
-                };
-                this.switch_sql(Some(source), window, cx);
             }
             TableChanged::SaveView => {
                 if grid.read(cx).result_table.is_some() {
@@ -956,71 +937,27 @@ impl Workspace {
                 this.save_session(cx);
                 cx.notify();
             }
-        })
-    }
-
-    fn switch_sql(
-        &mut self,
-        source: Option<SqlSource>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.sql_running || self.sql_exporting {
-            return;
-        }
-        let key = |source: &Option<SqlSource>| {
-            source
-                .as_ref()
-                .map(|source| source.table.clone())
-                .unwrap_or_default()
-        };
-        let previous = key(&self.sql_source);
-        let next = key(&source);
-        let source_table = source.as_ref().map(|source| source.table.clone());
-        if previous != next {
-            self.sql_drafts
-                .insert(previous, self.sql_input.read(cx).value().to_string());
-            let query = self.sql_drafts.get(&next).cloned().unwrap_or_else(|| {
-                if next.is_empty() {
-                    "SELECT 1 AS answer;".into()
-                } else {
-                    format!(
-                        "SELECT *\nFROM {}\nLIMIT 100;",
-                        csvx_engine::sql::quote_ident(&next)
-                    )
+            TableChanged::SaveSql { sql, title } => {
+                this.open_save_view(
+                    SavedViewKind::Sql { sql: sql.clone() },
+                    title.clone(),
+                    window,
+                    cx,
+                );
+            }
+            TableChanged::OpenResultTab { table, title } => {
+                let result_id = table.info.name.clone();
+                if let Err(error) = this.open_result_tab_from_ipc(
+                    result_id,
+                    table.clone(),
+                    title.clone(),
+                    window,
+                    cx,
+                ) {
+                    tracing::warn!("could not open SQL result tab: {error}");
                 }
-            });
-            self.sql_input
-                .update(cx, |input, cx| input.set_value(query, window, cx));
-            self.sql_source = source;
-            self.sql_error = None;
-        }
-        self.sql_completion.set_source_table(source_table);
-        self.screen = Screen::Sql;
-        self.refresh_sql_catalog(window, cx);
-        self.sql_input.focus_handle(cx).focus(window, cx);
-        cx.notify();
-    }
-
-    fn refresh_sql_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sql_catalog_generation = self.sql_catalog_generation.wrapping_add(1);
-        let generation = self.sql_catalog_generation;
-        let engine = self.engine.clone();
-        let completion = self.sql_completion.clone();
-        cx.spawn_in(window, async move |this, cx| match engine.catalog().await {
-            Ok(catalog) => {
-                let _ = this.update(cx, |this, cx| {
-                    if this.sql_catalog_generation == generation {
-                        completion.set_catalog(Arc::new(catalog));
-                        cx.notify();
-                    }
-                });
-            }
-            Err(error) => {
-                tracing::warn!("failed to load SQL completion catalog: {error}");
             }
         })
-        .detach();
     }
 
     pub(crate) fn desktop_command(
@@ -1045,351 +982,17 @@ impl Workspace {
         cx.notify();
     }
 
-    fn run_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sql_running || self.sql_exporting || self.imports.busy() {
-            return;
-        }
-        let sql = self.sql_input.read(cx).value().to_string();
-        if sql.trim().is_empty() {
-            self.sql_error = Some(t!("sql.editor_empty").to_string());
-            cx.notify();
-            return;
-        }
-        let engine = self.engine.clone();
-        self.sql_running = true;
-        self.sql_error = None;
-        self.sql_export_status = None;
+    fn switch_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sql_console
+            .update(cx, |console, cx| console.activate(window, cx));
+        self.screen = Screen::Sql;
+        self.save_session(cx);
         cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            match engine.run_sql(sql.clone(), 20_000).await {
-                Ok(result) => {
-                    let result = Arc::new(result);
-                    let snapshot = if result.columns.is_empty() {
-                        Ok(None)
-                    } else {
-                        engine.store_result(result.clone()).await.map(Some)
-                    };
-                    let can_export_all =
-                        result.truncated && csvx_engine::sql::copy_to_csv_sql(&sql, "").is_ok();
-                    let schema_changed = result.columns.is_empty();
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.sql_running = false;
-                        this.sql_grid = None;
-                        this.sql_subscription = None;
-                        match snapshot {
-                            Ok(Some(snapshot)) => {
-                                if let Err(error) = this.query.register_result(
-                                    snapshot.clone(),
-                                    sql.clone(),
-                                    ResultSource::Console,
-                                    result.truncated,
-                                ) {
-                                    tracing::warn!("could not register SQL result: {error}");
-                                }
-                                let tab = SessionTab {
-                                    title: t!("sql.result_tab").to_string(),
-                                    table: snapshot.info.name.clone(),
-                                    columns: snapshot.info.columns.clone(),
-                                    query: GridQuery::default(),
-                                    filter_column: String::new(),
-                                    filter_value: String::new(),
-                                    widths: fit_column_widths(
-                                        window,
-                                        &snapshot.info.columns,
-                                        &result.rows,
-                                    ),
-                                    chart_width: 340.0,
-                                    analytics: None,
-                                };
-                                let grid = cx.new(|cx| {
-                                    VirtualTable::new(
-                                        this.query.clone(),
-                                        tab,
-                                        GridData::QueryResult(snapshot),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                                this.sql_subscription = Some(this.observe_grid(&grid, window, cx));
-                                this.sql_grid = Some(grid);
-                            }
-                            Ok(None) => {}
-                            Err(error) => this.sql_error = Some(error.to_string()),
-                        }
-                        this.sql_run = Some(Arc::new(SqlRun {
-                            query: sql,
-                            result,
-                            can_export_all,
-                        }));
-                        if schema_changed {
-                            this.query.invalidate_catalog();
-                            this.refresh_sql_catalog(window, cx);
-                        }
-                        cx.notify();
-                    });
-                }
-                Err(error) => {
-                    let _ = this.update_in(cx, |this, _, cx| {
-                        this.sql_running = false;
-                        if !matches!(error, EngineError::Cancelled) {
-                            this.sql_error = Some(error.to_string());
-                        }
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
     }
 
-    fn export_sql(&mut self, all_rows: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(run) = self
-            .sql_run
-            .clone()
-            .filter(|run| !run.result.columns.is_empty())
-        else {
-            return;
-        };
-        if self.sql_exporting
-            || self.sql_running
-            || self.imports.busy()
-            || (all_rows && !run.can_export_all)
-        {
-            return;
-        }
-        self.sql_exporting = true;
-        self.sql_export_status = None;
-        self.sql_error = None;
-        cx.notify();
-        let engine = self.engine.clone();
-        let executor = cx.background_executor().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let file = rfd::AsyncFileDialog::new()
-                .add_filter("CSV", &["csv"])
-                .set_file_name("query-result.csv")
-                .save_file()
-                .await;
-            let result = match file {
-                Some(file) => {
-                    let path = file.path().to_path_buf();
-                    let result = if all_rows {
-                        engine
-                            .export_csv(run.query.clone(), path.clone())
-                            .await
-                            .map(|_| ())
-                            .map_err(|error| error.to_string())
-                    } else {
-                        let destination = path.clone();
-                        executor
-                            .spawn(
-                                async move { delimited::export_result(&run.result, &destination) },
-                            )
-                            .await
-                            .map_err(|error| error.to_string())
-                    };
-                    Some(result.map(|()| path))
-                }
-                None => None,
-            };
-            let _ = this.update_in(cx, |this, _, cx| {
-                this.sql_exporting = false;
-                match result {
-                    Some(Ok(path)) => {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        this.sql_export_status =
-                            Some(t!("table.export_saved", file = name).to_string());
-                    }
-                    Some(Err(error)) => this.sql_error = Some(error),
-                    None => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn render_sql(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let run = self.sql_run.as_deref();
-        let query_changed =
-            run.is_some_and(|run| run.query != self.sql_input.read(cx).value().as_ref());
-        let exportable = run.is_some_and(|run| !run.result.columns.is_empty());
-        let can_export_all = run.is_some_and(|run| run.can_export_all);
-        let disabled = self.sql_running || self.sql_exporting || self.imports.busy();
-
-        let result: AnyElement = if let Some(SqlRun { result, .. }) = run {
-            if result.columns.is_empty() {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(result.message.clone().unwrap_or_else(|| "OK".into()))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .gap_2()
-                    .min_h(px(0.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(
-                                t!(
-                                    "sql.result_info",
-                                    rows = format_number(result.rows.len() as u64),
-                                    time = result.elapsed_ms,
-                                )
-                                .to_string(),
-                            )
-                            .when(result.truncated, |this| {
-                                this.child(" · ").child(t!("sql.truncated").to_string())
-                            }),
-                    )
-                    .children(self.sql_grid.iter().cloned())
-                    .into_any_element()
-            }
-        } else {
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(t!("sql.empty").to_string())
-                .into_any_element()
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .p_4()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_size(px(20.)).child(t!("sql.title").to_string()))
-                    .when_some(self.sql_source.as_ref(), |this, source| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(source.title.clone()),
-                        )
-                        .child(
-                            Button::new("sql-switch-workspace")
-                                .small()
-                                .ghost()
-                                .label(t!("sql.workspace").to_string())
-                                .disabled(disabled)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.switch_sql(None, window, cx)
-                                })),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("sql-ask-ai")
-                            .small()
-                            .outline()
-                            .icon(IconName::Sparkles)
-                            .label(t!("assistant.ask_ai").to_string())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_assistant(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("sql-run")
-                            .label(t!("sql.run").to_string())
-                            .primary()
-                            .disabled(disabled)
-                            .on_click(cx.listener(|this, _, window, cx| this.run_sql(window, cx))),
-                    )
-                    .child(
-                        Button::new("sql-save-view")
-                            .label(t!("views.save_query").to_string())
-                            .outline()
-                            .disabled(disabled || self.sql_input.read(cx).value().trim().is_empty())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let sql = this.sql_input.read(cx).value().to_string();
-                                if sql.trim().is_empty() {
-                                    return;
-                                }
-                                let title = this
-                                    .sql_source
-                                    .as_ref()
-                                    .map(|source| source.title.clone())
-                                    .unwrap_or_else(|| t!("views.sql_title").to_string());
-                                this.open_save_view(SavedViewKind::Sql { sql }, title, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("sql-export")
-                            .label(
-                                if self.sql_exporting {
-                                    t!("table.exporting")
-                                } else {
-                                    t!("sql.export")
-                                }
-                                .to_string(),
-                            )
-                            .outline()
-                            .disabled(disabled || !exportable)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.export_sql(false, window, cx)
-                            })),
-                    )
-                    .when(can_export_all, |this| {
-                        this.child(
-                            Button::new("sql-export-all")
-                                .label(t!("sql.export_all").to_string())
-                                .outline()
-                                .disabled(disabled)
-                                .tooltip(t!("sql.export_all_hint").to_string())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.export_sql(true, window, cx)
-                                })),
-                        )
-                    })
-                    .when(self.sql_running, |this| {
-                        let engine = self.engine.clone();
-                        this.child(
-                            Button::new("sql-stop")
-                                .label(t!("app.cancel").to_string())
-                                .outline()
-                                .on_click(move |_, _, _| engine.cancel()),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .h(px(180.))
-                    .flex()
-                    .flex_col()
-                    .child(Editor::new(&self.sql_input).h(px(180.))),
-            )
-            .when(query_changed, |this| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t!("sql.changed").to_string()),
-                )
-            })
-            .when_some(self.sql_error.clone(), |this, error| {
-                this.child(div().text_sm().text_color(cx.theme().danger).child(error))
-            })
-            .when_some(self.sql_export_status.clone(), |this, status| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(status),
-                )
-            })
-            .child(result)
+    fn sql_busy(&self, cx: &App) -> bool {
+        self.sql_console.read(cx).busy()
+            || self.tables.iter().any(|table| table.read(cx).sql_busy(cx))
     }
 
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1894,11 +1497,9 @@ impl Workspace {
                             .ghost()
                             .icon(IconName::SquareTerminal)
                             .label(t!("sql.title").to_string())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.screen = Screen::Sql;
-                                this.save_session(cx);
-                                cx.notify();
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.switch_sql(window, cx)),
+                            ),
                     ),
             )
             .when(fullscreen, |this| {
@@ -2259,6 +1860,7 @@ enum SettingsChoice {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.query.set_importing(self.imports.busy());
         if self.settings_open {
             return self.render_settings(cx).into_any_element();
         }
@@ -2291,7 +1893,7 @@ impl Render for Workspace {
                 }
                 None => self.render_library(cx).into_any_element(),
             },
-            Screen::Sql => self.render_sql(cx).into_any_element(),
+            Screen::Sql => self.sql_console.clone().into_any_element(),
             Screen::Dashboard(index) => self.render_dashboard(*index, window, cx),
         };
         let assistant_panel = self
@@ -2834,6 +2436,23 @@ mod tests {
     }
 
     #[test]
+    fn dataset_sql_strings_exist_in_both_locales() {
+        assert_eq!(t!("table.section_sql", locale = "en"), "SQL");
+        assert_eq!(t!("table.section_sql", locale = "ru"), "SQL");
+        for key in [
+            "sql.run_selection",
+            "sql.run_selection_hint",
+            "sql.selection_empty",
+        ] {
+            let en = t!(key, locale = "en");
+            let ru = t!(key, locale = "ru");
+            assert_ne!(en, key, "missing en translation for {key}");
+            assert_ne!(ru, key, "missing ru translation for {key}");
+            assert_ne!(en, ru, "untranslated key {key}");
+        }
+    }
+
+    #[test]
     fn analytics_and_view_strings_exist_in_both_locales() {
         for key in [
             "table.section_table",
@@ -2842,6 +2461,11 @@ mod tests {
             "table.copy_hint",
             "table.filter_starts_with",
             "table.filter_ends_with",
+            "table.choose_columns_count",
+            "table.choose_columns_hint",
+            "table.show_all_columns",
+            "table.clear_all_columns",
+            "table.columns_pruned",
             "analysis.title",
             "analysis.run",
             "analysis.hint",

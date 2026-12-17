@@ -147,6 +147,7 @@ impl Workspace {
                         let tab = SessionTab {
                             title: table.title,
                             table: info.name,
+                            all_columns: info.columns.clone(),
                             columns: info.columns,
                             query: GridQuery::default(),
                             filter_column: String::new(),
@@ -204,7 +205,6 @@ impl Workspace {
                                 this.close_tab(index, window, cx);
                             }
                         }
-                        this.sql_drafts.remove(&table.name);
                         this.query.invalidate_catalog();
                         this.library.tables.retain(|entry| entry.name != table.name);
                         this.refresh_library(window, cx);
@@ -395,7 +395,7 @@ impl Workspace {
                 .into_any_element(),
             Section::Sql => button
                 .label(t!("library.console").to_string())
-                .on_click(cx.listener(|this, _, window, cx| this.switch_sql(None, window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.switch_sql(window, cx)))
                 .into_any_element(),
             Section::Views | Section::Dashboards => {
                 let target = cx.weak_entity();
@@ -475,8 +475,7 @@ impl Workspace {
         let disabled = self.library.loading
             || self.library.operation
             || self.imports.busy()
-            || self.sql_running
-            || self.sql_exporting;
+            || self.sql_busy(cx);
         let section = self.library.state.section;
         let sql_count = self.views.views.iter().filter(|v| v.kind.is_sql()).count();
         let counts = [

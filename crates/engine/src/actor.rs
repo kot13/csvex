@@ -3,12 +3,11 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
-use duckdb::arrow::array::Array;
-use duckdb::arrow::datatypes::DataType;
-use duckdb::arrow::util::display::array_value_to_string;
+use arrow::datatypes::DataType;
 use duckdb::{Connection, ProgressHandle, appender_params_from_iter, params, params_from_iter};
 
 use crate::Request;
+use crate::arrow_display::cell_to_string;
 use crate::error::{EngineError, EngineResult};
 use crate::schema::{
     Catalog, CatalogTable, ColumnNote, ColumnSpec, ColumnSum, CsvSpec, GridQuery, Inspection, Page,
@@ -830,14 +829,7 @@ impl Actor {
                 let mut cells = Vec::with_capacity(batch.num_columns());
                 for column_index in 0..batch.num_columns() {
                     let array = batch.column(column_index);
-                    if array.data_type() == &DataType::Null || array.is_null(row_index) {
-                        cells.push(None);
-                    } else {
-                        cells.push(Some(
-                            array_value_to_string(array.as_ref(), row_index)
-                                .map_err(|error| EngineError::DuckDb(error.to_string()))?,
-                        ));
-                    }
+                    cells.push(cell_to_string(array.as_ref(), row_index));
                 }
                 result.rows.push(cells);
             }

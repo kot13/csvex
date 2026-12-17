@@ -385,9 +385,14 @@ pub(crate) fn bounded_page_sql(
     to: u64,
     descending: bool,
 ) -> String {
+    let select = select_as_text(columns);
+    let projection = if select.is_empty() {
+        "rowid + 1".to_string()
+    } else {
+        format!("{select}, rowid + 1")
+    };
     format!(
-        "SELECT {}, rowid + 1 FROM {} WHERE rowid >= {from} AND rowid < {to} ORDER BY rowid {}",
-        select_as_text(columns),
+        "SELECT {projection} FROM {} WHERE rowid >= {from} AND rowid < {to} ORDER BY rowid {}",
         quote_ident(table),
         if descending { "DESC" } else { "ASC" }
     )
@@ -400,17 +405,19 @@ pub fn page_query_sql(
     offset: u64,
     limit: u32,
 ) -> EngineResult<(String, Vec<String>)> {
-    if columns.is_empty() {
-        return Err(EngineError::InvalidInput("table has no columns".into()));
-    }
     let (r#where, params) = where_clause(query, columns)?;
     let where_sql = r#where
         .map(|value| format!(" WHERE {value}"))
         .unwrap_or_default();
     let (source, row) = numbered_source(table, columns);
+    let select = select_as_text(columns);
+    let projection = if select.is_empty() {
+        format!("{row} + 1")
+    } else {
+        format!("{select}, {row} + 1")
+    };
     let sql = format!(
-        "SELECT {}, {row} + 1 FROM {source} AS csvx_data{where_sql} {} LIMIT {} OFFSET {}",
-        select_as_text(columns),
+        "SELECT {projection} FROM {source} AS csvx_data{where_sql} {} LIMIT {} OFFSET {}",
         order_clause(query, columns, &row)?,
         limit,
         offset
@@ -674,6 +681,22 @@ mod tests {
         assert!(sql.contains("ILIKE '%o''k%'"));
         assert!(sql.contains("CAST('10' AS BIGINT)"));
         assert!(sql.contains("ORDER BY csvx_data.\"amount\" DESC"));
+    }
+
+    #[test]
+    fn empty_column_projection_keeps_row_numbers_queryable() {
+        let query = crate::GridQuery::default();
+        let (sql, params) = page_query_sql("ds_sales", &[], &query, 5, 10).expect("page sql");
+        assert_eq!(
+            sql,
+            "SELECT rowid + 1 FROM \"ds_sales\" AS csvx_data ORDER BY rowid ASC LIMIT 10 OFFSET 5"
+        );
+        assert!(params.is_empty());
+
+        assert_eq!(
+            bounded_page_sql("ds_sales", &[], 0, 10, false),
+            "SELECT rowid + 1 FROM \"ds_sales\" WHERE rowid >= 0 AND rowid < 10 ORDER BY rowid ASC"
+        );
     }
 
     #[test]

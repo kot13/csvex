@@ -35,3 +35,6 @@ tempfile.workspace = true
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSButton", "NSImage", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusBarButton", "NSStatusItem"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSObject", "NSString"] }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

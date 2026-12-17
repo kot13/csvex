@@ -3,7 +3,7 @@ members = ["crates/engine", "crates/ipc", "crates/service", "crates/mcp", "crate
 resolver = "2"
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -11,6 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 gpui-kit = { version = "=0.13.0", features = ["tree-sitter-sql"] }
 duckdb = "~1.20001.0"
+arrow = { version = "=60.2.0", default-features = false, features = ["chrono-tz"] }
 rust-i18n = "4.2"
 sys-locale = "0.3"
 rfd = "0.15"

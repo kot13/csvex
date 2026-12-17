@@ -799,6 +799,86 @@ fn sql_result_keeps_scalar_column_types() {
 }
 
 #[test]
+fn sql_result_keeps_temporal_types_and_formats_timestamptz() {
+    pollster::block_on(async {
+        let engine = EngineHandle::open_in_memory().unwrap();
+        let result = engine
+            .run_sql(
+                "SELECT TIME '17:38:09' AS t,
+                        TIMESTAMPTZ '2024-03-31 01:30:00+00:00' AS zoned",
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.column_types, ["TIME", "TIMESTAMPTZ"]);
+        assert_eq!(result.rows[0][0].as_deref(), Some("17:38:09"));
+        let zoned = result.rows[0][1].as_deref().expect("formatted timestamptz");
+        assert!(zoned.contains('T'), "{zoned}");
+        assert!(!zoned.starts_with("ERROR:"), "{zoned}");
+
+        let snapshot = engine.store_result(Arc::new(result)).await.unwrap();
+        let types: Vec<&str> = snapshot
+            .info
+            .columns
+            .iter()
+            .map(|column| column.duck_type.as_str())
+            .collect();
+        assert_eq!(types, ["TIME", "TIMESTAMPTZ"]);
+        let page = engine
+            .page(&snapshot.info.name, snapshot.info.columns.clone(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.rows[0][0].as_deref(), Some("17:38:09"));
+        let zoned = page.rows[0][1].as_deref().expect("snapshot timestamptz");
+        assert!(!zoned.is_empty() && !zoned.starts_with("ERROR:"), "{zoned}");
+    });
+}
+
+#[test]
+fn sql_result_survives_a_temporal_value_that_arrow_cannot_format() {
+    pollster::block_on(async {
+        let engine = EngineHandle::open_in_memory().unwrap();
+        let result = engine
+            .run_sql("SELECT TIMESTAMPTZ 'infinity' AS edge, 42 AS answer", 10)
+            .await
+            .unwrap();
+        assert_eq!(result.column_types, ["TIMESTAMPTZ", "INTEGER"]);
+        assert_eq!(result.rows[0][0].as_deref(), Some("infinity"));
+        assert_eq!(result.rows[0][1].as_deref(), Some("42"));
+
+        let snapshot = engine.store_result(Arc::new(result)).await.unwrap();
+        assert_eq!(snapshot.info.columns[0].duck_type, "TIMESTAMPTZ");
+        let page = engine
+            .page(&snapshot.info.name, snapshot.info.columns.clone(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.rows[0][0].as_deref(), Some("infinity"));
+        assert_eq!(page.rows[0][1].as_deref(), Some("42"));
+
+        let result = engine
+            .run_sql(
+                "SELECT TIMESTAMP '294247-01-10 04:00:54.775806' AS edge,
+                        42 AS answer",
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.column_types, ["TIMESTAMP", "INTEGER"]);
+        assert_eq!(result.rows[0][0], None);
+        assert_eq!(result.rows[0][1].as_deref(), Some("42"));
+
+        let snapshot = engine.store_result(Arc::new(result)).await.unwrap();
+        assert_eq!(snapshot.info.columns[0].duck_type, "TIMESTAMP");
+        let page = engine
+            .page(&snapshot.info.name, snapshot.info.columns.clone(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.rows[0][0], None);
+        assert_eq!(page.rows[0][1].as_deref(), Some("42"));
+    });
+}
+
+#[test]
 fn sql_result_keeps_imported_timestamp_type() {
     pollster::block_on(async {
         let engine = EngineHandle::open_in_memory().unwrap();
@@ -811,6 +891,45 @@ fn sql_result_keeps_imported_timestamp_type() {
         assert_eq!(result.column_types[3], "TIMESTAMP");
         let snapshot = engine.store_result(Arc::new(result)).await.unwrap();
         assert_eq!(snapshot.info.columns[3].duck_type, "TIMESTAMP");
+    });
+}
+
+#[test]
+fn empty_visible_columns_still_page_and_sort_by_row_number() {
+    pollster::block_on(async {
+        let engine = EngineHandle::open_in_memory().unwrap();
+        engine
+            .run_sql("CREATE TABLE ds_empty(value INTEGER)", 0)
+            .await
+            .unwrap();
+        engine
+            .run_sql("INSERT INTO ds_empty VALUES (10), (20), (30)", 0)
+            .await
+            .unwrap();
+
+        let page = engine
+            .page_query("ds_empty", Vec::new(), GridQuery::default(), 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(page.rows, vec![Vec::new(), Vec::new()]);
+        assert_eq!(page.row_numbers, [2, 3]);
+
+        let query = GridQuery {
+            sort: Some(SortKey::row_number(true)),
+            ..GridQuery::default()
+        };
+        let page = engine
+            .page_query("ds_empty", Vec::new(), query.clone(), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.rows, vec![Vec::new()]);
+        assert_eq!(page.row_numbers, [2]);
+
+        let count = engine
+            .count_query("ds_empty", Vec::new(), query)
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
     });
 }
 

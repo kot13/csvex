@@ -17,7 +17,12 @@ fn default_analysis_chart_width() -> f32 {
 pub struct SessionTab {
     pub title: String,
     pub table: String,
+    /// Visible columns in display order.
     pub columns: Vec<ColumnSpec>,
+    /// Every dataset column in display order, including hidden columns.
+    /// Missing in older sessions; the workspace fetches the schema on restore.
+    #[serde(default)]
+    pub all_columns: Vec<ColumnSpec>,
     pub query: GridQuery,
     pub filter_column: String,
     pub filter_value: String,
@@ -122,7 +127,67 @@ mod tests {
         .expect("old session tab");
         assert!(tab.analytics.is_none());
         assert_eq!(tab.columns.len(), 1);
+        assert!(tab.all_columns.is_empty());
         assert_eq!(tab.chart_width, DEFAULT_ANALYSIS_CHART_WIDTH);
+    }
+
+    #[test]
+    fn hidden_columns_and_their_order_are_restored_with_the_tab() {
+        let note = ColumnSpec {
+            name: "note".into(),
+            duck_type: "VARCHAR".into(),
+        };
+        let amount = ColumnSpec {
+            name: "amount".into(),
+            duck_type: "DOUBLE".into(),
+        };
+        let tab = SessionTab {
+            title: "basic.csv".into(),
+            table: "ds_basic".into(),
+            columns: vec![note.clone()],
+            all_columns: vec![note.clone(), amount],
+            query: GridQuery::default(),
+            filter_column: String::new(),
+            filter_value: String::new(),
+            widths: vec![120.0],
+            chart_width: 420.0,
+            analytics: None,
+        };
+        let parsed: SessionTab =
+            serde_json::from_str(&serde_json::to_string(&tab).expect("json")).expect("parse");
+        assert_eq!(parsed.columns, [note]);
+        assert_eq!(
+            parsed
+                .all_columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["note", "amount"]
+        );
+    }
+
+    #[test]
+    fn cleared_columns_round_trip_with_the_full_column_list() {
+        let amount = ColumnSpec {
+            name: "amount".into(),
+            duck_type: "DOUBLE".into(),
+        };
+        let tab = SessionTab {
+            title: "basic.csv".into(),
+            table: "ds_basic".into(),
+            columns: Vec::new(),
+            all_columns: vec![amount.clone()],
+            query: GridQuery::default(),
+            filter_column: String::new(),
+            filter_value: String::new(),
+            widths: Vec::new(),
+            chart_width: 420.0,
+            analytics: None,
+        };
+        let parsed: SessionTab =
+            serde_json::from_str(&serde_json::to_string(&tab).expect("json")).expect("parse");
+        assert!(parsed.columns.is_empty());
+        assert_eq!(parsed.all_columns, [amount]);
     }
 
     #[test]
@@ -131,6 +196,10 @@ mod tests {
             title: "basic.csv".into(),
             table: "ds_basic".into(),
             columns: vec![ColumnSpec {
+                name: "amount".into(),
+                duck_type: "DOUBLE".into(),
+            }],
+            all_columns: vec![ColumnSpec {
                 name: "amount".into(),
                 duck_type: "DOUBLE".into(),
             }],

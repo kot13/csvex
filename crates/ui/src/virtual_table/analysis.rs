@@ -467,6 +467,7 @@ impl VirtualTable {
                         let tab = SessionTab {
                             title: result_title.clone(),
                             table: table.info.name.clone(),
+                            all_columns: table.info.columns.clone(),
                             columns: table.info.columns.clone(),
                             query: GridQuery::default(),
                             filter_column: String::new(),
@@ -527,6 +528,24 @@ impl VirtualTable {
                 }),
             limit: Some(ANALYSIS_LIMIT),
         })
+    }
+
+    /// Removes grouping, aggregates and sorting that use hidden columns.
+    pub(super) fn prune_analysis_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let names: std::collections::HashSet<String> = self
+            .columns
+            .iter()
+            .map(|column| column.name.to_ascii_lowercase())
+            .collect();
+        self.analysis
+            .group_by
+            .retain(|name| names.contains(&name.to_ascii_lowercase()));
+        self.analysis.aggregates.retain(|aggregate| {
+            aggregate.column.is_empty() || names.contains(&aggregate.column.to_ascii_lowercase())
+        });
+        self.analysis.result = None;
+        self.analysis.error = None;
+        self.sync_analysis_sort(window, cx);
     }
 
     /// Restores a saved or session-persisted analysis without running it.

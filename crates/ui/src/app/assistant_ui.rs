@@ -2555,6 +2555,7 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.assistant.shutdown();
         if let Some(download) = &self.local_download {
             download.cancel.store(true, Ordering::SeqCst);
         }

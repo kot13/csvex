@@ -12,7 +12,7 @@ use rust_i18n::t;
 use super::{Screen, Workspace};
 use crate::session::SessionTab;
 use crate::views::{SavedView, SavedViewKind, apply_columns, prune_analytics, prune_query};
-use crate::virtual_table::fit_column_widths;
+use crate::virtual_table::{columns_in_display_order, fit_column_widths};
 
 pub(super) struct SaveViewDialog {
     pub title: Entity<InputState>,
@@ -327,6 +327,7 @@ impl Workspace {
                         match info {
                             Ok(info) => {
                                 let columns = apply_columns(&info.columns, &columns);
+                                let all_columns = columns_in_display_order(&info.columns, &columns);
                                 let query = prune_query(&query, &columns);
                                 let analytics = analytics
                                     .as_deref()
@@ -350,6 +351,7 @@ impl Workspace {
                                         &columns,
                                         sample.as_ref().map_or(&[], |page| page.rows.as_slice()),
                                     ),
+                                    all_columns,
                                     columns,
                                     query,
                                     filter_column: String::new(),
@@ -377,15 +379,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sql_running || self.sql_exporting {
+        if self.sql_busy(cx) {
             return;
         }
-        self.switch_sql(None, window, cx);
-        self.sql_input
-            .update(cx, |input, cx| input.set_value(sql, window, cx));
-        self.sql_error = None;
+        self.sql_console
+            .update(cx, |console, cx| console.load_query(sql, window, cx));
         self.screen = Screen::Sql;
-        self.sql_input.focus_handle(cx).focus(window, cx);
         self.save_session(cx);
         cx.notify();
     }
